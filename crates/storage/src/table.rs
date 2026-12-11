@@ -1653,7 +1653,7 @@ impl Table {
     ///
     /// Row bodies come from one [`HeapFile::get_many`] at `depth`. Output
     /// order matches `rids`, and a missing row is `None`. Each present body
-    /// is decoded by [`Self::projected_values_from_body`], so an overflow
+    /// is decoded the same way as [`Self::get_projected`], so an overflow
     /// chain is followed only for a requested column. A chain error is
     /// returned. An out-of-range column index is rejected before any I/O.
     /// [`Self::get_many`] is unchanged and still reassembles every chain.
