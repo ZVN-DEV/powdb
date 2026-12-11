@@ -10,12 +10,16 @@ mod work_stats;
 #[cfg(feature = "testing")]
 pub use statement::StatementCommitPhase;
 #[cfg(feature = "testing")]
-pub use work_stats::{capture_query_work, QueryWork};
+pub use work_stats::{
+    capture_query_work, estimate_leaf_visits, reset_estimate_leaf_visits, QueryWork,
+};
 
 use crate::ast::*;
-use crate::canonicalize::canonicalize_with_form;
+use crate::canonicalize::{canonicalize_fast, FastLiteral};
 use crate::plan::*;
-use crate::plan_cache::PlanCache;
+use crate::plan_cache::{
+    substitute_plan_clone, CacheLookup, PlanCache, PointIndexFast, ReadonlyCacheLookup,
+};
 use crate::planner;
 use crate::result::{QueryError, QueryResult};
 use powdb_storage::catalog::Catalog;
@@ -301,6 +305,260 @@ pub fn is_read_only_statement(stmt: &Statement) -> bool {
     }
 }
 
+/// Mirror of [`is_read_only_statement`] on a cached [`PlanNode`] so read-only
+/// cache hits can classify read vs. write without re-parsing the query text.
+fn is_read_only_plan(plan: &PlanNode) -> bool {
+    match plan {
+        PlanNode::SeqScan { .. }
+        | PlanNode::AliasScan { .. }
+        | PlanNode::Alias { .. }
+        | PlanNode::IndexScan { .. }
+        | PlanNode::IndexMultiScan { .. }
+        | PlanNode::RangeScan { .. }
+        | PlanNode::ExprIndexScan { .. }
+        | PlanNode::ExprRangeScan { .. }
+        | PlanNode::OrderedExprIndexScan { .. }
+        | PlanNode::Filter { .. }
+        | PlanNode::Project { .. }
+        | PlanNode::NestedProject { .. }
+        | PlanNode::Sort { .. }
+        | PlanNode::Limit { .. }
+        | PlanNode::Offset { .. }
+        | PlanNode::Aggregate { .. }
+        | PlanNode::Distinct { .. }
+        | PlanNode::GroupBy { .. }
+        | PlanNode::NestedLoopJoin { .. }
+        | PlanNode::Window { .. }
+        | PlanNode::ListTypes
+        | PlanNode::Describe { .. }
+        | PlanNode::ListLinks => true,
+        PlanNode::Union { left, right, .. } => is_read_only_plan(left) && is_read_only_plan(right),
+        PlanNode::Explain { input } => is_read_only_plan(input),
+        PlanNode::Insert { .. }
+        | PlanNode::Update { .. }
+        | PlanNode::Delete { .. }
+        | PlanNode::Upsert { .. }
+        | PlanNode::CreateTable { .. }
+        | PlanNode::CreateLink { .. }
+        | PlanNode::DropLink { .. }
+        | PlanNode::AlterTable { .. }
+        | PlanNode::DropTable { .. }
+        | PlanNode::CreateView { .. }
+        | PlanNode::RefreshView { .. }
+        | PlanNode::DropView { .. }
+        | PlanNode::Begin
+        | PlanNode::Commit
+        | PlanNode::Rollback => false,
+    }
+}
+
+/// Build generation-guarded direct point-lookup metadata for a single-literal
+/// `IndexScan` or plain-field `Project(IndexScan)` plan. Returns `None` for
+/// unindexed columns, non-scalar/coerced column types (Uuid, DateTime, Bytes,
+/// Json), computed projections, or null literals so those stay on full lowering.
+fn build_point_index_fast(
+    catalog: &Catalog,
+    raw_plan: &PlanNode,
+    source_literal_count: usize,
+) -> Option<PointIndexFast> {
+    if source_literal_count != 1 {
+        return None;
+    }
+    let (table, column, key, proj_fields) = match raw_plan {
+        PlanNode::IndexScan { table, column, key } => (table, column, key, None),
+        PlanNode::Project { input, fields } => match input.as_ref() {
+            PlanNode::IndexScan { table, column, key } => (table, column, key, Some(fields)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if !matches!(key, Expr::Literal(_)) {
+        return None;
+    }
+    let table_slot = catalog.table_slot(table)?;
+    let tbl = catalog.table_by_slot(table_slot);
+    let schema = tbl.schema();
+    let col_idx = schema.column_index(column)?;
+    let col_type = schema.columns[col_idx].type_id;
+    if !matches!(
+        col_type,
+        TypeId::Int | TypeId::Str | TypeId::Bool | TypeId::Float
+    ) {
+        return None;
+    }
+    let (indexed_col_slot, unique, is_int) = tbl.indexed_col_slot(column)?;
+    let (columns, proj_indices) = match proj_fields {
+        None => (
+            schema.columns.iter().map(|c| c.name.clone()).collect(),
+            None,
+        ),
+        Some(fields) => {
+            let mut cols = Vec::with_capacity(fields.len());
+            let mut indices = Vec::with_capacity(fields.len());
+            for f in fields {
+                let Expr::Field(name) = &f.expr else {
+                    return None;
+                };
+                let idx = schema.column_index(name)?;
+                cols.push(
+                    f.alias
+                        .clone()
+                        .unwrap_or_else(|| projection_output_name(&f.expr)),
+                );
+                indices.push(idx);
+            }
+            (cols, Some(indices))
+        }
+    };
+    Some(PointIndexFast {
+        structure_generation: catalog.structure_generation(),
+        table_name: table.clone(),
+        table_slot,
+        indexed_col_slot,
+        col_type,
+        unique,
+        is_int,
+        columns,
+        proj_indices,
+    })
+}
+
+/// Convert a [`FastLiteral`] to a [`Value`] only when its type matches
+/// `col_type` exactly without cross-type coercion or `-0.0` normalization.
+#[inline]
+fn fast_literal_to_exact_value(lit: &FastLiteral<'_>, col_type: TypeId) -> Option<Value> {
+    match (col_type, lit) {
+        (TypeId::Int, FastLiteral::Int(v)) | (TypeId::Int, FastLiteral::Owned(Literal::Int(v))) => {
+            Some(Value::Int(*v))
+        }
+        (TypeId::Str, FastLiteral::Str(s)) => Some(Value::Str((*s).to_string())),
+        (TypeId::Str, FastLiteral::Owned(Literal::String(s))) => Some(Value::Str(s.clone())),
+        (TypeId::Bool, FastLiteral::Bool(b))
+        | (TypeId::Bool, FastLiteral::Owned(Literal::Bool(b))) => Some(Value::Bool(*b)),
+        (TypeId::Float, FastLiteral::Float(f))
+        | (TypeId::Float, FastLiteral::Owned(Literal::Float(f)))
+            if f.is_finite() && *f != 0.0 =>
+        {
+            Some(Value::Float(*f))
+        }
+        _ => None,
+    }
+}
+
+/// Execute a generation-validated [`PointIndexFast`] directly against the
+/// catalog without plan cloning, lowering, or repeated validation.
+///
+/// Returns `Ok(None)` whenever the literal requires coercion/type-error
+/// handling or a non-unique key is skewed (`> 50%` hot), letting the caller
+/// fall through to full lowering and validation.
+#[inline]
+fn try_execute_point_index_fast(
+    catalog: &Catalog,
+    transaction_aborted: &AtomicBool,
+    poisoned: bool,
+    fast: &PointIndexFast,
+    lit: &FastLiteral<'_>,
+) -> Result<Option<QueryResult>, QueryError> {
+    if poisoned || catalog.is_sync_poisoned() {
+        return Err(QueryError::EnginePoisoned);
+    }
+    if transaction_aborted.load(Ordering::Relaxed) {
+        return Err(QueryError::TransactionAborted);
+    }
+    let tbl = catalog.table_by_slot(fast.table_slot);
+    if fast.unique {
+        let rid = if fast.is_int && fast.col_type == TypeId::Int {
+            let i = match lit {
+                FastLiteral::Int(v) | FastLiteral::Owned(Literal::Int(v)) => *v,
+                _ => return Ok(None),
+            };
+            #[cfg(feature = "testing")]
+            work_stats::record_index_probe();
+            tbl.index_lookup_unique_int_by_slot(fast.indexed_col_slot, i)
+        } else {
+            let Some(key_val) = fast_literal_to_exact_value(lit, fast.col_type) else {
+                return Ok(None);
+            };
+            #[cfg(feature = "testing")]
+            work_stats::record_index_probe();
+            tbl.index_lookup_unique_by_slot(fast.indexed_col_slot, &key_val)
+        };
+        let rows = match rid {
+            Some(rid) => {
+                #[cfg(feature = "testing")]
+                work_stats::record_heap_fetch();
+                let row_opt = match &fast.proj_indices {
+                    None => tbl.get(rid).map_err(QueryError::from_storage_io)?,
+                    Some(proj) => tbl
+                        .get_projected(rid, proj)
+                        .map_err(QueryError::from_storage_io)?,
+                };
+                match row_opt {
+                    Some(row) => vec![row],
+                    None => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        };
+        return Ok(Some(QueryResult::Rows {
+            columns: fast.columns.clone(),
+            rows,
+        }));
+    }
+
+    let Some(key_val) = fast_literal_to_exact_value(lit, fast.col_type) else {
+        return Ok(None);
+    };
+    if tbl.index_is_hot_by_slot(fast.indexed_col_slot, &key_val) {
+        return Ok(None);
+    }
+    #[cfg(feature = "testing")]
+    work_stats::record_index_probe();
+    let rids = tbl.index_lookup_all_by_slot(fast.indexed_col_slot, &key_val);
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(rids.len());
+    let mut cancel = crate::cancel::CancelCheck::new();
+    for chunk in rids.chunks(4_096) {
+        for _ in chunk {
+            cancel.tick()?;
+            #[cfg(feature = "testing")]
+            work_stats::record_heap_fetch();
+        }
+        match &fast.proj_indices {
+            None => {
+                if chunk.len() == 1 {
+                    if let Some(row) = tbl.get(chunk[0]).map_err(QueryError::from_storage_io)? {
+                        rows.push(row);
+                    }
+                } else {
+                    let fetched = tbl
+                        .get_many(chunk, 16)
+                        .map_err(QueryError::from_storage_io)?;
+                    rows.extend(fetched.into_iter().flatten());
+                }
+            }
+            Some(proj) => {
+                if chunk.len() == 1 {
+                    if let Some(row) = tbl
+                        .get_projected(chunk[0], proj)
+                        .map_err(QueryError::from_storage_io)?
+                    {
+                        rows.push(row);
+                    }
+                } else {
+                    let fetched = tbl
+                        .get_many_projected(chunk, proj, 16)
+                        .map_err(QueryError::from_storage_io)?;
+                    rows.extend(fetched.into_iter().flatten());
+                }
+            }
+        }
+    }
+    Ok(Some(QueryResult::Rows {
+        columns: fast.columns.clone(),
+        rows,
+    }))
+}
+
 /// Map a read-only executor result into the read-only-engine surface: the
 /// internal "this statement writes" sentinel ([`QueryError::ReadonlyNeedsWrite`])
 /// becomes the terminal, operator-facing [`QueryError::ReadonlyMode`]. There is
@@ -324,12 +582,14 @@ fn plan_reads_dirty_view(plan: &PlanNode, views: &ViewRegistry) -> bool {
         PlanNode::SeqScan { table }
         | PlanNode::AliasScan { table, .. }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
         | PlanNode::OrderedExprIndexScan { table, .. } => views.is_dirty(table),
 
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -469,6 +729,7 @@ fn collect_dirty_scanned_views(plan: &PlanNode, views: &ViewRegistry, out: &mut 
         PlanNode::SeqScan { table }
         | PlanNode::AliasScan { table, .. }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
@@ -479,6 +740,7 @@ fn collect_dirty_scanned_views(plan: &PlanNode, views: &ViewRegistry, out: &mut 
         }
 
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -962,6 +1224,21 @@ impl Engine {
         false
     }
 
+    /// Whether `force_generic_path` is active, without recording a check-site
+    /// name. Used by cache-hit shortcuts that do not fire on single-shot
+    /// fresh-engine runs so parity tests still divert them cleanly.
+    #[cfg(feature = "testing")]
+    #[inline]
+    pub(in crate::executor) fn is_generic_path_forced(&self) -> bool {
+        self.force_generic_path
+    }
+
+    #[cfg(not(feature = "testing"))]
+    #[inline]
+    pub(in crate::executor) fn is_generic_path_forced(&self) -> bool {
+        false
+    }
+
     /// Compile `predicate` into a byte-level closure, unless fast paths are
     /// suppressed. This is the single entry point every executor site uses, so
     /// [`Engine::set_force_generic_path`] cannot be bypassed by a caller that
@@ -1307,27 +1584,77 @@ impl Engine {
         crate::cancel::check()?;
         // Hot path: tracing disabled. Zero syscalls, zero formatting.
         if !tracing::enabled!(Level::INFO) {
-            // D9: try the plan cache first. Canonicalisation lexes the
-            // query once; on a hit we skip the parser and planner entirely.
-            if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
-                let cached = self
-                    .plan_cache
-                    .lock()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .get_with_substitution(hash, &canonical, &literals);
-                if let Some(plan) = cached {
-                    let plan = self.lower(&plan)?;
-                    let result = self.execute_lowered(&plan);
-                    return result;
+            // D9: try the plan cache first. Fast ASCII canonicalisation avoids
+            // heap allocations on cache hits; generation-valid point lookups
+            // execute directly without plan cloning or lowering.
+            if let Ok(form) = canonicalize_fast(input) {
+                let hash = form.hash;
+                let struct_gen = self.catalog.structure_generation();
+                let is_forced = self.is_generic_path_forced();
+                let mut hit_plan: Option<(PlanNode, bool)> = None;
+                {
+                    let cache = self.plan_cache.get_mut().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                    })?;
+                    match cache.lookup_ref(hash, form.canonical_bytes(), struct_gen) {
+                        CacheLookup::PointFast(fast, template) => {
+                            if !is_forced && !self.view_registry.is_dirty(&fast.table_name) {
+                                if let Some(lit) = form.single_literal() {
+                                    if let Some(res) = try_execute_point_index_fast(
+                                        &self.catalog,
+                                        &self.transaction_aborted,
+                                        self.poisoned,
+                                        fast,
+                                        lit,
+                                    )? {
+                                        return Ok(res);
+                                    }
+                                }
+                            }
+                            let lits = form.to_literals_vec();
+                            hit_plan = Some((substitute_plan_clone(template, &lits), false));
+                        }
+                        CacheLookup::Plan {
+                            template,
+                            needs_fast_refresh,
+                        } => {
+                            let lits = form.to_literals_vec();
+                            hit_plan =
+                                Some((substitute_plan_clone(template, &lits), needs_fast_refresh));
+                        }
+                        CacheLookup::Miss => {}
+                    }
+                }
+                if let Some((plan, needs_fast_refresh)) = hit_plan {
+                    if needs_fast_refresh {
+                        let refreshed =
+                            build_point_index_fast(&self.catalog, &plan, form.literal_count());
+                        self.plan_cache
+                            .get_mut()
+                            .map_err(|e| {
+                                QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                            })?
+                            .update_point_fast(hash, form.canonical_bytes(), refreshed, struct_gen);
+                    }
+                    let lowered = self.lower(&plan)?;
+                    return self.execute_lowered(&lowered);
                 }
                 // Miss — plan, insert, execute.
                 let (raw, plan) = self.plan_text_and_lower(input)?;
+                let lit_count = form.literal_count();
+                let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
                 self.plan_cache
-                    .lock()
+                    .get_mut()
                     .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .insert(hash, canonical, raw, literals.len());
-                let result = self.execute_lowered(&plan);
-                return result;
+                    .insert_with_fast(
+                        hash,
+                        form.into_canonical_vec(),
+                        raw,
+                        lit_count,
+                        point_fast,
+                        struct_gen,
+                    );
+                return self.execute_lowered(&plan);
             }
             // Lex error — fall through to the planner so the caller gets a
             // consistent error shape.
@@ -1396,31 +1723,78 @@ impl Engine {
             .map_err(|e| QueryError::Parse(e.to_string()))?;
 
         if !tracing::enabled!(Level::INFO) {
-            if let Ok((hash, canonical, literals)) = canonicalize_with_form(&parsed.canonical_powql)
-            {
+            if let Ok(form) = canonicalize_fast(&parsed.canonical_powql) {
                 let hash = if crate::sql::statement_has_aggregate(&parsed.statement) {
-                    sql_raw_cache_hash(hash)
+                    sql_raw_cache_hash(form.hash)
                 } else {
-                    hash
+                    form.hash
                 };
-                let cached = self
-                    .plan_cache
-                    .lock()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .get_with_substitution(hash, &canonical, &literals);
-                if let Some(plan) = cached {
-                    let plan = self.lower(&plan)?;
-                    let result = self.execute_lowered(&plan);
-                    return result;
+                let struct_gen = self.catalog.structure_generation();
+                let is_forced = self.is_generic_path_forced();
+                let mut hit_plan: Option<(PlanNode, bool)> = None;
+                {
+                    let cache = self.plan_cache.get_mut().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                    })?;
+                    match cache.lookup_ref(hash, form.canonical_bytes(), struct_gen) {
+                        CacheLookup::PointFast(fast, template) => {
+                            if !is_forced && !self.view_registry.is_dirty(&fast.table_name) {
+                                if let Some(lit) = form.single_literal() {
+                                    if let Some(res) = try_execute_point_index_fast(
+                                        &self.catalog,
+                                        &self.transaction_aborted,
+                                        self.poisoned,
+                                        fast,
+                                        lit,
+                                    )? {
+                                        return Ok(res);
+                                    }
+                                }
+                            }
+                            let lits = form.to_literals_vec();
+                            hit_plan = Some((substitute_plan_clone(template, &lits), false));
+                        }
+                        CacheLookup::Plan {
+                            template,
+                            needs_fast_refresh,
+                        } => {
+                            let lits = form.to_literals_vec();
+                            hit_plan =
+                                Some((substitute_plan_clone(template, &lits), needs_fast_refresh));
+                        }
+                        CacheLookup::Miss => {}
+                    }
+                }
+                if let Some((plan, needs_fast_refresh)) = hit_plan {
+                    if needs_fast_refresh {
+                        let refreshed =
+                            build_point_index_fast(&self.catalog, &plan, form.literal_count());
+                        self.plan_cache
+                            .get_mut()
+                            .map_err(|e| {
+                                QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                            })?
+                            .update_point_fast(hash, form.canonical_bytes(), refreshed, struct_gen);
+                    }
+                    let lowered = self.lower(&plan)?;
+                    return self.execute_lowered(&lowered);
                 }
 
                 let (raw, plan) = self.plan_and_lower_cacheable(parsed.statement)?;
+                let lit_count = form.literal_count();
+                let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
                 self.plan_cache
-                    .lock()
+                    .get_mut()
                     .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .insert(hash, canonical, raw, literals.len());
-                let result = self.execute_lowered(&plan);
-                return result;
+                    .insert_with_fast(
+                        hash,
+                        form.into_canonical_vec(),
+                        raw,
+                        lit_count,
+                        point_fast,
+                        struct_gen,
+                    );
+                return self.execute_lowered(&plan);
             }
         }
 
@@ -1443,27 +1817,73 @@ impl Engine {
             return Err(QueryError::ReadonlyNeedsWrite);
         }
 
-        if let Ok((hash, canonical, literals)) = canonicalize_with_form(&parsed.canonical_powql) {
+        if let Ok(form) = canonicalize_fast(&parsed.canonical_powql) {
             let hash = if crate::sql::statement_has_aggregate(&parsed.statement) {
-                sql_raw_cache_hash(hash)
+                sql_raw_cache_hash(form.hash)
             } else {
-                hash
+                form.hash
             };
-            let cached = self
+            let struct_gen = self.catalog.structure_generation();
+            let lookup = self
                 .plan_cache
                 .lock()
                 .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                .get_with_substitution(hash, &canonical, &literals);
-            if let Some(plan) = cached {
-                let plan = self.lower(&plan)?;
-                return self.execute_plan_readonly(&plan);
+                .lookup_readonly(
+                    hash,
+                    form.canonical_bytes(),
+                    || form.to_literals_vec(),
+                    struct_gen,
+                    is_read_only_plan,
+                );
+            match lookup {
+                ReadonlyCacheLookup::NotReadOnly => {
+                    return Err(QueryError::ReadonlyNeedsWrite);
+                }
+                ReadonlyCacheLookup::PointFast(fast) => {
+                    if !self.is_generic_path_forced()
+                        && !self.view_registry.is_dirty(&fast.table_name)
+                    {
+                        if let Some(lit) = form.single_literal() {
+                            if let Some(res) = try_execute_point_index_fast(
+                                &self.catalog,
+                                &self.transaction_aborted,
+                                self.poisoned,
+                                &fast,
+                                lit,
+                            )? {
+                                return Ok(res);
+                            }
+                        }
+                    }
+                    let plan = self.plan_and_lower(parsed.statement)?;
+                    return self.execute_plan_readonly(&plan);
+                }
+                ReadonlyCacheLookup::Plan(plan) => {
+                    let lowered = self.lower(&plan)?;
+                    return self.execute_plan_readonly(&lowered);
+                }
+                ReadonlyCacheLookup::Miss | ReadonlyCacheLookup::Collision => {
+                    let (raw, plan) = self.plan_and_lower_cacheable(parsed.statement)?;
+                    let lit_count = form.literal_count();
+                    let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
+                    let mut cache = self.plan_cache.lock().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                    })?;
+                    if matches!(lookup, ReadonlyCacheLookup::Miss) {
+                        cache.misses += 1;
+                    }
+                    cache.insert_with_fast(
+                        hash,
+                        form.into_canonical_vec(),
+                        raw,
+                        lit_count,
+                        point_fast,
+                        struct_gen,
+                    );
+                    drop(cache);
+                    return self.execute_plan_readonly(&plan);
+                }
             }
-            let (raw, plan) = self.plan_and_lower_cacheable(parsed.statement)?;
-            self.plan_cache
-                .lock()
-                .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                .insert(hash, canonical, raw, literals.len());
-            return self.execute_plan_readonly(&plan);
         }
 
         let plan = self.plan_and_lower(parsed.statement)?;
@@ -1636,38 +2056,101 @@ impl Engine {
         // `execute_powql*` does not reset the outer frame's accounting.
         let _budget = self.enter_memory_budget();
         crate::cancel::check()?;
-        // Parse the statement first so we can classify read vs. write
-        // without touching the catalog. This is the same lex+parse cost
-        // the hot path would pay anyway.
+
+        // Check the plan cache before parsing: on a hit, canonical bytes already
+        // identify a previously parsed plan and `is_read_only_plan` classifies
+        // read vs. write without re-running the parser.
+        if let Ok(form) = canonicalize_fast(input) {
+            let hash = form.hash;
+            let struct_gen = self.catalog.structure_generation();
+            let lookup = self
+                .plan_cache
+                .lock()
+                .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
+                .lookup_readonly(
+                    hash,
+                    form.canonical_bytes(),
+                    || form.to_literals_vec(),
+                    struct_gen,
+                    is_read_only_plan,
+                );
+            match lookup {
+                ReadonlyCacheLookup::NotReadOnly => {
+                    return Err(QueryError::ReadonlyNeedsWrite);
+                }
+                ReadonlyCacheLookup::PointFast(fast) => {
+                    if !self.is_generic_path_forced()
+                        && !self.view_registry.is_dirty(&fast.table_name)
+                    {
+                        if let Some(lit) = form.single_literal() {
+                            if let Some(res) = try_execute_point_index_fast(
+                                &self.catalog,
+                                &self.transaction_aborted,
+                                self.poisoned,
+                                &fast,
+                                lit,
+                            )? {
+                                return Ok(res);
+                            }
+                        }
+                    }
+                    let lits = form.to_literals_vec();
+                    let plan_opt = self
+                        .plan_cache
+                        .lock()
+                        .map_err(|e| {
+                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                        })?
+                        .clone_substituted_if_present(hash, form.canonical_bytes(), &lits);
+                    let lowered = if let Some(plan) = plan_opt {
+                        self.lower(&plan)?
+                    } else {
+                        let stmt = crate::parser::parse(input)
+                            .map_err(|e| QueryError::Parse(e.to_string()))?;
+                        if !is_read_only_statement(&stmt) {
+                            return Err(QueryError::ReadonlyNeedsWrite);
+                        }
+                        self.plan_and_lower(stmt)?
+                    };
+                    return self.execute_plan_readonly(&lowered);
+                }
+                ReadonlyCacheLookup::Plan(plan) => {
+                    let lowered = self.lower(&plan)?;
+                    return self.execute_plan_readonly(&lowered);
+                }
+                ReadonlyCacheLookup::Miss | ReadonlyCacheLookup::Collision => {
+                    let stmt = crate::parser::parse(input)
+                        .map_err(|e| QueryError::Parse(e.to_string()))?;
+                    if !is_read_only_statement(&stmt) {
+                        return Err(QueryError::ReadonlyNeedsWrite);
+                    }
+                    let (raw, plan) = self.plan_and_lower_cacheable(stmt)?;
+                    let lit_count = form.literal_count();
+                    let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
+                    let mut cache = self.plan_cache.lock().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                    })?;
+                    if matches!(lookup, ReadonlyCacheLookup::Miss) {
+                        cache.misses += 1;
+                    }
+                    cache.insert_with_fast(
+                        hash,
+                        form.into_canonical_vec(),
+                        raw,
+                        lit_count,
+                        point_fast,
+                        struct_gen,
+                    );
+                    drop(cache);
+                    return self.execute_plan_readonly(&plan);
+                }
+            }
+        }
+        // Lex error — fall through to the parser for a consistent error shape.
         let stmt = crate::parser::parse(input).map_err(|e| QueryError::Parse(e.to_string()))?;
         if !is_read_only_statement(&stmt) {
             return Err(QueryError::ReadonlyNeedsWrite);
         }
-
-        // Try the plan cache first — identical hash scheme to
-        // `execute_powql` so both paths share cache state. The mutex
-        // section is just a hashmap lookup + plan clone.
-        if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
-            let cached = self
-                .plan_cache
-                .lock()
-                .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                .get_with_substitution(hash, &canonical, &literals);
-            if let Some(plan) = cached {
-                let plan = self.lower(&plan)?;
-                return self.execute_plan_readonly(&plan);
-            }
-            // Miss: plan + insert + execute. The planner is pure, so this
-            // is safe from `&self`.
-            let (raw, plan) = self.plan_and_lower_cacheable(stmt)?;
-            self.plan_cache
-                .lock()
-                .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                .insert(hash, canonical, raw, literals.len());
-            return self.execute_plan_readonly(&plan);
-        }
-        // Lex error — fall through to the planner for a consistent error
-        // shape (though `parse` above would usually have caught it).
         let plan = self.plan_and_lower(stmt)?;
         self.execute_plan_readonly(&plan)
     }
@@ -1706,8 +2189,13 @@ impl Engine {
         // Mirror the mutable path: reject a stray aggregate FunctionCall, an
         // unknown table or column, a mistyped comparison or JSON path base and
         // a negative slice count before evaluating any row (see `dispatch_mut`
-        // for the rationale).
+        // for the rationale). Validated once at the top level; recursive calls
+        // go to `dispatch_readonly_validated`.
         validate_plan(&self.catalog, plan)?;
+        self.dispatch_readonly_validated(plan)
+    }
+
+    fn dispatch_readonly_validated(&self, plan: &PlanNode) -> Result<QueryResult, QueryError> {
         match plan {
             PlanNode::ExprIndexScan { .. }
             | PlanNode::ExprRangeScan { .. }
@@ -1759,11 +2247,24 @@ impl Engine {
                 let mut rows: Vec<Vec<Value>> = Vec::new();
                 for item in self.catalog.scan(table).map_err(|e| e.to_string())? {
                     let (_, row) = item.map_err(crate::result::QueryError::from_storage_io)?;
+                    #[cfg(feature = "testing")]
+                    work_stats::record_seq_row();
                     cancel.tick()?;
                     rows.push(row);
                 }
                 Ok(QueryResult::Rows { columns, rows })
             }
+
+            PlanNode::Alias { input, alias } => match self.dispatch_readonly_validated(input)? {
+                QueryResult::Rows { columns, rows } => Ok(QueryResult::Rows {
+                    columns: columns
+                        .into_iter()
+                        .map(|c| format!("{alias}.{c}"))
+                        .collect(),
+                    rows,
+                }),
+                _ => Err("alias requires row input".into()),
+            },
 
             PlanNode::NestedProject { input, fields } => {
                 // Dirty child views were escalated by the preflight above;
@@ -1785,7 +2286,7 @@ impl Engine {
                     } else {
                         fields
                     };
-                let parent = self.dispatch_readonly(input)?;
+                let parent = self.dispatch_readonly_validated(input)?;
                 self.execute_nested_project(parent, fields)
             }
 
@@ -1822,14 +2323,17 @@ impl Engine {
                             #[cfg(feature = "testing")]
                             work_stats::record_heap_fetch();
                         }
-                        let fetched = if chunk.len() == 1 {
-                            vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                        if chunk.len() == 1 {
+                            if let Some(row) =
+                                tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?
+                            {
+                                rows.push(row);
+                            }
                         } else {
-                            tbl.get_many(chunk, 16)
-                                .map_err(QueryError::from_storage_io)?
-                        };
-                        for row in fetched.into_iter().flatten() {
-                            rows.push(row);
+                            let fetched = tbl
+                                .get_many(chunk, 16)
+                                .map_err(QueryError::from_storage_io)?;
+                            rows.extend(fetched.into_iter().flatten());
                         }
                     }
                     return Ok(QueryResult::Rows { columns, rows });
@@ -1880,6 +2384,32 @@ impl Engine {
                     }
                 }
                 Ok(QueryResult::Rows { columns, rows })
+            }
+
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                if self.view_registry.is_dirty(table) {
+                    return Err(QueryError::ReadonlyNeedsWrite);
+                }
+                if let Some(result) =
+                    self.execute_index_multi_scan(table, column, keys, None, None)?
+                {
+                    return Ok(result);
+                }
+                let fallback = PlanNode::Filter {
+                    input: Box::new(PlanNode::SeqScan {
+                        table: table.clone(),
+                    }),
+                    predicate: Expr::InList {
+                        expr: Box::new(Expr::Field(column.clone())),
+                        list: keys.clone(),
+                        negated: false,
+                    },
+                };
+                self.dispatch_readonly(&fallback)
             }
 
             PlanNode::RangeScan {
@@ -2084,7 +2614,7 @@ impl Engine {
 
                 // Correlated subquery path: per-row materialisation.
                 if contains_subquery(predicate) {
-                    let result = self.dispatch_readonly(input)?;
+                    let result = self.dispatch_readonly_validated(input)?;
                     return match result {
                         QueryResult::Rows { columns, rows } => {
                             let mut filtered = Vec::new();
@@ -2113,7 +2643,9 @@ impl Engine {
                 // (mirrors the mutable path). Pure `&self`, so it is shared.
                 if matches!(
                     input.as_ref(),
-                    PlanNode::IndexScan { .. } | PlanNode::ExprIndexScan { .. }
+                    PlanNode::IndexScan { .. }
+                        | PlanNode::IndexMultiScan { .. }
+                        | PlanNode::ExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.try_filter_index_residual_fast(input, predicate)? {
                         return Ok(result);
@@ -2191,7 +2723,7 @@ impl Engine {
                 }
 
                 // General path.
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         let mut cancel = crate::cancel::CancelCheck::new();
@@ -2219,6 +2751,25 @@ impl Engine {
                         | PlanNode::OrderedExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.execute_expression_index_plan(input, Some(fields))? {
+                        return Ok(result);
+                    }
+                }
+                if let PlanNode::IndexMultiScan {
+                    table,
+                    column,
+                    keys,
+                } = input.as_ref()
+                {
+                    if self.view_registry.is_dirty(table) {
+                        return Err(QueryError::ReadonlyNeedsWrite);
+                    }
+                    if let Some(result) = self.execute_index_multi_scan(
+                        table,
+                        column,
+                        keys,
+                        Some(fields),
+                        Some("readonly:project-over-index-multi-scan"),
+                    )? {
                         return Ok(result);
                     }
                 }
@@ -2265,15 +2816,19 @@ impl Engine {
                             for _ in chunk {
                                 cancel.tick()?;
                             }
-                            let fetched = if chunk.len() == 1 {
-                                vec![tbl
+                            if chunk.len() == 1 {
+                                if let Some(row) = tbl
                                     .get_projected(chunk[0], &proj_indices)
-                                    .map_err(QueryError::from_storage_io)?]
-                            } else {
-                                tbl.get_many_projected(chunk, &proj_indices, 16)
                                     .map_err(QueryError::from_storage_io)?
-                            };
-                            rows.extend(fetched.into_iter().flatten());
+                                {
+                                    rows.push(row);
+                                }
+                            } else {
+                                let fetched = tbl
+                                    .get_many_projected(chunk, &proj_indices, 16)
+                                    .map_err(QueryError::from_storage_io)?;
+                                rows.extend(fetched.into_iter().flatten());
+                            }
                         }
                         return Ok(QueryResult::Rows {
                             columns: proj_columns,
@@ -2353,7 +2908,7 @@ impl Engine {
                 }
 
                 // Generic path.
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         plan_exec::project_materialized_rows(columns, rows, fields)
@@ -2363,7 +2918,7 @@ impl Engine {
             }
 
             PlanNode::Sort { input, keys } => {
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, mut rows } => {
                         if rows.len() > MAX_SORT_ROWS {
@@ -2435,7 +2990,7 @@ impl Engine {
                         return Ok(result);
                     }
                 }
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 let n = match count {
                     Expr::Literal(Literal::Int(v)) => *v as usize,
                     _ => return Err("limit must be integer literal".into()),
@@ -2458,7 +3013,7 @@ impl Engine {
             }
 
             PlanNode::Offset { input, count } => {
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 let n = match count {
                     Expr::Literal(Literal::Int(v)) => *v as usize,
                     _ => return Err("offset must be integer literal".into()),
@@ -2646,7 +3201,7 @@ impl Engine {
                 }
 
                 // Generic path.
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         aggregate_rows(*function, argument.as_ref(), &columns, &rows)
@@ -2656,7 +3211,7 @@ impl Engine {
             }
 
             PlanNode::Distinct { input } => {
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         let mut seen = std::collections::HashSet::new();
@@ -2700,7 +3255,7 @@ impl Engine {
                         self.query_memory_limit,
                     );
                 }
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         // WS2: byte-budget guard on the GROUP BY input buffer
@@ -2725,8 +3280,8 @@ impl Engine {
                 on,
                 kind,
             } => {
-                let left_result = self.dispatch_readonly(left)?;
-                let right_result = self.dispatch_readonly(right)?;
+                let left_result = self.dispatch_readonly_validated(left)?;
+                let right_result = self.dispatch_readonly_validated(right)?;
                 let (left_columns, left_rows) = match left_result {
                     QueryResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("join left side must produce rows".into()),
@@ -2752,13 +3307,13 @@ impl Engine {
             }
 
             PlanNode::Window { input, windows } => {
-                let result = self.dispatch_readonly(input)?;
+                let result = self.dispatch_readonly_validated(input)?;
                 execute_window(result, windows, self.query_memory_limit)
             }
 
             PlanNode::Union { left, right, all } => {
-                let left_result = self.dispatch_readonly(left)?;
-                let right_result = self.dispatch_readonly(right)?;
+                let left_result = self.dispatch_readonly_validated(left)?;
+                let right_result = self.dispatch_readonly_validated(right)?;
                 let (left_cols, left_rows) = match left_result {
                     QueryResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("UNION requires query results on left side".into()),
@@ -2822,6 +3377,7 @@ impl Engine {
         match plan {
             PlanNode::SeqScan { table }
             | PlanNode::IndexScan { table, .. }
+            | PlanNode::IndexMultiScan { table, .. }
             | PlanNode::RangeScan { table, .. }
             | PlanNode::ExprIndexScan { table, .. }
             | PlanNode::ExprRangeScan { table, .. }
@@ -2833,6 +3389,11 @@ impl Engine {
                 s.columns
                     .iter()
                     .map(|column| format!("{alias}.{}", column.name))
+                    .collect()
+            }),
+            PlanNode::Alias { input, alias } => self.plan_output_columns(input).map(|cols| {
+                cols.into_iter()
+                    .map(|column| format!("{alias}.{column}"))
                     .collect()
             }),
             PlanNode::Filter { input, .. }

@@ -127,6 +127,513 @@ pub fn canonicalize_with_form(input: &str) -> Result<(u64, Vec<u8>, Vec<Literal>
     Ok((sink.hash, sink.bytes, literals))
 }
 
+/// Zero-copy literal captured by [`canonicalize_fast`]. Plain unescaped ASCII
+/// strings borrow directly from the query text so cache-hit lookup avoids
+/// per-token heap allocations.
+#[derive(Debug, Clone)]
+pub(crate) enum FastLiteral<'a> {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(&'a str),
+    Owned(Literal),
+}
+
+impl FastLiteral<'_> {
+    #[inline]
+    pub(crate) fn to_literal(&self) -> Literal {
+        match self {
+            FastLiteral::Int(v) => Literal::Int(*v),
+            FastLiteral::Float(v) => Literal::Float(*v),
+            FastLiteral::Bool(v) => Literal::Bool(*v),
+            FastLiteral::Str(s) => Literal::String((*s).to_string()),
+            FastLiteral::Owned(l) => l.clone(),
+        }
+    }
+}
+
+/// Stack-backed canonical form returned by [`canonicalize_fast`].
+///
+/// Ordinary queries (`<= 256` canonical bytes and `<= 4` literals) incur zero
+/// heap allocations. Queries with larger canonical forms, more literals,
+/// escapes, non-ASCII text, JSON paths, backticks, or `offset` clauses spill
+/// or fall back transparently to [`canonicalize_with_form`], producing
+/// byte-for-byte identical `(hash, canonical_bytes, literals)`.
+pub(crate) struct FastCanonicalForm<'a> {
+    pub(crate) hash: u64,
+    bytes_buf: [u8; 256],
+    bytes_len: usize,
+    bytes_heap: Option<Vec<u8>>,
+    lits_buf: [Option<FastLiteral<'a>>; 4],
+    lits_len: usize,
+    lits_heap: Option<Vec<Literal>>,
+}
+
+impl<'a> FastCanonicalForm<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hash: FNV_OFFSET,
+            bytes_buf: [0u8; 256],
+            bytes_len: 0,
+            bytes_heap: None,
+            lits_buf: [None, None, None, None],
+            lits_len: 0,
+            lits_heap: None,
+        }
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.hash ^= b as u64;
+        self.hash = self.hash.wrapping_mul(FNV_PRIME);
+        if let Some(ref mut heap) = self.bytes_heap {
+            heap.push(b);
+        } else if self.bytes_len < self.bytes_buf.len() {
+            self.bytes_buf[self.bytes_len] = b;
+            self.bytes_len += 1;
+        } else {
+            let mut heap = Vec::with_capacity(self.bytes_buf.len() * 2);
+            heap.extend_from_slice(&self.bytes_buf);
+            heap.push(b);
+            self.bytes_heap = Some(heap);
+        }
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, slice: &[u8]) {
+        for &b in slice {
+            self.hash ^= b as u64;
+            self.hash = self.hash.wrapping_mul(FNV_PRIME);
+        }
+        if let Some(ref mut heap) = self.bytes_heap {
+            heap.extend_from_slice(slice);
+        } else if self.bytes_len + slice.len() <= self.bytes_buf.len() {
+            self.bytes_buf[self.bytes_len..self.bytes_len + slice.len()].copy_from_slice(slice);
+            self.bytes_len += slice.len();
+        } else {
+            let mut heap = Vec::with_capacity((self.bytes_len + slice.len()).max(512));
+            heap.extend_from_slice(&self.bytes_buf[..self.bytes_len]);
+            heap.extend_from_slice(slice);
+            self.bytes_heap = Some(heap);
+        }
+    }
+
+    #[inline(always)]
+    fn push_literal(&mut self, lit: FastLiteral<'a>) {
+        if let Some(ref mut heap) = self.lits_heap {
+            heap.push(lit.to_literal());
+        } else if self.lits_len < self.lits_buf.len() {
+            self.lits_buf[self.lits_len] = Some(lit);
+            self.lits_len += 1;
+        } else {
+            let mut heap = Vec::with_capacity(8);
+            for slot in &mut self.lits_buf {
+                if let Some(existing) = slot.take() {
+                    heap.push(existing.to_literal());
+                }
+            }
+            heap.push(lit.to_literal());
+            self.lits_heap = Some(heap);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn canonical_bytes(&self) -> &[u8] {
+        match &self.bytes_heap {
+            Some(heap) => heap.as_slice(),
+            None => &self.bytes_buf[..self.bytes_len],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_canonical_vec(self) -> Vec<u8> {
+        match self.bytes_heap {
+            Some(heap) => heap,
+            None => self.bytes_buf[..self.bytes_len].to_vec(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn literal_count(&self) -> usize {
+        match &self.lits_heap {
+            Some(heap) => heap.len(),
+            None => self.lits_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn single_literal(&self) -> Option<&FastLiteral<'a>> {
+        if self.lits_heap.is_none() && self.lits_len == 1 {
+            self.lits_buf[0].as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn to_literals_vec(&self) -> Vec<Literal> {
+        match &self.lits_heap {
+            Some(heap) => heap.clone(),
+            None => self.lits_buf[..self.lits_len]
+                .iter()
+                .filter_map(|slot| slot.as_ref().map(FastLiteral::to_literal))
+                .collect(),
+        }
+    }
+}
+
+/// Fast single-pass ASCII canonicalizer into stack buffers, falling back to
+/// [`canonicalize_with_form`] for non-ASCII input, escapes, JSON paths,
+/// backtick quotes, `offset` clauses, or lex errors. Guaranteed to produce the
+/// exact same `(hash, canonical_bytes, literals)` as [`canonicalize_with_form`].
+pub(crate) fn canonicalize_fast(input: &str) -> Result<FastCanonicalForm<'_>, LexError> {
+    if let Some(form) = try_canonicalize_fast_ascii(input) {
+        return Ok(form);
+    }
+    let (hash, bytes, literals) = canonicalize_with_form(input)?;
+    let mut form = FastCanonicalForm::new();
+    form.hash = hash;
+    form.bytes_heap = Some(bytes);
+    if literals.len() <= 4 {
+        for lit in literals {
+            form.push_literal(FastLiteral::Owned(lit));
+        }
+    } else {
+        form.lits_heap = Some(literals);
+    }
+    Ok(form)
+}
+
+#[inline]
+fn keyword_canonical_tag(word: &[u8]) -> Option<u8> {
+    Some(match word {
+        b"type" => 0x10,
+        b"filter" => 0x11,
+        b"order" => 0x12,
+        b"limit" => 0x13,
+        b"insert" => 0x15,
+        b"update" => 0x16,
+        b"delete" => 0x17,
+        b"upsert" => 0x18,
+        b"returning" => 0x6F,
+        b"select" => 0x19,
+        b"required" => 0x1A,
+        b"default" => 0x22,
+        b"auto" => 0x24,
+        b"multi" => 0x1B,
+        b"link" => 0x1C,
+        b"index" => 0x1D,
+        b"unique" => 0x7E,
+        b"on" => 0x1E,
+        b"asc" => 0x1F,
+        b"desc" => 0x20,
+        b"and" => 0x21,
+        b"or" => 0x4E,
+        b"not" => 0x23,
+        b"exists" => 0x4F,
+        b"let" => 0x25,
+        b"as" => 0x26,
+        b"match" => 0x27,
+        b"group" => 0x28,
+        b"transaction" => 0x29,
+        b"view" => 0x2A,
+        b"materialized" | b"materialize" => 0x2B,
+        b"count" => 0x2C,
+        b"avg" => 0x2D,
+        b"sum" => 0x2E,
+        b"min" => 0x2F,
+        b"max" => 0x30,
+        b"raw" => 0x8F,
+        b"join" => 0x31,
+        b"inner" => 0x32,
+        b"left" => 0x33,
+        b"right" => 0x34,
+        b"outer" => 0x35,
+        b"cross" => 0x36,
+        b"distinct" => 0x37,
+        b"in" => 0x38,
+        b"between" => 0x39,
+        b"like" => 0x3A,
+        b"having" => 0x3B,
+        b"is" => 0x3C,
+        b"null" => 0x3D,
+        b"schema" => 0x3E,
+        b"describe" => 0x3F,
+        b"upper" => 0x50,
+        b"lower" => 0x51,
+        b"length" => 0x52,
+        b"trim" => 0x53,
+        b"substring" => 0x54,
+        b"concat" => 0x55,
+        b"case" => 0x56,
+        b"when" => 0x57,
+        b"then" => 0x58,
+        b"else" => 0x59,
+        b"end" => 0x5A,
+        b"alter" => 0x5B,
+        b"drop" => 0x5C,
+        b"add" => 0x5D,
+        b"column" => 0x5E,
+        b"refresh" => 0x5F,
+        b"union" => 0x67,
+        b"over" => 0x68,
+        b"partition" => 0x69,
+        b"row_number" => 0x6A,
+        b"rank" => 0x6B,
+        b"dense_rank" => 0x6C,
+        b"explain" => 0x6D,
+        b"conflict" => 0x6E,
+        b"abs" => 0x70,
+        b"round" => 0x71,
+        b"ceil" => 0x72,
+        b"floor" => 0x73,
+        b"sqrt" => 0x74,
+        b"pow" => 0x75,
+        b"now" => 0x76,
+        b"extract" => 0x77,
+        b"date_add" => 0x78,
+        b"date_diff" => 0x79,
+        b"json_type" => 0x0C,
+        b"json_text" => 0x0D,
+        b"cast" => 0x7A,
+        b"begin" => 0x7B,
+        b"commit" => 0x7C,
+        b"rollback" => 0x7D,
+        _ => return None,
+    })
+}
+
+fn try_canonicalize_fast_ascii(input: &str) -> Option<FastCanonicalForm<'_>> {
+    if !input.is_ascii() {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut form = FastCanonicalForm::new();
+
+    while pos < len {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if b == b'#' {
+            while pos < len && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if b == b'`' {
+            return None;
+        }
+        // Dot-ident: `.fieldname` or standalone `.`
+        if b == b'.' {
+            if pos + 1 < len {
+                let next = bytes[pos + 1];
+                if next == b'`' {
+                    return None;
+                }
+                if next.is_ascii_alphabetic() || next == b'_' {
+                    pos += 1;
+                    let start = pos;
+                    while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                        pos += 1;
+                    }
+                    let slice = &bytes[start..pos];
+                    form.push_byte(0x02);
+                    form.push_byte(slice.len() as u8);
+                    form.push_slice(slice);
+                    continue;
+                }
+            }
+            form.push_byte(0x66);
+            pos += 1;
+            continue;
+        }
+        // Param: `$name`
+        if b == b'$' {
+            pos += 1;
+            let start = pos;
+            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            let slice = &bytes[start..pos];
+            form.push_byte(0x03);
+            form.push_byte(slice.len() as u8);
+            form.push_slice(slice);
+            continue;
+        }
+        // Unescaped ASCII string literal
+        if b == b'"' {
+            pos += 1;
+            let start = pos;
+            while pos < len && bytes[pos] != b'"' {
+                if bytes[pos] == b'\\' {
+                    return None;
+                }
+                pos += 1;
+            }
+            if pos >= len {
+                return None;
+            }
+            if pos - start > 16 * 1024 * 1024 {
+                return None;
+            }
+            let s = &input[start..pos];
+            pos += 1;
+            form.push_literal(FastLiteral::Str(s));
+            form.push_byte(0xF2);
+            continue;
+        }
+        // Number (int or float)
+        if b.is_ascii_digit() || (b == b'-' && pos + 1 < len && bytes[pos + 1].is_ascii_digit()) {
+            let start = pos;
+            let neg = b == b'-';
+            if neg {
+                pos += 1;
+            }
+            let digits_start = pos;
+            let mut acc: i64 = 0;
+            while pos < len && bytes[pos].is_ascii_digit() {
+                if pos - digits_start < 18 {
+                    acc = acc * 10 + (bytes[pos] - b'0') as i64;
+                }
+                pos += 1;
+            }
+            let mut is_float = false;
+            if pos < len && bytes[pos] == b'.' && pos + 1 < len && bytes[pos + 1].is_ascii_digit() {
+                is_float = true;
+                pos += 1;
+                while pos < len && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+            }
+            if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                let mut look = pos + 1;
+                if look < len && (bytes[look] == b'+' || bytes[look] == b'-') {
+                    look += 1;
+                }
+                if look < len && bytes[look].is_ascii_digit() {
+                    pos = look;
+                    while pos < len && bytes[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                    is_float = true;
+                }
+            }
+            if is_float {
+                let value = input[start..pos].parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return None;
+                }
+                form.push_literal(FastLiteral::Float(value));
+                form.push_byte(0xF1);
+            } else {
+                let value = if pos - digits_start <= 18 {
+                    if neg {
+                        -acc
+                    } else {
+                        acc
+                    }
+                } else {
+                    input[start..pos].parse::<i64>().ok()?
+                };
+                form.push_literal(FastLiteral::Int(value));
+                form.push_byte(0xF0);
+            }
+            continue;
+        }
+        // Identifiers and keywords
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = pos;
+            while pos < len && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            let word = &bytes[start..pos];
+            if word == b"offset" {
+                // Delegate `offset` to the full path so `normalize_limit_offset_order`
+                // remains the single source of truth.
+                return None;
+            }
+            if word == b"true" {
+                form.push_literal(FastLiteral::Bool(true));
+                form.push_byte(0xF3);
+            } else if word == b"false" {
+                form.push_literal(FastLiteral::Bool(false));
+                form.push_byte(0xF3);
+            } else if let Some(tag) = keyword_canonical_tag(word) {
+                form.push_byte(tag);
+            } else {
+                form.push_byte(0x01);
+                form.push_byte(word.len() as u8);
+                form.push_slice(word);
+            }
+            continue;
+        }
+        // Two-char operators
+        if pos + 1 < len {
+            match (b, bytes[pos + 1]) {
+                (b':', b'=') => {
+                    form.push_byte(0x46);
+                    pos += 2;
+                    continue;
+                }
+                (b'-', b'>') => {
+                    // Delegate JSON paths (`->`) so structural segment hashing
+                    // stays single-sourced.
+                    return None;
+                }
+                (b'!', b'=') => {
+                    form.push_byte(0x41);
+                    pos += 2;
+                    continue;
+                }
+                (b'<', b'=') => {
+                    form.push_byte(0x44);
+                    pos += 2;
+                    continue;
+                }
+                (b'>', b'=') => {
+                    form.push_byte(0x45);
+                    pos += 2;
+                    continue;
+                }
+                (b'?', b'?') => {
+                    form.push_byte(0x49);
+                    pos += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Single-char operators & delimiters
+        let tag = match b {
+            b'=' => 0x40,
+            b'<' => 0x42,
+            b'>' => 0x43,
+            b'|' => 0x48,
+            b'+' => 0x4A,
+            b'-' => 0x4B,
+            b'*' => 0x4C,
+            b'/' => 0x4D,
+            b'{' => 0x60,
+            b'}' => 0x61,
+            b'(' => 0x62,
+            b')' => 0x63,
+            b',' => 0x64,
+            b':' => 0x65,
+            _ => return None,
+        };
+        form.push_byte(tag);
+        pos += 1;
+    }
+
+    // Token::Eof
+    form.push_byte(0x7F);
+    Some(form)
+}
+
 fn canonicalize_into<S: CanonSink>(input: &str, sink: S) -> Result<(S, Vec<Literal>), LexError> {
     let tokens = lex(input)?;
     // Normalize `offset <lit> limit <lit>` → `limit <lit> offset <lit>`.
@@ -909,5 +1416,66 @@ mod tests {
         let (symmetric, _) = canonicalize("Post group .id { n: sum(.id) }").unwrap();
         let (raw, _) = canonicalize("Post group .id { n: sum(raw .id) }").unwrap();
         assert_ne!(symmetric, raw);
+    }
+
+    #[test]
+    fn canonicalize_fast_matches_canonicalize_with_form_byte_for_byte() {
+        let queries = [
+            "Note filter .id = 42",
+            "Note filter .id = -9223372036854775808",
+            "Note filter .id = 9223372036854775807",
+            r#"Note filter .user_id = "u1" { .id, .title }"#,
+            r#"Note as t0 filter t0.user_id = "u1" { t0.id, t0.title, comments: Comment as c filter c.note_id = t0.id { c.id, c.body } }"#,
+            r#"KvOverflow filter .k in ("k1", "k2", "k3", "k4", "k5") { .id }"#,
+            "T filter .a >= 1.5 and .b <= -2.25e3 and .c != true and .d = false and .e = null",
+            "T filter .a = $1 and .b = $2 # trailing comment\n order .a desc limit 10",
+            "T order .a asc offset 5 limit 10",
+            r#"Post filter .data->tags->0 = "rust" and .data->"key" = 1"#,
+            r#"T filter .s = "escaped \"quote\" \n""#,
+            "T filter .`type` = 1",
+            "T filter .s = \"héllo\"",
+            "User filter .x ?? 0 > 1 + 2 * 3 - 4 / 2 | .y",
+            "insert T { id := 1, name := \"a\" } returning",
+            "upsert T on .id { id := 1 } on conflict update { name := \"b\" }",
+            "begin",
+            "commit",
+            "rollback",
+            "explain User group .city { .city, n: count(.id), s: sum(raw .age) } having n >= 2",
+        ];
+        for q in queries {
+            let (ref_h, ref_bytes, ref_lits) = canonicalize_with_form(q).unwrap();
+            let fast = canonicalize_fast(q).unwrap();
+            assert_eq!(fast.hash, ref_h, "hash mismatch for `{q}`");
+            assert_eq!(
+                fast.canonical_bytes(),
+                ref_bytes.as_slice(),
+                "canonical bytes mismatch for `{q}`"
+            );
+            assert_eq!(
+                fast.to_literals_vec(),
+                ref_lits,
+                "literals mismatch for `{q}`"
+            );
+        }
+        // Verify every single PowQL keyword produces the exact same canonical bytes.
+        for kw in crate::lexer::POWQL_KEYWORDS {
+            let (ref_h, ref_bytes, ref_lits) = canonicalize_with_form(kw).unwrap();
+            let fast = canonicalize_fast(kw).unwrap();
+            assert_eq!(fast.hash, ref_h, "keyword hash mismatch for `{kw}`");
+            assert_eq!(
+                fast.canonical_bytes(),
+                ref_bytes.as_slice(),
+                "keyword bytes mismatch for `{kw}`"
+            );
+            assert_eq!(fast.to_literals_vec(), ref_lits, "keyword lits for `{kw}`");
+        }
+        // Verify lex errors stay errors.
+        for bad in [
+            "T filter .a = \"unterminated",
+            "T @ 1",
+            "T filter .a = 1e9999",
+        ] {
+            assert!(canonicalize_fast(bad).is_err(), "expected err for `{bad}`");
+        }
     }
 }
