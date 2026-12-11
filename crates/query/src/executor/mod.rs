@@ -1523,7 +1523,15 @@ impl Engine {
         req_indices: &[u16],
         literals: Vec<Literal>,
     ) -> Result<QueryResult, QueryError> {
+        // The same statement-boundary checks the generic path makes in
+        // `execute_lowered` (`ensure_plan_allowed`): a poisoned engine or an
+        // aborted explicit transaction refuses the insert before anything else
+        // is looked at, so the error matches what `dispatch_mut` would return.
+        self.ensure_read_allowed()?;
         let mut values = std::mem::take(&mut self.insert_values_scratch);
+        // Build and validate the row first. Nothing has been written yet, so a
+        // type or missing-column error needs no statement rollback (which
+        // reopens the catalog) and leaves no trace.
         let build_res: Result<(), QueryError> = {
             let schema = self.catalog.table_by_slot(slot).schema();
             values.clear();
@@ -1580,6 +1588,25 @@ impl Engine {
             return Err(e);
         }
 
+        // Open the statement boundary exactly as `begin_plan_mutation` does
+        // for a `PlanNode::Insert`: a statement transaction (with its WAL
+        // BEGIN), then the conservative view-dirty flag, both BEFORE the row
+        // changes. Without it a failure after the heap write (for example the
+        // view-registry persist) left the row applied with its autocommit tx
+        // id pending, so the next statement committed an insert the client
+        // had been told failed. With it, `run_statement` sees an implicit
+        // transaction and rolls the row back on any error from here on.
+        let begun = self.begin_mutation_statement().and_then(|()| {
+            self.view_registry
+                .mark_dependents_dirty(&self.catalog.table_by_slot(slot).schema().table_name)
+                .map_err(QueryError::from_storage_io)
+        });
+        if let Err(e) = begun {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
         let insert_res = self
             .catalog
             .insert_by_slot(slot, &values)
@@ -1587,10 +1614,6 @@ impl Engine {
         values.clear();
         self.insert_values_scratch = values;
         insert_res?;
-
-        self.view_registry
-            .mark_dependents_dirty(&self.catalog.table_by_slot(slot).schema().table_name)
-            .map_err(QueryError::from_storage_io)?;
         Ok(QueryResult::Modified(1))
     }
 
