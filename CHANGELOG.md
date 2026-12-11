@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Grouped and constant-group aggregates now stream directly from on-disk heap
+  slots into per-group accounted accumulators on both mutable and concurrent
+  read-only execution surfaces instead of materializing full input rows and
+  collecting per-group row-index vectors (ENG-8085). Single-table `group`
+  queries (with or without fused filters, variable-length keys or aggregates,
+  `count(distinct ...)`, `having`, or expression keys) decode only referenced
+  columns, read overflow chains only for referenced spilled columns, preserve
+  first-seen group order, exact integer overflow checks, Neumaier compensated
+  float summation, and symmetric vs `raw` provenance, and charge per-group and
+  distinct-set state to the per-query memory budget before allocation so
+  high-cardinality queries refuse cleanly before overspending. Direct-column
+  projections over materialized results (such as `Project` above `GroupBy`)
+  now rename or move values without per-row cloning.
+
 ## [0.30.0] - 2026-12-11
 
 This minor release makes `like` escapes work, makes overflow integrity checks
