@@ -53,6 +53,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different rows; plain column keys and other expressions use the bounded
   path. Allocations are sized from the rows collected, never from the literal
   `limit`.
+- Aliased parent scans (`Note as t0 filter t0.user_id = ...`), including
+  parents of nested projections and link traversals, now lower onto column,
+  range, expression, and `IN`-list indexes while preserving alias scoping via
+  `PlanNode::Alias` instead of falling back to full table scans. Conjunction
+  lowering now ranks equality, range, expression-index, and `IN`-list
+  candidates by a unified bounded work estimate (including downstream
+  `ORDER BY` / `LIMIT` work) using O(log N + constant leaf) B-tree counts and
+  positional rank fallback, so selective ranges beat hot equalities regardless
+  of predicate order and estimation never walks the whole table.
+- Indexed `IN`-list probes now execute via `PlanNode::IndexMultiScan` on tables
+  that contain overflow rows as well as clean tables, pushing plain-field
+  projections through `Table::get_projected` / `get_many_projected` so
+  unselected overflow chains are never read and enforcing the per-query memory
+  budget per fetched chunk.
+- Indexed point lookups (`IndexScan` and plain-field `Project(IndexScan)`) now
+  use a zero-allocation ASCII canonicalizer, generation-guarded
+  `PointIndexFast` cache metadata (including plan-cache lookup before parsing
+  on read-only hits), single-pass plan validation, and zero-copy single-pass
+  inline row decoding.
 
 ### Changed
 
@@ -73,6 +92,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit.
 - When a grouped query hits more than one error, the error it reports may
   differ from earlier releases. The query still fails.
+- Queries served from an index evaluate their filter only on the rows the
+  index reads. An arithmetic fault (such as a division by zero) on a row the
+  index skips is therefore no longer raised. This now also covers `IN`-lists
+  on tables with overflow rows and aliased parents of nested projections,
+  which previously scanned the whole table.
 
 ### Added
 
@@ -80,6 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BTree::try_for_each_range_rev`, `BTree::try_for_each_composite_range_skip`,
   and `BTree::try_for_each_composite_range_rev` for forward and reverse
   range-bounded B+tree traversal with whole-leaf offset skipping.
+- `EXPLAIN` now reports the access path (`IndexProbe(...)` or `SeqScan(...)`)
+  selected for each nested projection child block using bounded index
+  statistics.
 
 ## [0.30.0] - 2026-12-11
 

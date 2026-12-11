@@ -1300,7 +1300,46 @@ fn plan_create_type(ct: CreateTypeExpr) -> Result<PlanNode, PlanError> {
 /// equality filter on that column. That means this rewrite is always safe
 /// regardless of schema/index state; it just unlocks the fast path when an
 /// index happens to exist.
+///
+/// A `ValueLit` key comes from a correlated outer value or a materialized
+/// subquery (`eval::value_to_expr`), and is accepted for `uuid` and `bytes`.
+/// A `ValueLit(DateTime)` is not: a non-unique `datetime` index keys a row
+/// written with an integer literal in the Int lane and a row keyed by
+/// `alter ... add index` in the DateTime lane (ENG-9337), so a DateTime probe
+/// misses the Int-lane rows. The planner has no catalog, so it cannot tell a
+/// unique index from a non-unique one, and the predicate stays on the scan.
+#[inline]
+fn is_index_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) => true,
+        Expr::ValueLit(value) => !matches!(value, powdb_storage::types::Value::DateTime(_)),
+        _ => false,
+    }
+}
+
+#[inline]
+pub(crate) fn field_name_for_alias<'a>(expr: &'a Expr, alias: Option<&str>) -> Option<&'a str> {
+    match expr {
+        Expr::Field(name) => Some(name.as_str()),
+        Expr::QualifiedField { qualifier, field } if alias == Some(qualifier.as_str()) => {
+            Some(field.as_str())
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn try_extract_eq_index_key(table: &str, pred: &Expr) -> Option<PlanNode> {
+    try_extract_eq_index_key_with_alias(table, None, pred)
+}
+
+/// Alias-aware variant of [`try_extract_eq_index_key`]. When `alias` is
+/// `Some(a)`, accepts `a.col` (and bare `.col`) as well as `a.col->path`,
+/// rejecting any other qualifier so alias scoping stays intact.
+pub(crate) fn try_extract_eq_index_key_with_alias(
+    table: &str,
+    alias: Option<&str>,
+    pred: &Expr,
+) -> Option<PlanNode> {
     let (lhs, op, rhs) = match pred {
         Expr::BinaryOp(lhs, op, rhs) => (lhs.as_ref(), *op, rhs.as_ref()),
         _ => return None,
@@ -1308,143 +1347,93 @@ pub(crate) fn try_extract_eq_index_key(table: &str, pred: &Expr) -> Option<PlanN
     if op != BinOp::Eq {
         return None;
     }
-    match (lhs, rhs) {
-        (path @ Expr::JsonPath { .. }, Expr::Literal(_)) => Some(PlanNode::ExprIndexScan {
-            table: table.to_string(),
-            path: stored_json_path(path)?,
-            key: rhs.clone(),
-        }),
-        (Expr::Literal(_), path @ Expr::JsonPath { .. }) => Some(PlanNode::ExprIndexScan {
-            table: table.to_string(),
-            path: stored_json_path(path)?,
-            key: lhs.clone(),
-        }),
-        (Expr::Field(name), Expr::Literal(_)) => Some(PlanNode::IndexScan {
-            table: table.to_string(),
-            column: name.clone(),
-            key: rhs.clone(),
-        }),
-        (Expr::Literal(_), Expr::Field(name)) => Some(PlanNode::IndexScan {
-            table: table.to_string(),
-            column: name.clone(),
-            key: lhs.clone(),
-        }),
-        _ => None,
+    if is_index_literal(rhs) {
+        if let Expr::JsonPath { .. } = lhs {
+            return Some(PlanNode::ExprIndexScan {
+                table: table.to_string(),
+                path: stored_json_path_with_alias(lhs, alias)?,
+                key: rhs.clone(),
+            });
+        }
+        if let Some(name) = field_name_for_alias(lhs, alias) {
+            return Some(PlanNode::IndexScan {
+                table: table.to_string(),
+                column: name.to_string(),
+                key: rhs.clone(),
+            });
+        }
     }
+    if is_index_literal(lhs) {
+        if let Expr::JsonPath { .. } = rhs {
+            return Some(PlanNode::ExprIndexScan {
+                table: table.to_string(),
+                path: stored_json_path_with_alias(rhs, alias)?,
+                key: lhs.clone(),
+            });
+        }
+        if let Some(name) = field_name_for_alias(rhs, alias) {
+            return Some(PlanNode::IndexScan {
+                table: table.to_string(),
+                column: name.to_string(),
+                key: lhs.clone(),
+            });
+        }
+    }
+    None
 }
 
 fn stored_json_path(expr: &Expr) -> Option<StoredJsonPathV1> {
-    JsonPathIdentityV1::from_expr(expr)?.bind_table_local(None)
+    stored_json_path_with_alias(expr, None)
+}
+
+fn stored_json_path_with_alias(expr: &Expr, alias: Option<&str>) -> Option<StoredJsonPathV1> {
+    JsonPathIdentityV1::from_expr(expr)?.bind_table_local(alias)
 }
 
 /// Extract a single range bound from a simple inequality predicate.
 /// Returns `(column, lower_bound, upper_bound)` where at most one bound is set.
 pub(crate) fn extract_single_bound(pred: &Expr) -> Option<RangeBound> {
+    extract_single_bound_with_alias(None, pred)
+}
+
+/// Alias-aware variant of [`extract_single_bound`]. Accepts `alias.col` and
+/// bare `.col` (plus `alias.col->path`) when `alias` is `Some`, rejecting any
+/// other qualifier.
+pub(crate) fn extract_single_bound_with_alias(
+    alias: Option<&str>,
+    pred: &Expr,
+) -> Option<RangeBound> {
     let (lhs, op, rhs) = match pred {
         Expr::BinaryOp(lhs, op, rhs) => (lhs.as_ref(), *op, rhs.as_ref()),
         _ => return None,
     };
-    match op {
-        // .col > literal  →  lower=(literal, exclusive)
-        BinOp::Gt => match (lhs, rhs) {
-            (Expr::Field(name), Expr::Literal(_)) => Some((
-                RangeTarget::Column(name.clone()),
-                Some((rhs.clone(), false)),
-                None,
-            )),
-            (Expr::Literal(_), Expr::Field(name)) => {
-                // literal > .col  →  col < literal  →  upper=(literal, exclusive)
-                Some((
-                    RangeTarget::Column(name.clone()),
-                    None,
-                    Some((lhs.clone(), false)),
-                ))
-            }
-            (path @ Expr::JsonPath { .. }, Expr::Literal(_)) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                Some((rhs.clone(), false)),
-                None,
-            )),
-            (Expr::Literal(_), path @ Expr::JsonPath { .. }) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                None,
-                Some((lhs.clone(), false)),
-            )),
-            _ => None,
-        },
-        // .col >= literal  →  lower=(literal, inclusive)
-        BinOp::Gte => match (lhs, rhs) {
-            (Expr::Field(name), Expr::Literal(_)) => Some((
-                RangeTarget::Column(name.clone()),
-                Some((rhs.clone(), true)),
-                None,
-            )),
-            (Expr::Literal(_), Expr::Field(name)) => Some((
-                RangeTarget::Column(name.clone()),
-                None,
-                Some((lhs.clone(), true)),
-            )),
-            (path @ Expr::JsonPath { .. }, Expr::Literal(_)) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                Some((rhs.clone(), true)),
-                None,
-            )),
-            (Expr::Literal(_), path @ Expr::JsonPath { .. }) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                None,
-                Some((lhs.clone(), true)),
-            )),
-            _ => None,
-        },
-        // .col < literal  →  upper=(literal, exclusive)
-        BinOp::Lt => match (lhs, rhs) {
-            (Expr::Field(name), Expr::Literal(_)) => Some((
-                RangeTarget::Column(name.clone()),
-                None,
-                Some((rhs.clone(), false)),
-            )),
-            (Expr::Literal(_), Expr::Field(name)) => Some((
-                RangeTarget::Column(name.clone()),
-                Some((lhs.clone(), false)),
-                None,
-            )),
-            (path @ Expr::JsonPath { .. }, Expr::Literal(_)) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                None,
-                Some((rhs.clone(), false)),
-            )),
-            (Expr::Literal(_), path @ Expr::JsonPath { .. }) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                Some((lhs.clone(), false)),
-                None,
-            )),
-            _ => None,
-        },
-        // .col <= literal  →  upper=(literal, inclusive)
-        BinOp::Lte => match (lhs, rhs) {
-            (Expr::Field(name), Expr::Literal(_)) => Some((
-                RangeTarget::Column(name.clone()),
-                None,
-                Some((rhs.clone(), true)),
-            )),
-            (Expr::Literal(_), Expr::Field(name)) => Some((
-                RangeTarget::Column(name.clone()),
-                Some((lhs.clone(), true)),
-                None,
-            )),
-            (path @ Expr::JsonPath { .. }, Expr::Literal(_)) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                None,
-                Some((rhs.clone(), true)),
-            )),
-            (Expr::Literal(_), path @ Expr::JsonPath { .. }) => Some((
-                RangeTarget::JsonPath(stored_json_path(path)?),
-                Some((lhs.clone(), true)),
-                None,
-            )),
-            _ => None,
-        },
-        _ => None,
+    let extract_target = |expr: &Expr| -> Option<RangeTarget> {
+        if let Expr::JsonPath { .. } = expr {
+            return Some(RangeTarget::JsonPath(stored_json_path_with_alias(
+                expr, alias,
+            )?));
+        }
+        field_name_for_alias(expr, alias).map(|name| RangeTarget::Column(name.to_string()))
+    };
+    let (target, is_lower, inclusive, lit) = match op {
+        // target > lit  -> lower exclusive; lit > target -> upper exclusive
+        BinOp::Gt if is_index_literal(rhs) => (extract_target(lhs)?, true, false, rhs),
+        BinOp::Gt if is_index_literal(lhs) => (extract_target(rhs)?, false, false, lhs),
+        // target >= lit -> lower inclusive; lit >= target -> upper inclusive
+        BinOp::Gte if is_index_literal(rhs) => (extract_target(lhs)?, true, true, rhs),
+        BinOp::Gte if is_index_literal(lhs) => (extract_target(rhs)?, false, true, lhs),
+        // target < lit  -> upper exclusive; lit < target -> lower exclusive
+        BinOp::Lt if is_index_literal(rhs) => (extract_target(lhs)?, false, false, rhs),
+        BinOp::Lt if is_index_literal(lhs) => (extract_target(rhs)?, true, false, lhs),
+        // target <= lit -> upper inclusive; lit <= target -> lower inclusive
+        BinOp::Lte if is_index_literal(rhs) => (extract_target(lhs)?, false, true, rhs),
+        BinOp::Lte if is_index_literal(lhs) => (extract_target(rhs)?, true, true, lhs),
+        _ => return None,
+    };
+    if is_lower {
+        Some((target, Some((lit.clone(), inclusive)), None))
+    } else {
+        Some((target, None, Some((lit.clone(), inclusive))))
     }
 }
 

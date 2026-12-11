@@ -82,6 +82,35 @@ pub struct IndexStats {
     pub empty_count: u64,
 }
 
+/// Result of a bounded B-tree range or key cardinality estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedRangeEstimate {
+    /// Estimated number of matching entries. Exact when `exact` is true.
+    pub estimated_rows: u64,
+    /// True when the full matching range fit within the bounded leaf walk.
+    pub exact: bool,
+    /// Number of leaf nodes inspected during estimation. Strictly bounded by a
+    /// small constant so planning never performs a table-sized walk.
+    pub visited_leaves: usize,
+}
+
+/// Default entry cap for exact bounded counting before falling back to O(log N)
+/// positional rank estimation.
+pub const DEFAULT_ESTIMATE_WALK_CAP: usize = 256;
+/// Maximum number of leaves inspected during bounded estimation.
+const DEFAULT_ESTIMATE_MAX_LEAVES: usize = 8;
+
+#[inline]
+fn bound_is_empty(start: Bound<&Value>, end: Bound<&Value>) -> bool {
+    match (start, end) {
+        (Bound::Included(s), Bound::Included(e)) => s > e,
+        (Bound::Included(s), Bound::Excluded(e))
+        | (Bound::Excluded(s), Bound::Included(e))
+        | (Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
+        _ => false,
+    }
+}
+
 /// How the tree's physical keys map to logical keys for distinct counting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyKind {
@@ -957,18 +986,257 @@ impl BTree {
     /// Inclusive range over raw typed keys. Empty/null side-set entries are
     /// deliberately excluded from range semantics.
     pub fn raw_range_rids(&self, start: Option<&Value>, end: Option<&Value>) -> Vec<RowId> {
-        self.ordered_pairs()
-            .into_iter()
-            .filter(|(key, _)| match start {
-                Some(bound) => key >= bound,
-                None => true,
-            })
-            .filter(|(key, _)| match end {
-                Some(bound) => key <= bound,
-                None => true,
-            })
-            .map(|(_, rid)| rid)
-            .collect()
+        let lo = start.map_or(Bound::Unbounded, Bound::Included);
+        let hi = end.map_or(Bound::Unbounded, Bound::Included);
+        self.collect_rids_in_bounds(lo, hi)
+    }
+
+    /// Collect all RowIds whose stored key falls inside `[start, end]` without
+    /// cloning stored keys. Leaves are binary-searched and matching RowId
+    /// slices are copied directly.
+    fn collect_rids_in_bounds(&self, start: Bound<&Value>, end: Bound<&Value>) -> Vec<RowId> {
+        if bound_is_empty(start, end) {
+            return Vec::new();
+        }
+        let mut node_id = self.root;
+        while let Node::Internal { keys, children } = &self.nodes[node_id] {
+            let pos = match start {
+                Bound::Included(v) => keys.partition_point(|k| k < v),
+                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Unbounded => 0,
+            };
+            node_id = children[pos];
+        }
+        let mut out = Vec::new();
+        let mut current = Some(node_id);
+        while let Some(nid) = current {
+            let Node::Leaf {
+                keys,
+                values,
+                next_leaf,
+            } = &self.nodes[nid]
+            else {
+                break;
+            };
+            let lo = match start {
+                Bound::Included(v) => keys.partition_point(|k| k < v),
+                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Unbounded => 0,
+            };
+            let hi = match end {
+                Bound::Included(v) => keys.partition_point(|k| k <= v),
+                Bound::Excluded(v) => keys.partition_point(|k| k < v),
+                Bound::Unbounded => keys.len(),
+            };
+            if hi > lo {
+                out.extend_from_slice(&values[lo..hi]);
+            }
+            if hi < keys.len() {
+                break;
+            }
+            current = *next_leaf;
+        }
+        out
+    }
+
+    /// Estimate the fractional position in `[0.0, 1.0]` of a stored key bound
+    /// in O(tree height) using internal-node fanout and leaf slot position.
+    fn key_fractional_rank(&self, bound: Bound<&Value>, is_upper: bool) -> f64 {
+        if matches!(bound, Bound::Unbounded) {
+            return if is_upper { 1.0 } else { 0.0 };
+        }
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        let mut node_id = self.root;
+        loop {
+            match &self.nodes[node_id] {
+                Node::Internal { keys, children } => {
+                    let m = children.len();
+                    if m == 0 {
+                        return lo;
+                    }
+                    let pos = match (bound, is_upper) {
+                        (Bound::Included(v), false) => keys.partition_point(|k| k < v),
+                        (Bound::Excluded(v), false) => keys.partition_point(|k| k <= v),
+                        (Bound::Included(v), true) => keys.partition_point(|k| k <= v),
+                        (Bound::Excluded(v), true) => keys.partition_point(|k| k < v),
+                        (Bound::Unbounded, _) => unreachable!(),
+                    };
+                    let span = hi - lo;
+                    let next_lo = lo + span * (pos as f64 / m as f64);
+                    let next_hi = lo + span * ((pos + 1) as f64 / m as f64);
+                    lo = next_lo;
+                    hi = next_hi;
+                    node_id = children[pos];
+                }
+                Node::Leaf { keys, .. } => {
+                    let n = keys.len();
+                    if n == 0 {
+                        return lo;
+                    }
+                    let pos = match (bound, is_upper) {
+                        (Bound::Included(v), false) => keys.partition_point(|k| k < v),
+                        (Bound::Excluded(v), false) => keys.partition_point(|k| k <= v),
+                        (Bound::Included(v), true) => keys.partition_point(|k| k <= v),
+                        (Bound::Excluded(v), true) => keys.partition_point(|k| k < v),
+                        (Bound::Unbounded, _) => unreachable!(),
+                    };
+                    return lo + (hi - lo) * (pos as f64 / n as f64);
+                }
+            }
+        }
+    }
+
+    /// Estimate the number of stored entries in `[start, end]` in strictly
+    /// bounded O(log N + max_leaves) time:
+    ///   1. Descend to the first candidate leaf and count matches via per-leaf
+    ///      binary search, stopping as soon as the range ends, `count >= walk_cap`,
+    ///      or `visited_leaves >= max_leaves`. Selective ranges and rare keys
+    ///      complete here with an exact count in 1-2 leaves.
+    ///   2. If the range extends past the walk bound, fall back to O(log N)
+    ///      B-tree positional rank difference scaled by `total_entries`,
+    ///      clamped to `[count, total_entries]`.
+    fn estimate_stored_range_bounded(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        walk_cap: usize,
+        max_leaves: usize,
+    ) -> BoundedRangeEstimate {
+        if self.total_entries == 0 || bound_is_empty(start, end) {
+            return BoundedRangeEstimate {
+                estimated_rows: 0,
+                exact: true,
+                visited_leaves: 0,
+            };
+        }
+        let mut node_id = self.root;
+        while let Node::Internal { keys, children } = &self.nodes[node_id] {
+            let pos = match start {
+                Bound::Included(v) => keys.partition_point(|k| k < v),
+                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Unbounded => 0,
+            };
+            node_id = children[pos];
+        }
+        let mut count = 0usize;
+        let mut visited_leaves = 0usize;
+        let mut current = Some(node_id);
+        let mut reached_end = false;
+        while let Some(nid) = current {
+            let Node::Leaf {
+                keys, next_leaf, ..
+            } = &self.nodes[nid]
+            else {
+                break;
+            };
+            visited_leaves += 1;
+            let lo = match start {
+                Bound::Included(v) => keys.partition_point(|k| k < v),
+                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Unbounded => 0,
+            };
+            let hi = match end {
+                Bound::Included(v) => keys.partition_point(|k| k <= v),
+                Bound::Excluded(v) => keys.partition_point(|k| k < v),
+                Bound::Unbounded => keys.len(),
+            };
+            if hi > lo {
+                count = count.saturating_add(hi - lo);
+            }
+            if hi < keys.len() || next_leaf.is_none() {
+                reached_end = true;
+                break;
+            }
+            if count >= walk_cap || visited_leaves >= max_leaves {
+                break;
+            }
+            current = *next_leaf;
+        }
+        if reached_end {
+            return BoundedRangeEstimate {
+                estimated_rows: count as u64,
+                exact: true,
+                visited_leaves,
+            };
+        }
+        let start_rank = self.key_fractional_rank(start, false);
+        let end_rank = self.key_fractional_rank(end, true);
+        let frac = (end_rank - start_rank).clamp(0.0, 1.0);
+        let rank_est = (frac * self.total_entries as f64).round() as u64;
+        let estimated_rows = rank_est.max(count as u64).min(self.total_entries);
+        BoundedRangeEstimate {
+            estimated_rows,
+            exact: false,
+            visited_leaves,
+        }
+    }
+
+    /// Bounded estimate of raw-key entries equal to `key`.
+    pub fn estimate_raw_key(&self, key: &Value, walk_cap: usize) -> BoundedRangeEstimate {
+        self.estimate_stored_range_bounded(
+            Bound::Included(key),
+            Bound::Included(key),
+            walk_cap,
+            DEFAULT_ESTIMATE_MAX_LEAVES,
+        )
+    }
+
+    /// Bounded estimate of raw-key entries inside `[start, end]`.
+    pub fn estimate_raw_range(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        walk_cap: usize,
+    ) -> BoundedRangeEstimate {
+        self.estimate_stored_range_bounded(start, end, walk_cap, DEFAULT_ESTIMATE_MAX_LEAVES)
+    }
+
+    /// Bounded estimate of composite-key entries whose value prefix equals `col_val`.
+    pub fn estimate_prefix(&self, col_val: &Value, walk_cap: usize) -> BoundedRangeEstimate {
+        let start = Self::make_prefix_start(col_val);
+        let end = Self::make_prefix_end(col_val);
+        self.estimate_stored_range_bounded(
+            Bound::Included(&start),
+            Bound::Included(&end),
+            walk_cap,
+            DEFAULT_ESTIMATE_MAX_LEAVES,
+        )
+    }
+
+    /// Bounded estimate of composite-key entries matching `(start, end)` bounds
+    /// where each bound carries `(value, inclusive)`.
+    pub fn estimate_composite_range(
+        &self,
+        start: Option<(&Value, bool)>,
+        end: Option<(&Value, bool)>,
+        walk_cap: usize,
+    ) -> BoundedRangeEstimate {
+        let lo_storage = start.map(|(v, inc)| {
+            if inc {
+                (Self::make_prefix_start(v), true)
+            } else {
+                (Self::make_prefix_end(v), false)
+            }
+        });
+        let hi_storage = end.map(|(v, inc)| {
+            if inc {
+                (Self::make_prefix_end(v), true)
+            } else {
+                (Self::make_prefix_start(v), false)
+            }
+        });
+        let lo = match &lo_storage {
+            Some((val, true)) => Bound::Included(val),
+            Some((val, false)) => Bound::Excluded(val),
+            None => Bound::Unbounded,
+        };
+        let hi = match &hi_storage {
+            Some((val, true)) => Bound::Included(val),
+            Some((val, false)) => Bound::Excluded(val),
+            None => Bound::Unbounded,
+        };
+        self.estimate_stored_range_bounded(lo, hi, walk_cap, DEFAULT_ESTIMATE_MAX_LEAVES)
     }
 
     pub fn ordered_rids_nulls_last(&self) -> Vec<RowId> {
@@ -1923,22 +2191,6 @@ impl BTree {
         Value::Bytes(buf)
     }
 
-    /// Extract the RowId from a composite key (last 8 bytes of the
-    /// `Value::Bytes` blob).
-    fn rid_from_composite(key: &Value) -> Option<RowId> {
-        if let Value::Bytes(b) = key {
-            if b.len() >= 8 {
-                let rid_bytes = &b[b.len() - 8..];
-                let rid_bits = u64::from_be_bytes(rid_bytes.try_into().ok()?);
-                return Some(RowId {
-                    page_id: (rid_bits >> 16) as u32,
-                    slot_index: (rid_bits & 0xFFFF) as u16,
-                });
-            }
-        }
-        None
-    }
-
     /// Insert into a non-unique secondary index. The key stored in the
     /// tree is `make_composite_key(col_val, rid)`, which is unique even
     /// when many rows share the same `col_val`.
@@ -1967,15 +2219,13 @@ impl BTree {
     }
 
     /// Look up all RowIds matching a column value in a non-unique
-    /// secondary index. Does a range scan from
-    /// `make_prefix_start(col_val)` to `make_prefix_end(col_val)` and
-    /// extracts the RowId from each composite key.
+    /// secondary index. Binary-searches the composite-key range
+    /// `[make_prefix_start(col_val), make_prefix_end(col_val)]` and reads
+    /// RowIds straight from leaf value slots without cloning composite keys.
     pub fn lookup_prefix(&self, col_val: &Value) -> Vec<RowId> {
         let start = Self::make_prefix_start(col_val);
         let end = Self::make_prefix_end(col_val);
-        self.range(&start, &end)
-            .filter_map(|(key, _rid_in_value)| Self::rid_from_composite(&key))
-            .collect()
+        self.collect_rids_in_bounds(Bound::Included(&start), Bound::Included(&end))
     }
 
     /// Int-specialized variant of `lookup_prefix`.
@@ -2006,12 +2256,12 @@ impl BTree {
     /// then walk the leaf chain counting keys in `[start, end]`, stopping as soon
     /// as `cap` is reached. Never clones a key or allocates.
     fn count_range_capped(&self, start: &Value, end: &Value, cap: usize) -> usize {
-        if cap == 0 {
+        if cap == 0 || start > end {
             return 0;
         }
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            let pos = keys.partition_point(|k| k <= start);
+            let pos = keys.partition_point(|k| k < start);
             node_id = children[pos];
         }
         let mut count = 0usize;
@@ -2021,16 +2271,16 @@ impl BTree {
                 Node::Leaf {
                     keys, next_leaf, ..
                 } => {
-                    for k in keys {
-                        if k > end {
-                            return count;
+                    let lo = keys.partition_point(|k| k < start);
+                    let hi = keys.partition_point(|k| k <= end);
+                    if hi > lo {
+                        count = count.saturating_add(hi - lo);
+                        if count >= cap {
+                            return cap;
                         }
-                        if k >= start {
-                            count += 1;
-                            if count >= cap {
-                                return count;
-                            }
-                        }
+                    }
+                    if hi < keys.len() {
+                        return count;
                     }
                     current = *next_leaf;
                 }
@@ -2046,24 +2296,11 @@ impl BTree {
     /// (start, RowId::MIN) .. (end, RowId::MAX). The caller is expected to
     /// recheck exclusive bounds against the decoded row.
     pub fn range_rids(&self, start: Option<&Value>, end: Option<&Value>) -> Vec<RowId> {
-        let collect = |pairs: Vec<(Value, RowId)>| {
-            pairs
-                .into_iter()
-                .filter_map(|(k, _)| Self::rid_from_composite(&k))
-                .collect()
-        };
-        match (start, end) {
-            (Some(s), Some(e)) => {
-                let lo = Self::make_prefix_start(s);
-                let hi = Self::make_prefix_end(e);
-                self.range(&lo, &hi)
-                    .filter_map(|(k, _)| Self::rid_from_composite(&k))
-                    .collect()
-            }
-            (Some(s), None) => collect(self.range_from(&Self::make_prefix_start(s))),
-            (None, Some(e)) => collect(self.range_to(&Self::make_prefix_end(e))),
-            (None, None) => collect(self.range_from(&Self::make_prefix_start(&Value::Empty))),
-        }
+        let lo_val = start.map(Self::make_prefix_start);
+        let hi_val = end.map(Self::make_prefix_end);
+        let lo = lo_val.as_ref().map_or(Bound::Unbounded, Bound::Included);
+        let hi = hi_val.as_ref().map_or(Bound::Unbounded, Bound::Included);
+        self.collect_rids_in_bounds(lo, hi)
     }
 
     /// Delete a specific (col_val, rid) entry from a non-unique
@@ -4332,6 +4569,105 @@ mod tests {
         let live: u64 = truth.values().filter(|rids| !rids.is_empty()).count() as u64;
         assert_eq!(bt.stats().distinct_keys, live, "distinct == live values");
         cleanup(&bt);
+    }
+
+    #[test]
+    fn bounded_estimation_never_walks_whole_skewed_tree() {
+        // Miri interprets every insert: two 20,000-entry trees alone ran the
+        // `btree-stats` miri shard past its 20 minute limit. 2,000 rows still
+        // put the hot key and the broad range far past the walk cap, so the
+        // bounded paths are what the assertions exercise at either size.
+        bounded_estimation_case(if cfg!(miri) { 2_000 } else { 20_000 });
+    }
+
+    /// The miri size must keep proving the bound natively too, or shrinking it
+    /// could quietly turn every assertion into an exact walk.
+    #[test]
+    #[cfg(not(miri))]
+    fn bounded_estimation_miri_size_still_exercises_the_bound() {
+        bounded_estimation_case(2_000);
+    }
+
+    fn bounded_estimation_case(n: i64) {
+        let tag = format!("bounded_est_{n}");
+        let mut comp = temp_btree_v2(&format!("{tag}_comp"));
+        let mut unique = temp_btree_v2(&format!("{tag}_unique"));
+        // 95% of rows carry key=0 (hot); the rest carry keys 1..=rare_n.
+        let hot_n = n * 95 / 100;
+        let rare_n = n - hot_n;
+        assert!(hot_n > DEFAULT_ESTIMATE_WALK_CAP as i64 && rare_n >= 42);
+        for i in 0..n {
+            let rid = stat_rid((i / 256) as u32, (i % 256) as u16);
+            let k = if i < hot_n { 0 } else { i - hot_n + 1 };
+            comp.insert_non_unique_int(k, rid);
+            unique.insert_int(i, rid);
+        }
+        // Hot prefix: bounded walk stops at <= 8 leaves, positional rank sees
+        // most of the table.
+        let hot = comp.estimate_prefix(&Value::Int(0), DEFAULT_ESTIMATE_WALK_CAP);
+        assert!(
+            hot.visited_leaves <= DEFAULT_ESTIMATE_MAX_LEAVES,
+            "hot estimate walked {} leaves",
+            hot.visited_leaves
+        );
+        assert!(!hot.exact);
+        assert!(
+            hot.estimated_rows >= (n * 7 / 10) as u64 && hot.estimated_rows <= n as u64,
+            "hot estimate should reflect ~{hot_n} rows, got {}",
+            hot.estimated_rows
+        );
+        // Rare prefix: exact count = 1 in <= 2 leaves.
+        let rare = comp.estimate_prefix(&Value::Int(42), DEFAULT_ESTIMATE_WALK_CAP);
+        assert!(rare.exact);
+        assert_eq!(rare.estimated_rows, 1);
+        assert!(rare.visited_leaves <= 2);
+
+        // Selective composite range over the last 10 rare keys: exact = 10 in
+        // <= 2 leaves.
+        let sel_range = comp.estimate_composite_range(
+            Some((&Value::Int(rare_n - 9), true)),
+            Some((&Value::Int(rare_n), true)),
+            DEFAULT_ESTIMATE_WALK_CAP,
+        );
+        assert!(sel_range.exact);
+        assert_eq!(sel_range.estimated_rows, 10);
+        assert!(sel_range.visited_leaves <= 2);
+
+        // Exclusive composite range (0, 5): exact = 4 (keys 1, 2, 3, 4).
+        let excl_range = comp.estimate_composite_range(
+            Some((&Value::Int(0), false)),
+            Some((&Value::Int(5), false)),
+            DEFAULT_ESTIMATE_WALK_CAP,
+        );
+        assert!(excl_range.exact);
+        assert_eq!(excl_range.estimated_rows, 4);
+
+        // Broad unique range [100, n - 100]: <= 8 leaves walked, estimates
+        // most of the table.
+        let broad = unique.estimate_raw_range(
+            Bound::Included(&Value::Int(100)),
+            Bound::Included(&Value::Int(n - 100)),
+            DEFAULT_ESTIMATE_WALK_CAP,
+        );
+        assert!(broad.visited_leaves <= DEFAULT_ESTIMATE_MAX_LEAVES);
+        assert!(!broad.exact);
+        assert!(
+            broad.estimated_rows >= (n * 3 / 4) as u64 && broad.estimated_rows <= n as u64,
+            "broad range estimate got {}",
+            broad.estimated_rows
+        );
+
+        // Selective unique range over the last 50 keys: exact = 50.
+        let tight = unique.estimate_raw_range(
+            Bound::Included(&Value::Int(n - 50)),
+            Bound::Included(&Value::Int(n - 1)),
+            DEFAULT_ESTIMATE_WALK_CAP,
+        );
+        assert!(tight.exact);
+        assert_eq!(tight.estimated_rows, 50);
+
+        cleanup(&comp);
+        cleanup(&unique);
     }
 
     #[test]

@@ -61,7 +61,13 @@ impl Engine {
         // tree before any row is produced; the same call also refuses unknown
         // tables and columns, mistyped comparisons, mistyped JSON path bases
         // and negative slice counts, against the catalog as it is right now.
+        // Recursive dispatch steps use `dispatch_mut_validated` so validation
+        // runs once per top-level plan rather than O(depth^2).
         validate_plan(&self.catalog, plan)?;
+        self.dispatch_mut_validated(plan)
+    }
+
+    fn dispatch_mut_validated(&mut self, plan: &PlanNode) -> Result<QueryResult, QueryError> {
         self.ensure_plan_allowed(plan)?;
         self.begin_plan_mutation(plan)?;
         match plan {
@@ -120,7 +126,7 @@ impl Engine {
 
                 // Correlated subquery path: per-row materialisation.
                 if contains_subquery(predicate) {
-                    let result = self.dispatch_mut(input)?;
+                    let result = self.dispatch_mut_validated(input)?;
                     return match result {
                         QueryResult::Rows { columns, rows } => {
                             let mut filtered = Vec::new();
@@ -149,7 +155,9 @@ impl Engine {
                 // re-checked with a partial decode, full rows only for matches.
                 if matches!(
                     input.as_ref(),
-                    PlanNode::IndexScan { .. } | PlanNode::ExprIndexScan { .. }
+                    PlanNode::IndexScan { .. }
+                        | PlanNode::IndexMultiScan { .. }
+                        | PlanNode::ExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.try_filter_index_residual_fast(input, predicate)? {
                         return Ok(result);
@@ -238,7 +246,7 @@ impl Engine {
                 }
 
                 // General path: materialise then filter.
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         let mut cancel = CancelCheck::new();
@@ -266,6 +274,25 @@ impl Engine {
                         | PlanNode::OrderedExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.execute_expression_index_plan(input, Some(fields))? {
+                        return Ok(result);
+                    }
+                }
+                if let PlanNode::IndexMultiScan {
+                    table,
+                    column,
+                    keys,
+                } = input.as_ref()
+                {
+                    if self.view_registry.is_dirty(table) {
+                        self.refresh_view(table)?;
+                    }
+                    if let Some(result) = self.execute_index_multi_scan(
+                        table,
+                        column,
+                        keys,
+                        Some(fields),
+                        Some("project-over-index-multi-scan"),
+                    )? {
                         return Ok(result);
                     }
                 }
@@ -313,15 +340,19 @@ impl Engine {
                             for _ in chunk {
                                 cancel.tick()?;
                             }
-                            let fetched = if chunk.len() == 1 {
-                                vec![tbl
+                            if chunk.len() == 1 {
+                                if let Some(row) = tbl
                                     .get_projected(chunk[0], &proj_indices)
-                                    .map_err(QueryError::from_storage_io)?]
-                            } else {
-                                tbl.get_many_projected(chunk, &proj_indices, 16)
                                     .map_err(QueryError::from_storage_io)?
-                            };
-                            rows.extend(fetched.into_iter().flatten());
+                                {
+                                    rows.push(row);
+                                }
+                            } else {
+                                let fetched = tbl
+                                    .get_many_projected(chunk, &proj_indices, 16)
+                                    .map_err(QueryError::from_storage_io)?;
+                                rows.extend(fetched.into_iter().flatten());
+                            }
                         }
                         return Ok(QueryResult::Rows {
                             columns: proj_columns,
@@ -416,7 +447,7 @@ impl Engine {
                     }
                 }
 
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         project_materialized_rows(columns, rows, fields)
@@ -426,7 +457,7 @@ impl Engine {
             }
 
             PlanNode::Sort { input, keys } => {
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, mut rows } => {
                         // WS2: row-count cap is a cheap secondary guard; the
@@ -502,7 +533,7 @@ impl Engine {
                         return Ok(result);
                     }
                 }
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 let n = match count {
                     Expr::Literal(Literal::Int(v)) => *v as usize,
                     _ => return Err("limit must be integer literal".into()),
@@ -525,7 +556,7 @@ impl Engine {
             }
 
             PlanNode::Offset { input, count } => {
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 let n = match count {
                     Expr::Literal(Literal::Int(v)) => *v as usize,
                     _ => return Err("offset must be integer literal".into()),
@@ -727,7 +758,7 @@ impl Engine {
                 // only projected columns, stop once we hit the limit.
                 // (Handled in the Project branch; this branch only fires when
                 // the aggregate is the outer node.)
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         aggregate_rows(*function, argument.as_ref(), &columns, &rows)
@@ -1638,7 +1669,7 @@ impl Engine {
                         self.refresh_view(&table)?;
                     }
                 }
-                let parent = self.dispatch_mut(input)?;
+                let parent = self.dispatch_mut_validated(input)?;
                 self.execute_nested_project(parent, fields)
             }
 
@@ -1670,11 +1701,24 @@ impl Engine {
                     .map_err(QueryError::from_storage_io)?
                 {
                     let (_, row) = item.map_err(QueryError::from_storage_io)?;
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
                     cancel.tick()?;
                     rows.push(row);
                 }
                 Ok(QueryResult::Rows { columns, rows })
             }
+
+            PlanNode::Alias { input, alias } => match self.dispatch_mut_validated(input)? {
+                QueryResult::Rows { columns, rows } => Ok(QueryResult::Rows {
+                    columns: columns
+                        .into_iter()
+                        .map(|c| format!("{alias}.{c}"))
+                        .collect(),
+                    rows,
+                }),
+                _ => Err("alias requires row input".into()),
+            },
 
             PlanNode::NestedLoopJoin {
                 left,
@@ -1692,8 +1736,8 @@ impl Engine {
                 //      predicates, or `on` expressions that reference
                 //      either side with something more complex than a
                 //      QualifiedField.
-                let left_result = self.dispatch_mut(left)?;
-                let right_result = self.dispatch_mut(right)?;
+                let left_result = self.dispatch_mut_validated(left)?;
+                let right_result = self.dispatch_mut_validated(right)?;
                 let (left_columns, left_rows) = match left_result {
                     QueryResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("join left side must produce rows".into()),
@@ -1721,7 +1765,7 @@ impl Engine {
             }
 
             PlanNode::Distinct { input } => {
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         let mut seen = std::collections::HashSet::new();
@@ -1765,7 +1809,7 @@ impl Engine {
                         self.query_memory_limit(),
                     );
                 }
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         // WS2: byte-budget guard on the GROUP BY input buffer
@@ -2237,13 +2281,13 @@ impl Engine {
             }
 
             PlanNode::Window { input, windows } => {
-                let result = self.dispatch_mut(input)?;
+                let result = self.dispatch_mut_validated(input)?;
                 execute_window(result, windows, self.query_memory_limit)
             }
 
             PlanNode::Union { left, right, all } => {
-                let left_result = self.dispatch_mut(left)?;
-                let right_result = self.dispatch_mut(right)?;
+                let left_result = self.dispatch_mut_validated(left)?;
+                let right_result = self.dispatch_mut_validated(right)?;
                 let (left_cols, left_rows) = match left_result {
                     QueryResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("UNION requires query results on left side".into()),
@@ -2339,14 +2383,17 @@ impl Engine {
                             #[cfg(feature = "testing")]
                             crate::executor::work_stats::record_heap_fetch();
                         }
-                        let fetched = if chunk.len() == 1 {
-                            vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                        if chunk.len() == 1 {
+                            if let Some(row) =
+                                tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?
+                            {
+                                rows.push(row);
+                            }
                         } else {
-                            tbl.get_many(chunk, 16)
-                                .map_err(QueryError::from_storage_io)?
-                        };
-                        for row in fetched.into_iter().flatten() {
-                            rows.push(row);
+                            let fetched = tbl
+                                .get_many(chunk, 16)
+                                .map_err(QueryError::from_storage_io)?;
+                            rows.extend(fetched.into_iter().flatten());
                         }
                     }
                     return Ok(QueryResult::Rows { columns, rows });
@@ -2405,6 +2452,32 @@ impl Engine {
                     }
                 }
                 Ok(QueryResult::Rows { columns, rows })
+            }
+
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                if self.view_registry.is_dirty(table) {
+                    self.refresh_view(table)?;
+                }
+                if let Some(result) =
+                    self.execute_index_multi_scan(table, column, keys, None, None)?
+                {
+                    return Ok(result);
+                }
+                let fallback = PlanNode::Filter {
+                    input: Box::new(PlanNode::SeqScan {
+                        table: table.clone(),
+                    }),
+                    predicate: Expr::InList {
+                        expr: Box::new(Expr::Field(column.clone())),
+                        list: keys.clone(),
+                        negated: false,
+                    },
+                };
+                self.dispatch_mut(&fallback)
             }
 
             PlanNode::RangeScan {
@@ -3809,26 +3882,69 @@ impl Engine {
             // keys of the column's own type; any other key can never match
             // and correctly falls through to the [] default.
             let col_type = schema.columns[key_idx].type_id;
+            // When there is no residual predicate, decode ONLY the correlation
+            // key, projected scalar/nested columns, and order columns directly
+            // in narrowed layout — avoiding unselected column decodes, unselected
+            // overflow reassembly, and per-row String clones in `narrow_into`.
+            let direct_proj: Option<Vec<usize>> = if nested.residual.is_none() {
+                let mut cols = Vec::with_capacity(1 + field_specs.len() + order_idxs.len());
+                cols.push(key_idx);
+                for (_, idx, _) in &field_specs {
+                    cols.push(*idx);
+                }
+                for (idx, _) in &order_idxs {
+                    cols.push(*idx);
+                }
+                Some(cols)
+            } else {
+                None
+            };
             for key in parent_keys {
                 cancel.tick()?;
                 if key.type_id() != col_type {
                     continue;
                 }
+                #[cfg(feature = "testing")]
+                crate::executor::work_stats::record_index_probe();
                 let rids = tbl.index_lookup_all(&nested.child_key, key);
                 for chunk in rids.chunks(4_096) {
                     for _ in chunk {
                         cancel.tick()?;
+                        #[cfg(feature = "testing")]
+                        crate::executor::work_stats::record_heap_fetch();
                     }
-                    // `get` / `get_many` reassemble spilled/overflow columns
-                    // and tolerate a stale rid (None) like the IndexScan path.
-                    let fetched = if chunk.len() == 1 {
-                        vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                    if let Some(proj_indices) = &direct_proj {
+                        if chunk.len() == 1 {
+                            if let Some(row) = tbl
+                                .get_projected(chunk[0], proj_indices)
+                                .map_err(QueryError::from_storage_io)?
+                            {
+                                if row[0] != Value::Empty {
+                                    child_rows.push(row);
+                                }
+                            }
+                        } else {
+                            let fetched = tbl
+                                .get_many_projected(chunk, proj_indices, 16)
+                                .map_err(QueryError::from_storage_io)?;
+                            for row in fetched.into_iter().flatten() {
+                                if row[0] != Value::Empty {
+                                    child_rows.push(row);
+                                }
+                            }
+                        }
                     } else {
-                        tbl.get_many(chunk, 16)
-                            .map_err(QueryError::from_storage_io)?
-                    };
-                    for row in fetched.into_iter().flatten() {
-                        narrow_into(&row, &mut child_rows)?;
+                        // `get` / `get_many` reassemble spilled/overflow columns
+                        // and tolerate a stale rid (None) like the IndexScan path.
+                        let fetched = if chunk.len() == 1 {
+                            vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                        } else {
+                            tbl.get_many(chunk, 16)
+                                .map_err(QueryError::from_storage_io)?
+                        };
+                        for row in fetched.into_iter().flatten() {
+                            narrow_into(&row, &mut child_rows)?;
+                        }
                     }
                 }
             }
@@ -3839,6 +3955,8 @@ impl Engine {
                 .map_err(QueryError::from_storage_io)?
             {
                 let (_, row) = item.map_err(QueryError::from_storage_io)?;
+                #[cfg(feature = "testing")]
+                crate::executor::work_stats::record_seq_row();
                 cancel.tick()?;
                 narrow_into(&row, &mut child_rows)?;
             }
@@ -3993,8 +4111,16 @@ pub(crate) fn nested_fields_have_via_link(fields: &[NestedProjectField]) -> bool
 /// resolving a top-level link traversal.
 pub(crate) fn scan_source_table(plan: &PlanNode) -> Option<&str> {
     match plan {
-        PlanNode::AliasScan { table, .. } | PlanNode::SeqScan { table } => Some(table),
-        PlanNode::Filter { input, .. }
+        PlanNode::AliasScan { table, .. }
+        | PlanNode::SeqScan { table }
+        | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
+        | PlanNode::RangeScan { table, .. }
+        | PlanNode::ExprIndexScan { table, .. }
+        | PlanNode::ExprRangeScan { table, .. }
+        | PlanNode::OrderedExprIndexScan { table, .. } => Some(table),
+        PlanNode::Alias { input, .. }
+        | PlanNode::Filter { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. } => scan_source_table(input),
