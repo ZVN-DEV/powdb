@@ -23,7 +23,8 @@ fn fresh() -> (tempfile::TempDir, Engine) {
 }
 
 fn ex(e: &mut Engine, q: &str) {
-    e.execute_powql(q).unwrap_or_else(|err| panic!("{q}: {err}"));
+    e.execute_powql(q)
+        .unwrap_or_else(|err| panic!("{q}: {err}"));
 }
 
 fn to_ids(q: &str, r: Result<QueryResult, QueryError>) -> Vec<i64> {
@@ -55,7 +56,10 @@ fn sorted(mut v: Vec<i64>) -> Vec<i64> {
 /// with integer literals sit under Int-tagged keys.
 fn datetime_fixture() -> (tempfile::TempDir, Engine) {
     let (d, mut e) = fresh();
-    ex(&mut e, "type E { required id: int, required ts: datetime, k: int }");
+    ex(
+        &mut e,
+        "type E { required id: int, required ts: datetime, k: int }",
+    );
     ex(&mut e, "alter E add index .ts");
     ex(&mut e, "insert E { id := 1, ts := 100, k := 1 }");
     ex(&mut e, "insert E { id := 2, ts := 200, k := 1 }");
@@ -79,7 +83,10 @@ fn correlated_exists_eq_unaliased_inner() {
     let (_d, mut e) = datetime_fixture();
     // The outer column has a different name, so the bare inner `.ts` is not
     // ambiguous.
-    ex(&mut e, "type G { required gid: int, required gts: datetime }");
+    ex(
+        &mut e,
+        "type G { required gid: int, required gts: datetime }",
+    );
     ex(&mut e, "insert G { gid := 10, gts := 100 }");
     ex(&mut e, "insert G { gid := 20, gts := 250 }");
     let q = "G as g filter exists(E filter .ts = g.gts and .k = 1) { g.gid }";
@@ -114,7 +121,10 @@ fn mixed_lane_fixture() -> (tempfile::TempDir, Engine) {
             &mut e,
             &format!("type {t} {{ required id: int, required ts: datetime, k: int, body: str }}"),
         );
-        ex(&mut e, &format!("insert {t} {{ id := 4, ts := 400, k := 1, body := \"b\" }}"));
+        ex(
+            &mut e,
+            &format!("insert {t} {{ id := 4, ts := 400, k := 1, body := \"b\" }}"),
+        );
     }
     ex(&mut e, "alter E add index .ts");
     for t in ["E", "EN"] {
@@ -133,9 +143,15 @@ fn mixed_lane_fixture() -> (tempfile::TempDir, Engine) {
     for (id, ts) in [(10, 100), (20, 250), (30, 50), (40, 400), (50, 500)] {
         ex(&mut e, &format!("insert F {{ id := {id}, ts := {ts} }}"));
     }
-    ex(&mut e, "type G { required gid: int, required gts: datetime, gk: int }");
+    ex(
+        &mut e,
+        "type G { required gid: int, required gts: datetime, gk: int }",
+    );
     for (gid, gts, gk) in [(1, 100, 1), (2, 400, 1), (3, 500, 1), (4, 200, 2)] {
-        ex(&mut e, &format!("insert G {{ gid := {gid}, gts := {gts}, gk := {gk} }}"));
+        ex(
+            &mut e,
+            &format!("insert G {{ gid := {gid}, gts := {gts}, gk := {gk} }}"),
+        );
     }
     (d, e)
 }
@@ -190,10 +206,15 @@ fn mixed_lane_datetime_in_lists_match_the_scan() {
 fn unique_datetime_index_correlation_still_matches_the_scan() {
     let (_d, mut e) = fresh();
     for t in ["E", "EN"] {
-        ex(&mut e, &format!("type {t} {{ required id: int, required ts: datetime }}"));
+        ex(
+            &mut e,
+            &format!("type {t} {{ required id: int, required ts: datetime }}"),
+        );
         ex(&mut e, &format!("insert {t} {{ id := 4, ts := 400 }}"));
     }
-    e.catalog_mut().create_index_unique("E", "ts", true).unwrap();
+    e.catalog_mut()
+        .create_index_unique("E", "ts", true)
+        .unwrap();
     for t in ["E", "EN"] {
         ex(&mut e, &format!("insert {t} {{ id := 1, ts := 100 }}"));
     }
