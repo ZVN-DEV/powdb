@@ -3055,6 +3055,88 @@ impl Catalog {
         self.persist()
     }
 
+    /// Drop the stored-column index on `table.column`, unique or not.
+    ///
+    /// The catalog file is the only record of which column indexes exist, so
+    /// its atomic rewrite is the commit point, exactly as it is for
+    /// [`Self::create_index_unique`]. No WAL record is needed: replay never
+    /// builds a column index, it only maintains the ones the catalog lists.
+    /// A crash before the rename reopens with the index intact; a crash after
+    /// it reopens without the index, at worst leaving an orphan `.idx` file
+    /// that nothing reads, no backup copies (snapshots are built from catalog
+    /// metadata), and a later `create_index` on the same column overwrites.
+    ///
+    /// A unique index is also the column's uniqueness constraint, so dropping
+    /// it lets later writes store duplicates. One unique index is refused
+    /// instead: the one on a link's target key. Link cardinality is derived
+    /// from it on every statement ([`Self::derive_link_kind`]), so dropping it
+    /// would silently turn a to-one traversal into a to-many one and change
+    /// the shape of results that read through the link.
+    pub fn drop_index(&mut self, table: &str, column: &str) -> io::Result<()> {
+        self.ensure_no_active_transaction_for_ddl("drop index")?;
+        validate_table_name(table)?;
+        let unique = self
+            .by_name(table)?
+            .is_index_unique(column)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("index on '{table}.{column}' does not exist"),
+                )
+            })?;
+        if unique {
+            if let Some(link) = self
+                .links
+                .iter()
+                .find(|l| l.target_type == table && l.target_key == column)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot drop index on '{table}.{column}': link '{}' on '{}' targets \
+                         this unique key and reads it as a to-one relationship. Remove the \
+                         link first with `drop link {}.{}`",
+                        link.name, link.owner_type, link.owner_type, link.name
+                    ),
+                ));
+            }
+        }
+        self.invalidate_structure();
+        let (position, removed) = self
+            .by_name_mut(table)?
+            .take_index_for_column(column)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("index on '{table}.{column}' does not exist"),
+                )
+            })?;
+        match self.persist_at_activation_boundary() {
+            Ok(()) => {}
+            Err(CatalogPersistError::BeforeActivation(error)) => {
+                self.by_name_mut(table)?
+                    .restore_index_for_column(position, removed);
+                return Err(error);
+            }
+            Err(CatalogPersistError::AfterActivation(error)) => {
+                warn!(
+                    path = %self.data_dir.display(),
+                    error = %error,
+                    "column index drop committed but catalog directory sync failed"
+                );
+            }
+        }
+        let index_path = self.data_dir.join(format!("{table}_{column}.idx"));
+        if let Err(error) = fs::remove_file(&index_path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                warn!(path = %index_path.display(), error = %error, "failed to remove dropped column index file");
+            }
+        } else if let Err(error) = sync_directory(&self.data_dir) {
+            warn!(path = %self.data_dir.display(), error = %error, "failed to sync column index deletion");
+        }
+        Ok(())
+    }
+
     pub fn active_catalog_version(&self) -> u16 {
         self.active_catalog_version
     }

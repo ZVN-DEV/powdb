@@ -21,6 +21,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Repeated queries with literals in both a projection and a limit/offset no
   longer swap those values when clauses are written in different orders.
   These ambiguous shapes replan until source literal positions are preserved.
+- `like` patterns can now match a literal `_` or `%`. A backslash escapes the
+  next `%`, `_` or backslash, so `"px\\_%"` finds names that start with
+  `px_`. Before, there was no escape character: the backslash was compared as
+  text, so an escaped pattern silently matched only rows containing a literal
+  backslash, usually none. The same rule applies to SQL `LIKE`, which now also
+  accepts `ESCAPE '\\'` (any other escape character is refused rather than
+  ignored), on the plan-cache path and to `$N` parameters. A pattern with a
+  backslash before any other character, or a trailing lone backslash, is
+  refused with an error naming the fix instead of guessing. Upgrade note: a
+  pattern that relied on a backslash matching itself must now double it.
+  Patterns without a backslash behave exactly as before.
+- `alter T drop index .column` now drops a stored-column index instead of
+  refusing with "dropping stored-column indexes is not supported", so every
+  index `add index` or `add unique` can create can now be removed. Dropping a
+  unique index also drops its uniqueness constraint. The drop is a catalog
+  rewrite, durable across restart and WAL replay, and needs no on-disk format
+  change; backups taken afterwards no longer carry the index file. A unique
+  key that a link reads as a to-one relationship is refused with the
+  `drop link` to run first, and `drop index if exists` reports a missing index
+  as skipped.
+- `@zvndev/powdb-client` can now stop a query on the server. The new
+  `client.destroy()` and the `closeOnAbort` connect option close the
+  connection, and the server stops the running statement, releases its locks
+  within a second and never runs the requests pipelined behind it. Every
+  `PowDBError` now carries `outcomeUnknown`, `true` when the request was
+  written and never answered, so a caller can tell a write that may have been
+  applied from one that never left the client. Neither the client nor `Pool`
+  ever resends such a request. No wire-protocol change.
 
 ## [0.29.2] - 2026-11-06
 

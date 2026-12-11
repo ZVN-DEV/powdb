@@ -618,6 +618,26 @@ export interface ClientOptions {
    * anything but small statements; raising `maxInFlight` does not lift it.
    */
   maxInFlight?: number;
+  /**
+   * What aborting a request that is already on the wire does. Defaults to
+   * `false`: the promise rejects with `aborted`, the connection stays open,
+   * and the server still runs the statement to completion and replies (the
+   * reply is discarded), so every other request on the connection is
+   * unaffected.
+   *
+   * `true` makes the abort close the connection, which is how a client stops
+   * a running statement with the current wire protocol: the server notices
+   * the close and abandons the statement at its next cancellation check (a
+   * read within a second; a write that has started applying finishes). Every
+   * other request on the connection then fails too, so use it on a
+   * connection that runs one request at a time, such as a pooled client.
+   * Requests the aborted one never reached the wire behind are rejected with
+   * `closed` and `outcomeUnknown: false`; ones already written get
+   * `outcomeUnknown: true` (see {@link PowDBError.outcomeUnknown}). A request
+   * aborted before it was written is simply dropped and does not close
+   * anything.
+   */
+  closeOnAbort?: boolean;
 }
 
 /**
@@ -652,6 +672,12 @@ type Pending = {
   settled: boolean;
   /** The encoded request, held until the in-flight window has room for it. */
   frame: Buffer;
+  /**
+   * Set once the frame has been handed to the socket. From then on the
+   * server may run the request, so a request that fails without its reply
+   * has an unknown outcome.
+   */
+  written: boolean;
 };
 
 /** Module-level set of host:port pairs we've already warned about. */
@@ -669,20 +695,43 @@ function majorOf(version: string): string {
  * passed to `ctrl.abort(...)`; a custom reason is kept verbatim as `cause` and
  * its text appears in the message.
  */
-function abortError(signal?: AbortSignal): PowDBError {
+function abortError(signal?: AbortSignal, outcomeUnknown = false): PowDBError {
   const reason = signal?.reason;
   if (reason === undefined) {
-    return new PowDBError("query was aborted", "aborted");
+    return new PowDBError("query was aborted", "aborted", { outcomeUnknown });
   }
   const isDefaultAbort =
     reason instanceof DOMException && reason.name === "AbortError";
   if (isDefaultAbort) {
-    return new PowDBError("query was aborted", "aborted", { cause: reason });
+    return new PowDBError("query was aborted", "aborted", {
+      cause: reason,
+      outcomeUnknown,
+    });
   }
   const text = reason instanceof Error ? reason.message : String(reason);
   return new PowDBError(`query was aborted: ${text}`, "aborted", {
     cause: reason,
+    outcomeUnknown,
   });
+}
+
+/**
+ * The rejection for a request that was already written when its connection
+ * closed: same code and cause as the close itself, plus `outcomeUnknown`,
+ * because the server may have run it before the connection went away.
+ */
+function sentRequestError(closeError: PowDBError): PowDBError {
+  return new PowDBError(
+    `${closeError.message}; the request was already sent, so it may or may not have been applied`,
+    closeError.code,
+    {
+      ...(closeError.cause !== undefined ? { cause: closeError.cause } : {}),
+      ...(closeError.wireErrorClass !== undefined
+        ? { wireErrorClass: closeError.wireErrorClass }
+        : {}),
+      outcomeUnknown: true,
+    },
+  );
 }
 
 /**
@@ -759,6 +808,7 @@ export class Client extends EventEmitter<ClientEvents> {
   /** Requests encoded but not yet written: everything past the window. */
   private readonly queued: Pending[] = [];
   private maxInFlight = DEFAULT_MAX_IN_FLIGHT;
+  private closeOnAbort = false;
   private closed = false;
   private closeError: Error | null = null;
   /** Settled once the Connect→ConnectOk handshake completes (or fails). */
@@ -831,6 +881,7 @@ export class Client extends EventEmitter<ClientEvents> {
       requireFeatures = [],
       legacyHandshake = false,
       maxInFlight = DEFAULT_MAX_IN_FLIGHT,
+      closeOnAbort = false,
     } = opts;
 
     if (!Number.isInteger(maxInFlight) || maxInFlight < 1) {
@@ -864,6 +915,7 @@ export class Client extends EventEmitter<ClientEvents> {
 
     const client = new Client(socket);
     client.maxInFlight = maxInFlight;
+    client.closeOnAbort = closeOnAbort;
     client.startHandshake(
       { type: "Connect", dbName, password, username: user ?? null, hello },
       path ?? `${host}:${port}`,
@@ -977,10 +1029,13 @@ export class Client extends EventEmitter<ClientEvents> {
    *
    * When `opts.signal` is provided and fires, the returned promise rejects
    * with a `PowDBError` whose code is `aborted` and whose `cause` is the
-   * signal's reason. The socket is NOT destroyed: a frame already on the wire
-   * still gets its reply, which is discarded, and a query still waiting for
-   * room in the in-flight window is never written at all. Either way the other
-   * in-flight queries keep working.
+   * signal's reason. A query still waiting for room in the in-flight window
+   * is never written at all (`outcomeUnknown: false`). For a frame already on
+   * the wire the error carries `outcomeUnknown: true`, and what happens to the
+   * connection depends on {@link ClientOptions.closeOnAbort}: by default the
+   * socket stays open, the server still runs the query and its reply is
+   * discarded, so the other in-flight queries keep working; with
+   * `closeOnAbort` the connection is closed so the server stops the query.
    */
   async query(
     query: string,
@@ -1675,6 +1730,11 @@ export class Client extends EventEmitter<ClientEvents> {
             statement: statements[firstFailureIndex]!,
             results,
             cause,
+            // A transactional script's open transaction is rolled back, by
+            // the rollback above or by the server when the connection closes,
+            // so none of its statements can have taken effect.
+            outcomeUnknown:
+              !transactional && isPowDBError(cause) && cause.outcomeUnknown,
           },
         );
       }
@@ -1771,6 +1831,38 @@ export class Client extends EventEmitter<ClientEvents> {
         clearInterval(handle);
       },
     };
+  }
+
+  /**
+   * Tear the connection down immediately, without the graceful Disconnect
+   * exchange {@link close} performs, and reject everything still waiting on
+   * it. Synchronous and idempotent.
+   *
+   * This is the way to stop a running statement from outside a query call:
+   * the server sees the connection close and abandons the statement at its
+   * next cancellation check (a read within a second; a write that has
+   * started applying finishes). Requests that were never written reject with
+   * `closed` and `outcomeUnknown: false`; requests already on the wire reject
+   * with `closed` and `outcomeUnknown: true`, because the server may have
+   * run them. Nothing is retried. `reason` becomes the `cause`.
+   */
+  destroy(reason?: unknown): void {
+    if (!this.closed) {
+      const text =
+        reason === undefined
+          ? ""
+          : `: ${reason instanceof Error ? reason.message : String(reason)}`;
+      this.onClose(
+        new PowDBError(
+          `client was destroyed${text}`,
+          "closed",
+          reason === undefined ? undefined : { cause: reason },
+        ),
+      );
+    }
+    if (!this.socket.destroyed) {
+      this.socket.destroy();
+    }
   }
 
   /**
@@ -1886,6 +1978,7 @@ export class Client extends EventEmitter<ClientEvents> {
         },
         settled: false,
         frame,
+        written: false,
       };
 
       let onAbort: (() => void) | null = null;
@@ -1898,7 +1991,18 @@ export class Client extends EventEmitter<ClientEvents> {
           // the queue. An entry still waiting for window room is skipped by
           // `pump` instead, so nothing unasked-for is ever written.
           entry.settled = true;
-          reject(abortError(signal));
+          const onWire = entry.written;
+          reject(abortError(signal, onWire));
+          // The only way the current protocol can stop a statement the server
+          // is already running is to close the connection under it.
+          if (onWire && this.closeOnAbort && !this.closed) {
+            this.destroy(
+              new PowDBError(
+                "connection closed because a request on it was aborted (closeOnAbort)",
+                "closed",
+              ),
+            );
+          }
         };
         signal.addEventListener("abort", onAbort, { once: true });
         // Strip the listener once the entry resolves/rejects naturally.
@@ -1948,6 +2052,7 @@ export class Client extends EventEmitter<ClientEvents> {
       // no reply to match and it must not enter the pending FIFO.
       if (entry.settled) continue;
       inFlightBytes += entry.frame.length;
+      entry.written = true;
       this.pending.push(entry);
       this.socket.write(entry.frame, (err) => {
         if (err) {
@@ -2152,12 +2257,16 @@ export class Client extends EventEmitter<ClientEvents> {
     }
     this.closeError = error;
     // Everything the caller is waiting on fails, whether it reached the wire
-    // or was still waiting for room in the in-flight window.
+    // or was still waiting for room in the in-flight window. Only the second
+    // kind is known not to have run. A server that refused the handshake ran
+    // nothing that was pipelined behind it.
+    const sentError =
+      error.code === "auth_failed" ? error : sentRequestError(error);
     for (const queue of [this.pending, this.queued]) {
       while (queue.length > 0) {
         const entry = queue.shift()!;
         if (!entry.settled) {
-          entry.reject(error);
+          entry.reject(entry.written ? sentError : error);
         }
       }
     }
