@@ -1,4 +1,4 @@
-use crate::btree::{BTree, IndexStats};
+use crate::btree::{BTree, BoundedRangeEstimate, IndexStats};
 use crate::error::StorageError;
 use crate::heap::{DirtyPageBudget, HeapFile};
 use crate::page::{UpdateFit, OVERFLOW_CHAIN_END, OVERFLOW_PAYLOAD_CAP};
@@ -3238,6 +3238,93 @@ impl Catalog {
                 .expression_index_btree(index_id)?
                 .count_key_capped(key, cap),
         )
+    }
+
+    /// Bounded cardinality estimate for a column-index equality lookup.
+    /// Walks at most a small constant number of leaves and falls back to
+    /// O(log N) B-tree positional rank for hot keys.
+    pub fn index_key_estimate_bounded(
+        &self,
+        table: &str,
+        column: &str,
+        key: &Value,
+        walk_cap: usize,
+    ) -> Option<BoundedRangeEstimate> {
+        let unique = self.is_index_unique(table, column)?;
+        let tree = self.get_table(table)?.index(column)?;
+        Some(if unique {
+            tree.estimate_raw_key(key, walk_cap)
+        } else {
+            tree.estimate_prefix(key, walk_cap)
+        })
+    }
+
+    /// Bounded cardinality estimate for an expression-index equality lookup.
+    pub fn expression_index_key_estimate_bounded(
+        &self,
+        table: &str,
+        index_id: u64,
+        key: &Value,
+        walk_cap: usize,
+    ) -> Option<BoundedRangeEstimate> {
+        Some(
+            self.get_table(table)?
+                .expression_index_btree(index_id)?
+                .estimate_raw_key(key, walk_cap),
+        )
+    }
+
+    /// Bounded cardinality estimate for a column-index range scan where each
+    /// bound carries `(value, inclusive)`.
+    pub fn index_range_estimate_bounded(
+        &self,
+        table: &str,
+        column: &str,
+        start: Option<(&Value, bool)>,
+        end: Option<(&Value, bool)>,
+        walk_cap: usize,
+    ) -> Option<BoundedRangeEstimate> {
+        let unique = self.is_index_unique(table, column)?;
+        let tree = self.get_table(table)?.index(column)?;
+        if unique {
+            let lo = match start {
+                Some((v, true)) => std::ops::Bound::Included(v),
+                Some((v, false)) => std::ops::Bound::Excluded(v),
+                None => std::ops::Bound::Unbounded,
+            };
+            let hi = match end {
+                Some((v, true)) => std::ops::Bound::Included(v),
+                Some((v, false)) => std::ops::Bound::Excluded(v),
+                None => std::ops::Bound::Unbounded,
+            };
+            Some(tree.estimate_raw_range(lo, hi, walk_cap))
+        } else {
+            Some(tree.estimate_composite_range(start, end, walk_cap))
+        }
+    }
+
+    /// Bounded cardinality estimate for an expression-index range scan where
+    /// each bound carries `(value, inclusive)`.
+    pub fn expression_index_range_estimate_bounded(
+        &self,
+        table: &str,
+        index_id: u64,
+        start: Option<(&Value, bool)>,
+        end: Option<(&Value, bool)>,
+        walk_cap: usize,
+    ) -> Option<BoundedRangeEstimate> {
+        let tree = self.get_table(table)?.expression_index_btree(index_id)?;
+        let lo = match start {
+            Some((v, true)) => std::ops::Bound::Included(v),
+            Some((v, false)) => std::ops::Bound::Excluded(v),
+            None => std::ops::Bound::Unbounded,
+        };
+        let hi = match end {
+            Some((v, true)) => std::ops::Bound::Included(v),
+            Some((v, false)) => std::ops::Bound::Excluded(v),
+            None => std::ops::Bound::Unbounded,
+        };
+        Some(tree.estimate_raw_range(lo, hi, walk_cap))
     }
 
     pub fn expression_index_btree_mut(&mut self, table: &str, index_id: u64) -> Option<&mut BTree> {

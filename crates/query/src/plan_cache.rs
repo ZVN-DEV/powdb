@@ -214,6 +214,7 @@ pub(crate) fn nested_projection_defeats_cache(plan: &PlanNode) -> bool {
                     })
             }
             PlanNode::Filter { input, .. }
+            | PlanNode::Alias { input, .. }
             | PlanNode::Project { input, .. }
             | PlanNode::Sort { input, .. }
             | PlanNode::Limit { input, .. }
@@ -305,6 +306,7 @@ fn scan_literal_clauses(plan: &PlanNode, projection: &mut bool, sort: &mut bool)
             scan_literal_clauses(input, projection, sort);
         }
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Aggregate { input, .. }
         | PlanNode::Distinct { input }
         | PlanNode::GroupBy { input, .. }
@@ -333,6 +335,7 @@ fn contains_grouped_having(plan: &PlanNode) -> bool {
             having: Some(_), ..
         } => true,
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -397,6 +400,7 @@ pub(crate) fn substitute_plan(plan: &mut PlanNode, literals: &[Literal], idx: &m
     match plan {
         PlanNode::SeqScan { .. } => {}
         PlanNode::AliasScan { .. } => {}
+        PlanNode::Alias { input, .. } => substitute_plan(input, literals, idx),
         PlanNode::IndexScan { key, .. } => {
             substitute_expr(key, literals, idx);
         }
@@ -727,6 +731,7 @@ fn count_plan(plan: &PlanNode, n: &mut usize) {
     match plan {
         PlanNode::SeqScan { .. } => {}
         PlanNode::AliasScan { .. } => {}
+        PlanNode::Alias { input, .. } => count_plan(input, n),
         PlanNode::IndexScan { key, .. } => count_expr(key, n),
         PlanNode::IndexMultiScan { keys, .. } => {
             for key in keys {
@@ -1627,6 +1632,7 @@ mod tests {
         match plan {
             PlanNode::SeqScan { .. } => {}
             PlanNode::AliasScan { .. } => {}
+            PlanNode::Alias { input, .. } => collect_literals_for_test(input, out),
             PlanNode::IndexScan { key, .. } => collect_expr_literals(key, out),
             PlanNode::IndexMultiScan { keys, .. } => {
                 for key in keys {

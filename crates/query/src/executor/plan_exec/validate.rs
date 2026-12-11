@@ -137,7 +137,10 @@ pub(super) fn collect_scan_columns<'a>(
         PlanNode::SeqScan { table }
         | PlanNode::IndexScan { table, .. }
         | PlanNode::IndexMultiScan { table, .. }
-        | PlanNode::RangeScan { table, .. } => {
+        | PlanNode::RangeScan { table, .. }
+        | PlanNode::ExprIndexScan { table, .. }
+        | PlanNode::ExprRangeScan { table, .. }
+        | PlanNode::OrderedExprIndexScan { table, .. } => {
             if let Some(schema) = catalog.schema(table) {
                 out.reserve(schema.columns.len());
                 for c in &schema.columns {
@@ -153,8 +156,16 @@ pub(super) fn collect_scan_columns<'a>(
                 }
             }
         }
+        PlanNode::Alias { input, alias } => {
+            let start = out.len();
+            collect_scan_columns(catalog, input, out);
+            for (name, _) in &mut out[start..] {
+                *name = Cow::Owned(format!("{alias}.{name}"));
+            }
+        }
         PlanNode::Filter { input, .. }
         | PlanNode::Project { input, .. }
+        | PlanNode::NestedProject { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. }
@@ -226,6 +237,7 @@ fn collect_projected_names<'a>(plan: &'a PlanNode, out: &mut Vec<Cow<'a, str>>) 
     }
     match plan {
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -443,7 +455,9 @@ fn check_plan_json_paths(
             }
             check_plan_json_paths(input, scope, shadowed)
         }
-        PlanNode::Limit { input, .. }
+        PlanNode::Alias { input, .. }
+        | PlanNode::NestedProject { input, .. }
+        | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. }
         | PlanNode::Distinct { input }
         | PlanNode::Update { input, .. }
@@ -528,6 +542,7 @@ fn check_scanned_tables_exist(catalog: &Catalog, plan: &PlanNode) -> Result<(), 
             Ok(())
         }
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::NestedProject { input, .. }
         | PlanNode::Sort { input, .. }
@@ -609,7 +624,11 @@ fn collect_join_scope_columns<'a>(
         | PlanNode::IndexScan { .. }
         | PlanNode::IndexMultiScan { .. }
         | PlanNode::RangeScan { .. }
-        | PlanNode::AliasScan { .. } => collect_scan_columns(catalog, plan, out),
+        | PlanNode::ExprIndexScan { .. }
+        | PlanNode::ExprRangeScan { .. }
+        | PlanNode::OrderedExprIndexScan { .. }
+        | PlanNode::AliasScan { .. }
+        | PlanNode::Alias { .. } => collect_scan_columns(catalog, plan, out),
         PlanNode::NestedLoopJoin { left, right, .. } => {
             collect_join_scope_columns(catalog, left, out);
             collect_join_scope_columns(catalog, right, out);
@@ -699,6 +718,7 @@ pub(super) fn collect_rebound_names<'a>(
     }
     match plan {
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::NestedProject { input, .. }
         | PlanNode::Sort { input, .. }
@@ -1279,7 +1299,8 @@ fn check_plan_columns(plan: &PlanNode, ctx: &ColumnScope<'_>) -> Result<(), Quer
         // own scope, which this flat scope does not model; the executor
         // resolves and reports those itself.
         PlanNode::NestedProject { input, .. } => check_plan_columns(input, ctx),
-        PlanNode::Limit { input, .. }
+        PlanNode::Alias { input, .. }
+        | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. }
         | PlanNode::Distinct { input }
         | PlanNode::Window { input, .. }
@@ -1311,6 +1332,7 @@ fn validate_slice_counts(plan: &PlanNode) -> Result<(), QueryError> {
             Ok(())
         }
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::NestedProject { input, .. }
         | PlanNode::Sort { input, .. }
@@ -1405,7 +1427,9 @@ fn validate_no_stray_aggregates(plan: &PlanNode) -> Result<(), QueryError> {
             }
             validate_no_stray_aggregates(input)?;
         }
-        PlanNode::Limit { input, .. }
+        PlanNode::Alias { input, .. }
+        | PlanNode::NestedProject { input, .. }
+        | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. }
         | PlanNode::Distinct { input }
         | PlanNode::Update { input, .. }

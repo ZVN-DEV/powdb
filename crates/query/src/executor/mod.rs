@@ -10,7 +10,9 @@ mod work_stats;
 #[cfg(feature = "testing")]
 pub use statement::StatementCommitPhase;
 #[cfg(feature = "testing")]
-pub use work_stats::{capture_query_work, QueryWork};
+pub use work_stats::{
+    capture_query_work, estimate_leaf_visits, reset_estimate_leaf_visits, QueryWork,
+};
 
 use crate::ast::*;
 use crate::canonicalize::canonicalize_with_form;
@@ -331,6 +333,7 @@ fn plan_reads_dirty_view(plan: &PlanNode, views: &ViewRegistry) -> bool {
         | PlanNode::OrderedExprIndexScan { table, .. } => views.is_dirty(table),
 
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -481,6 +484,7 @@ fn collect_dirty_scanned_views(plan: &PlanNode, views: &ViewRegistry, out: &mut 
         }
 
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -1761,11 +1765,24 @@ impl Engine {
                 let mut rows: Vec<Vec<Value>> = Vec::new();
                 for item in self.catalog.scan(table).map_err(|e| e.to_string())? {
                     let (_, row) = item.map_err(crate::result::QueryError::from_storage_io)?;
+                    #[cfg(feature = "testing")]
+                    work_stats::record_seq_row();
                     cancel.tick()?;
                     rows.push(row);
                 }
                 Ok(QueryResult::Rows { columns, rows })
             }
+
+            PlanNode::Alias { input, alias } => match self.dispatch_readonly(input)? {
+                QueryResult::Rows { columns, rows } => Ok(QueryResult::Rows {
+                    columns: columns
+                        .into_iter()
+                        .map(|c| format!("{alias}.{c}"))
+                        .collect(),
+                    rows,
+                }),
+                _ => Err("alias requires row input".into()),
+            },
 
             PlanNode::NestedProject { input, fields } => {
                 // Dirty child views were escalated by the preflight above;
@@ -2934,6 +2951,11 @@ impl Engine {
                 s.columns
                     .iter()
                     .map(|column| format!("{alias}.{}", column.name))
+                    .collect()
+            }),
+            PlanNode::Alias { input, alias } => self.plan_output_columns(input).map(|cols| {
+                cols.into_iter()
+                    .map(|column| format!("{alias}.{column}"))
                     .collect()
             }),
             PlanNode::Filter { input, .. }

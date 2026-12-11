@@ -1754,11 +1754,24 @@ impl Engine {
                     .map_err(QueryError::from_storage_io)?
                 {
                     let (_, row) = item.map_err(QueryError::from_storage_io)?;
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
                     cancel.tick()?;
                     rows.push(row);
                 }
                 Ok(QueryResult::Rows { columns, rows })
             }
+
+            PlanNode::Alias { input, alias } => match self.dispatch_mut(input)? {
+                QueryResult::Rows { columns, rows } => Ok(QueryResult::Rows {
+                    columns: columns
+                        .into_iter()
+                        .map(|c| format!("{alias}.{c}"))
+                        .collect(),
+                    rows,
+                }),
+                _ => Err("alias requires row input".into()),
+            },
 
             PlanNode::NestedLoopJoin {
                 left,
@@ -3914,26 +3927,69 @@ impl Engine {
             // keys of the column's own type; any other key can never match
             // and correctly falls through to the [] default.
             let col_type = schema.columns[key_idx].type_id;
+            // When there is no residual predicate, decode ONLY the correlation
+            // key, projected scalar/nested columns, and order columns directly
+            // in narrowed layout — avoiding unselected column decodes, unselected
+            // overflow reassembly, and per-row String clones in `narrow_into`.
+            let direct_proj: Option<Vec<usize>> = if nested.residual.is_none() {
+                let mut cols = Vec::with_capacity(1 + field_specs.len() + order_idxs.len());
+                cols.push(key_idx);
+                for (_, idx, _) in &field_specs {
+                    cols.push(*idx);
+                }
+                for (idx, _) in &order_idxs {
+                    cols.push(*idx);
+                }
+                Some(cols)
+            } else {
+                None
+            };
             for key in parent_keys {
                 cancel.tick()?;
                 if key.type_id() != col_type {
                     continue;
                 }
+                #[cfg(feature = "testing")]
+                crate::executor::work_stats::record_index_probe();
                 let rids = tbl.index_lookup_all(&nested.child_key, key);
                 for chunk in rids.chunks(4_096) {
                     for _ in chunk {
                         cancel.tick()?;
+                        #[cfg(feature = "testing")]
+                        crate::executor::work_stats::record_heap_fetch();
                     }
-                    // `get` / `get_many` reassemble spilled/overflow columns
-                    // and tolerate a stale rid (None) like the IndexScan path.
-                    let fetched = if chunk.len() == 1 {
-                        vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                    if let Some(proj_indices) = &direct_proj {
+                        if chunk.len() == 1 {
+                            if let Some(row) = tbl
+                                .get_projected(chunk[0], proj_indices)
+                                .map_err(QueryError::from_storage_io)?
+                            {
+                                if row[0] != Value::Empty {
+                                    child_rows.push(row);
+                                }
+                            }
+                        } else {
+                            let fetched = tbl
+                                .get_many_projected(chunk, proj_indices, 16)
+                                .map_err(QueryError::from_storage_io)?;
+                            for row in fetched.into_iter().flatten() {
+                                if row[0] != Value::Empty {
+                                    child_rows.push(row);
+                                }
+                            }
+                        }
                     } else {
-                        tbl.get_many(chunk, 16)
-                            .map_err(QueryError::from_storage_io)?
-                    };
-                    for row in fetched.into_iter().flatten() {
-                        narrow_into(&row, &mut child_rows)?;
+                        // `get` / `get_many` reassemble spilled/overflow columns
+                        // and tolerate a stale rid (None) like the IndexScan path.
+                        let fetched = if chunk.len() == 1 {
+                            vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                        } else {
+                            tbl.get_many(chunk, 16)
+                                .map_err(QueryError::from_storage_io)?
+                        };
+                        for row in fetched.into_iter().flatten() {
+                            narrow_into(&row, &mut child_rows)?;
+                        }
                     }
                 }
             }
@@ -3944,6 +4000,8 @@ impl Engine {
                 .map_err(QueryError::from_storage_io)?
             {
                 let (_, row) = item.map_err(QueryError::from_storage_io)?;
+                #[cfg(feature = "testing")]
+                crate::executor::work_stats::record_seq_row();
                 cancel.tick()?;
                 narrow_into(&row, &mut child_rows)?;
             }
@@ -4098,8 +4156,16 @@ pub(crate) fn nested_fields_have_via_link(fields: &[NestedProjectField]) -> bool
 /// resolving a top-level link traversal.
 pub(crate) fn scan_source_table(plan: &PlanNode) -> Option<&str> {
     match plan {
-        PlanNode::AliasScan { table, .. } | PlanNode::SeqScan { table } => Some(table),
-        PlanNode::Filter { input, .. }
+        PlanNode::AliasScan { table, .. }
+        | PlanNode::SeqScan { table }
+        | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
+        | PlanNode::RangeScan { table, .. }
+        | PlanNode::ExprIndexScan { table, .. }
+        | PlanNode::ExprRangeScan { table, .. }
+        | PlanNode::OrderedExprIndexScan { table, .. } => Some(table),
+        PlanNode::Alias { input, .. }
+        | PlanNode::Filter { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
         | PlanNode::Offset { input, .. } => scan_source_table(input),

@@ -36,6 +36,14 @@ pub enum PlanNode {
         table: String,
         alias: String,
     },
+    /// Renames every column produced by `input` from `col` to `alias.col`,
+    /// preserving the exact scope and output naming of `AliasScan` when an
+    /// aliased scan is lowered to an indexed access path (`IndexScan`,
+    /// `RangeScan`, `IndexMultiScan`, `ExprIndexScan`, `ExprRangeScan`).
+    Alias {
+        input: Box<PlanNode>,
+        alias: String,
+    },
     IndexScan {
         table: String,
         column: String,

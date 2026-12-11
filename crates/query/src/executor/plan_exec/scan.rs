@@ -600,6 +600,16 @@ impl Engine {
         let result = match plan {
             PlanNode::SeqScan { table } => self.provenance_scan(table, table, false)?,
             PlanNode::AliasScan { table, alias } => self.provenance_scan(table, alias, true)?,
+            PlanNode::Alias { input, alias } => {
+                let mut inner = self.materialize_rows_with_provenance(input)?;
+                inner.columns = inner
+                    .columns
+                    .into_iter()
+                    .map(|c| format!("{alias}.{c}"))
+                    .collect();
+                inner.source_aliases = vec![alias.clone()];
+                inner
+            }
             PlanNode::IndexScan { table, column, key } => {
                 let fallback = PlanNode::Filter {
                     input: Box::new(PlanNode::SeqScan {

@@ -437,6 +437,10 @@ fn coerce_plan(plan: &PlanNode, ctx: &TypedScope) -> Result<PlanNode, QueryError
             table: table.clone(),
             returning: *returning,
         },
+        PlanNode::Alias { input, alias } => PlanNode::Alias {
+            input: Box::new(coerce_plan(input, ctx)?),
+            alias: alias.clone(),
+        },
         PlanNode::Explain { input } => PlanNode::Explain {
             input: Box::new(coerce_plan(input, ctx)?),
         },
