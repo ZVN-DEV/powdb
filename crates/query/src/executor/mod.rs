@@ -2292,40 +2292,8 @@ impl Engine {
                         if let Some(result) = self.try_bounded_index_page(plan)? {
                             return Ok(result);
                         }
-                    }
-                    if let PlanNode::Sort {
-                        input: sort_input,
-                        keys,
-                    } = inner.as_ref()
-                    {
-                        if keys.len() == 1 {
-                            if let (Expr::Field(sort_field), Some(limit)) =
-                                (&keys[0].expr, literal_limit(limit_expr))
-                            {
-                                let descending = keys[0].descending;
-                                let (table_opt, pred_opt): (Option<&str>, Option<&Expr>) =
-                                    match sort_input.as_ref() {
-                                        PlanNode::SeqScan { table } => (Some(table.as_str()), None),
-                                        PlanNode::Filter {
-                                            input: fi,
-                                            predicate,
-                                        } => {
-                                            if let PlanNode::SeqScan { table } = fi.as_ref() {
-                                                (Some(table.as_str()), Some(predicate))
-                                            } else {
-                                                (None, None)
-                                            }
-                                        }
-                                        _ => (None, None),
-                                    };
-                                if let Some(table) = table_opt {
-                                    if let Some(result) = self.project_filter_sort_limit_fast(
-                                        table, fields, sort_field, descending, limit, pred_opt,
-                                    )? {
-                                        return Ok(result);
-                                    }
-                                }
-                            }
+                        if let Some(result) = self.try_top_k_scan(plan)? {
+                            return Ok(result);
                         }
                     }
                     if let PlanNode::Filter {
@@ -2483,6 +2451,9 @@ impl Engine {
             PlanNode::Limit { input, count } => {
                 if plan_exec::is_ordered_limit_input(input) {
                     if let Some(result) = self.try_bounded_index_page(plan)? {
+                        return Ok(result);
+                    }
+                    if let Some(result) = self.try_top_k_scan(plan)? {
                         return Ok(result);
                     }
                 }
