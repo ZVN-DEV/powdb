@@ -130,19 +130,66 @@ const WAL_FILE_HEADER_SIZE: u64 = 8;
 /// WAL record header: len(4) + crc32(4) + tx_id(8) + type(1) + lsn(8) = 25 bytes
 const WAL_HEADER_SIZE: usize = 25;
 
+/// The 8-byte `PWAL` file header: magic, `u16` version, `u16` flags (zero).
+fn wal_file_header_bytes() -> [u8; WAL_FILE_HEADER_SIZE as usize] {
+    let mut header = [0u8; WAL_FILE_HEADER_SIZE as usize];
+    header[0..4].copy_from_slice(WAL_MAGIC);
+    header[4..6].copy_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
+    header
+}
+
+/// Write the file header in a single `write_all` of one 8-byte buffer.
+///
+/// It used to go out as three writes (magic, version, flags). A kill -9
+/// between two of them, during the truncate a checkpoint runs, left `wal.log`
+/// holding 4 or 6 bytes, and the next start refused the directory as a WAL
+/// with no header (ENG-9340). One small write cannot be split that way by a
+/// process kill; [`is_torn_header_prefix`] covers files older binaries left.
 fn write_wal_file_header(file: &mut File) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(WAL_MAGIC)?;
-    file.write_all(&WAL_FORMAT_VERSION.to_le_bytes())?;
-    file.write_all(&0u16.to_le_bytes())?;
+    file.write_all(&wal_file_header_bytes())?;
     file.seek(SeekFrom::End(0))?;
     Ok(())
+}
+
+/// Whether `bytes`, a whole WAL file shorter than its 8-byte header, is a
+/// prefix of the header this build writes: what is left when a crash
+/// interrupts the header write after a truncate. Such a file holds no records
+/// (the smallest record is 25 bytes, and records follow the header), so it is
+/// an empty log, not a log with a missing header.
+fn is_torn_header_prefix(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() < WAL_FILE_HEADER_SIZE as usize
+        && wal_file_header_bytes().starts_with(bytes)
+}
+
+/// Read a whole WAL file that is shorter than its header, to test it with
+/// [`is_torn_header_prefix`].
+fn read_short_wal(file: &mut File, len: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn wal_records_start(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     if len == 0 {
         write_wal_file_header(file)?;
+        return Ok(WAL_FILE_HEADER_SIZE);
+    }
+    if len < WAL_FILE_HEADER_SIZE && is_torn_header_prefix(&read_short_wal(file, len)?) {
+        // A torn header from a crash mid-truncate: an empty log. Rewrite the
+        // header whole, and make the repair durable before any record is
+        // appended after it.
+        tracing::warn!(
+            bytes = len,
+            "WAL file holds only part of its header (a crash interrupted a checkpoint); \
+             treating it as an empty log and rewriting the header"
+        );
+        file.set_len(0)?;
+        write_wal_file_header(file)?;
+        file.sync_data()?;
         return Ok(WAL_FILE_HEADER_SIZE);
     }
     if len >= WAL_FILE_HEADER_SIZE {
@@ -1017,7 +1064,10 @@ pub fn is_headerless_log(path: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     if len < WAL_FILE_HEADER_SIZE {
-        return Ok(true);
+        // Part of a `PWAL` header is a header write a crash interrupted, on a
+        // log that was empty: `Wal::open` rewrites it. Anything else short of
+        // a header is not one.
+        return Ok(!is_torn_header_prefix(&read_short_wal(&mut file, len)?));
     }
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
@@ -1666,6 +1716,43 @@ mod tests {
             assert_eq!(records.len(), 2);
             assert_eq!(records[0].data, b"persistent");
             assert_eq!(records[1].record_type, WalRecordType::Commit);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// ENG-9340: a crash inside `truncate` could leave any prefix of the
+    /// header behind (older binaries wrote it in three pieces). Every such
+    /// file is an empty log: `Wal::open` rewrites the header whole, and
+    /// records appended after it read back. Bytes that are not a header
+    /// prefix still count as a headerless log.
+    #[test]
+    fn a_wal_holding_part_of_its_header_opens_as_an_empty_log() {
+        let header = wal_file_header_bytes();
+        assert_eq!(&header, b"PWAL\x01\x00\x00\x00");
+        let path =
+            std::env::temp_dir().join(format!("powdb_wal_torn_header_{}", std::process::id()));
+        for len in 1..header.len() {
+            std::fs::write(&path, &header[..len]).unwrap();
+            assert!(
+                !is_headerless_log(&path).unwrap(),
+                "{len} header bytes are a torn header, not a headerless log"
+            );
+            {
+                let mut wal = Wal::open(&path, 128).unwrap();
+                assert!(wal.read_all().unwrap().is_empty());
+                assert_eq!(std::fs::read(&path).unwrap(), header);
+                wal.append(1, WalRecordType::Insert, b"after repair")
+                    .unwrap();
+                wal.flush().unwrap();
+            }
+            let wal = Wal::open(&path, 128).unwrap();
+            let records = wal.read_all().unwrap();
+            assert_eq!(records.len(), 1, "{len}-byte header");
+            assert_eq!(records[0].data, b"after repair");
+        }
+        for not_a_prefix in [&b"PWAX"[..], b"X", b"PWAL\x02"] {
+            std::fs::write(&path, not_a_prefix).unwrap();
+            assert!(is_headerless_log(&path).unwrap(), "{not_a_prefix:?}");
         }
         std::fs::remove_file(&path).ok();
     }

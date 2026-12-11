@@ -255,6 +255,42 @@ fn check_replay_page(
     Ok(())
 }
 
+/// Name the table in a heap replay refusal. The heap knows the page and slot
+/// that did not match the log, not which table it belongs to. Any other error
+/// (an I/O failure, a corrupt page) passes through unchanged so its kind
+/// survives.
+fn with_replay_table(table: &str, error: io::Error) -> io::Error {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StorageError>())
+    {
+        Some(StorageError::WalReplay(message)) => {
+            StorageError::WalReplay(format!("table '{table}': {message}")).into()
+        }
+        _ => error,
+    }
+}
+
+/// For each row a committed Delete record names, the index of the last such
+/// record in `records`. Replay consults it when an Update record finds its
+/// row already deleted on the page, to tell a page that reached disk after a
+/// later delete (expected) from a page that does not match the log (refused).
+fn committed_delete_positions(
+    records: &[WalRecord],
+    committed: &[bool],
+) -> FxHashMap<(String, RowId), usize> {
+    let mut positions = FxHashMap::default();
+    for (index, rec) in records.iter().enumerate() {
+        if rec.record_type != WalRecordType::Delete || !committed[index] {
+            continue;
+        }
+        if let Some((table, rid, _)) = decode_wal_payload(&rec.data) {
+            positions.insert((table, rid), index);
+        }
+    }
+    positions
+}
+
 type WalArchiveCallback<'a> = &'a mut dyn FnMut(&Path, &[WalRecord]) -> io::Result<()>;
 
 /// A hook that publishes WAL records somewhere durable before the log that
@@ -1007,6 +1043,9 @@ impl Catalog {
                 first_dropped = Some((index, why));
             }
         };
+        // Built on first use only: where the last committed Delete of each
+        // row sits in this log. See the Update arm.
+        let mut later_deletes: Option<FxHashMap<(String, RowId), usize>> = None;
         for (index, rec) in records.iter().enumerate() {
             if has_boundaries
                 && !committed_row_records[index]
@@ -1046,7 +1085,15 @@ impl Catalog {
                             // targeted. A plain re-`insert` would self-assign
                             // a fresh slot whose position can diverge from the
                             // original after a partial-flush crash.
-                            tbl.heap.insert_at(rid, &row_bytes)?;
+                            //
+                            // Every Insert stamps its page as soon as the row
+                            // lands, so a page that already holds this slot
+                            // carries this LSN and was skipped above. Finding
+                            // the slot taken here means the heap does not
+                            // match the log, and `insert_at` refuses.
+                            tbl.heap
+                                .insert_at(rid, &row_bytes)
+                                .map_err(|error| with_replay_table(&table_name, error))?;
                             tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
                             replayed_inserts += 1;
                         } else {
@@ -1070,22 +1117,42 @@ impl Catalog {
                                 skipped += 1;
                                 continue;
                             }
-                            let new_rid = tbl.heap.update(rid, &row_bytes)?;
-                            // Stamp the source page too, not just the landing
-                            // page. A record written before v0.23 could be a
-                            // relocating update, whose redo is delete+insert
-                            // into a self-assigned slot, replay cannot place
-                            // it where the crashed session did, because the
-                            // record carries only the old RowId. Stamping the
-                            // source page is what stops a *second* recovery
-                            // from relocating it again to a third position.
-                            // Relocating updates written from here on are
-                            // logged as a Delete plus an Insert, both of which
-                            // redo position-stably (see `update_logged`).
-                            if new_rid != rid {
-                                tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
+                            // An Update record is an update that kept its
+                            // RowId at runtime (a relocating one is logged as
+                            // a Delete plus an Insert), so it is redone in
+                            // place or not at all. Relocating it here put the
+                            // row in a slot a later Insert record needed, and
+                            // that committed row was lost (ENG-9339).
+                            let applied = tbl
+                                .heap
+                                .redo_update(rid, &row_bytes)
+                                .map_err(|error| with_replay_table(&table_name, error))?;
+                            if !applied {
+                                // The slot is deleted. Pages can reach disk
+                                // between statements carrying changes whose
+                                // records never stamped them (the bulk delete
+                                // and in-place patch paths), so a page that
+                                // already holds a later delete of this row is
+                                // expected, and that delete is in this log.
+                                // Anything else is a heap that does not match
+                                // the log.
+                                let deletes = later_deletes.get_or_insert_with(|| {
+                                    committed_delete_positions(records, &committed_row_records)
+                                });
+                                let explained = deletes
+                                    .get(&(table_name.clone(), rid))
+                                    .is_some_and(|&at| at > index);
+                                if !explained {
+                                    return Err(StorageError::WalReplay(format!(
+                                        "table '{table_name}': replay: page {} slot {}: an update names a deleted row and no later delete in the log explains it; the heap does not match the write-ahead log",
+                                        rid.page_id, rid.slot_index
+                                    ))
+                                    .into());
+                                }
+                                skipped += 1;
+                                continue;
                             }
-                            tbl.heap.set_page_lsn(new_rid.page_id, rec.lsn)?;
+                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
                             replayed_updates += 1;
                         } else {
                             note_dropped(index, "update for a table this catalog does not have");
@@ -1108,7 +1175,13 @@ impl Catalog {
                                 skipped += 1;
                                 continue;
                             }
-                            let _ = tbl.heap.delete(rid);
+                            // Redoing a delete of an already-deleted slot is
+                            // a no-op; a failure is not. This used to discard
+                            // every error, which left a committed delete
+                            // undone with nothing said.
+                            tbl.heap
+                                .redo_delete(rid)
+                                .map_err(|error| with_replay_table(&table_name, error))?;
                             tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
                             replayed_deletes += 1;
                         } else {
@@ -2651,7 +2724,11 @@ impl Catalog {
         // it doesn't vary row-to-row, and the per-row rid+row bytes are
         // the only things we append inside the hook.
         let name_bytes = table.as_bytes();
+        let mut append_error: Option<io::Error> = None;
         let count = tbl.scan_delete_matching_with_hook(pred, |rid, row_bytes| {
+            if append_error.is_some() {
+                return;
+            }
             let mut payload: Vec<u8> =
                 Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
             payload.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
@@ -2662,14 +2739,18 @@ impl Catalog {
             // match the `encode_wal_payload` layout so `decode_wal_payload`
             // (which is type-agnostic) parses them cleanly.
             payload.extend_from_slice(&0u32.to_le_bytes());
-            // Best-effort append — if it errors we have no way to
-            // propagate from inside the hook; we swallow it here and
-            // the outer scan's `io::Result` will still succeed. In
-            // practice the `BufWriter`-backed `Wal::append` only errors
-            // on allocation failure or a disk-full fsync, both of
-            // which would fail the outer flush below as well.
-            let _ = wal.append(tx_id, WalRecordType::Delete, &payload);
+            // The hook cannot return an error, so keep the first one and
+            // fail the statement once the scan ends. Discarding it left
+            // rows deleted in the heap with no Delete record behind them:
+            // the commit could still be acknowledged, and replay (after a
+            // crash, or a later rollback) brought the rows back.
+            if let Err(error) = wal.append(tx_id, WalRecordType::Delete, &payload) {
+                append_error = Some(error);
+            }
         })?;
+        if let Some(error) = append_error {
+            return Err(error);
+        }
         if autocommit && count > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -2709,7 +2790,11 @@ impl Catalog {
         let Catalog { tables, wal, .. } = self;
         let tbl = &mut tables[slot];
         let name_bytes = table.as_bytes();
+        let mut append_error: Option<io::Error> = None;
         let result = tbl.scan_patch_matching_with_hook(pred, try_mutate, |rid, row_bytes| {
+            if append_error.is_some() {
+                return;
+            }
             let mut payload: Vec<u8> =
                 Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
             payload.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
@@ -2718,8 +2803,15 @@ impl Catalog {
             payload.extend_from_slice(&rid.slot_index.to_le_bytes());
             payload.extend_from_slice(&(row_bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(row_bytes);
-            let _ = wal.append(tx_id, WalRecordType::Update, &payload);
+            // As in `scan_delete_matching_logged`: a patch the log never
+            // saw must fail the statement, not be acknowledged.
+            if let Err(error) = wal.append(tx_id, WalRecordType::Update, &payload) {
+                append_error = Some(error);
+            }
         })?;
+        if let Some(error) = append_error {
+            return Err(error);
+        }
         if autocommit && result.0 > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
