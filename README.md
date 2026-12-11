@@ -210,6 +210,24 @@ cargo install powdb-server
 
 ## Benchmark methodology: what to measure now
 
+The [cross-engine relational-read baseline](docs/benchmarks/2026-11-06-competitive-reads.md)
+records typed query correctness, latency, delivery and sampled resident memory
+against SQLite, DuckDB, PostgreSQL and MySQL. It keeps PowQL/SQL and embedded/server
+cohorts separate. The [complete 100K collections](docs/benchmarks/2026-11-06-competitive-100k.md)
+retain all native correctness checks and timing-noise failures. Aggregate latency
+ratings are withheld; a scoped sampled-PSS index is reported under the recorded
+defaults. The earlier 10K record retains its startup failures. See the [methodology](docs/benchmarks/competitive-baseline.md)
+and [capability/security evidence](docs/benchmarks/competitive-capabilities.md) for scope.
+
+Native read gates now cover [bounded unindexed integer membership](https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/unindexed-membership.md)
+and [selective indexed membership plus streaming multiaggregates](https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/query-recovery.md).
+They compare fixed PowDB revisions on the same machine, verify exact answers,
+and retain raw samples. These are scoped engine-local read measurements, with
+Full mode and the default memory allowance in the recovery fixtures. Unindexed
+membership still scans its input rows; the SQL frontend does not support SQL
+`IN` lists. See the [release preflight](https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-11-06-v0.29.2-preflight.md)
+for release validation status.
+
 For measured implementation changes and raw paired results, see the
 [2026-10-01 write-bookkeeping profile](https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-10-01-write-bookkeeping-profile.md).
 It separates WAL-Off engineering savings from Full-mode durability measurements.
@@ -265,7 +283,7 @@ The two weaker modes trade that guarantee away, and it is worth being exact abou
 - **`normal`** (`POWDB_SYNC_MODE=normal`, `WalSyncMode::Normal`) appends to the WAL but does not fsync before acknowledging. A **process** death loses nothing: the records are in the WAL, and replay finds them. Measured: 500 acknowledged inserts, `kill -9`, restart, all 500 present. What it exposes is an **OS crash or power loss**, which can lose whatever the kernel had not flushed. Writes are roughly 15-40x faster.
 - **`off`** (`POWDB_SYNC_MODE=off`, `WalSyncMode::Off`) writes no WAL at all, so there is nothing to replay and the loss window is not bounded by anything: **every row written since the last graceful close is gone** after any unclean exit. Measured on the same setup: 500 acknowledged inserts, `kill -9`, restart, `count` = 0. The table definition survived, the rows did not. The mode exists so the benchmark harness can compare against SQLite `:memory:`. Never point it at data you intend to keep.
 
-The embedded `Engine` checkpoints and truncates the WAL on its own once the durable log passes 64 MiB (`Catalog::set_wal_checkpoint_bytes`, `0` to opt out). `powdb-server` and `powdb-cli` do not: both install a WAL archive hook so retained replication history is never truncated behind a replica's back, and the automatic checkpoint never runs behind such a hook. For those two, only a graceful shutdown (SIGINT/SIGTERM) checkpoints and truncates, and during a run the log grows monotonically: 168 KB after 2,000 single-row inserts, back to 8 bytes once SIGTERM has been handled. Size the volume for the write burst between restarts, not for the size of the data.
+The embedded `Engine`, `powdb-server`, and `powdb-cli` automatically checkpoint once the durable WAL reaches 64 MiB, outside explicit transactions. Configure the threshold with `Catalog::set_wal_checkpoint_bytes` or the binaries' `--wal-checkpoint-bytes`; the server also accepts `POWDB_WAL_CHECKPOINT_BYTES`. A value of `0` opts out. An installed archive hook runs before the committed log is truncated. A database with an active embedded-sync identity retains its WAL for sync instead of taking this automatic checkpoint path. Graceful shutdown also checkpoints; allow enough disk space for the write burst and any retained sync history.
 
 ## PowQL
 
@@ -445,7 +463,7 @@ Before exposing `powdb-server` beyond `127.0.0.1`:
 - [ ] If you enable the `POWDB_METRICS_ADDR` Prometheus endpoint, keep it on localhost or a private network, because it is unauthenticated and exposes operational counts (connection, query, and auth-failure totals).
 - [ ] Mount `POWDB_DATA` on a persistent, durable volume. WAL replay assumes the directory is not wiped between restarts.
 - [ ] **Run under a process supervisor with auto-restart.** PowDB is crash-only by design: the release profile sets `panic = "abort"`, so on an unrecoverable error the server exits immediately rather than limping along on possibly-corrupt shared state. WAL replay rolls the data directory forward to the last consistent state on the next start, but only if something restarts the process. Use systemd `Restart=always`, Docker `restart: unless-stopped`, a Kubernetes Deployment, Fly `auto_start_machines`, Railway `restartPolicyType = "ON_FAILURE"`, or an ECS service with `desired_count`. Every template in [`examples/deploy/`](https://github.com/ZVN-DEV/powdb/blob/main/examples/deploy/README.md) ships with auto-restart already wired in.
-- [ ] Pin the version (`cargo install powdb-server --version 0.29.1 --locked` or the matching ghcr tag). Pin to a release that is still supported: [SECURITY.md](https://github.com/ZVN-DEV/powdb/blob/main/SECURITY.md) ships security fixes only for the latest minor series. PowDB is pre-1.0; minor bumps may add on-disk format versions. An older directory always opens on a newer release, but not the reverse. See [docs/STABILITY.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/STABILITY.md).
+- [ ] Pin the version (`cargo install powdb-server --version 0.29.2 --locked` or the matching ghcr tag). Pin to a release that is still supported: [SECURITY.md](https://github.com/ZVN-DEV/powdb/blob/main/SECURITY.md) ships security fixes only for the latest minor series. PowDB is pre-1.0; minor bumps may add on-disk format versions. An older directory always opens on a newer release, but not the reverse. See [docs/STABILITY.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/STABILITY.md).
 - [ ] Wrap bulk loads and write bursts in a transaction (`begin` … `commit`): far fewer fsyncs than one per row (at each 64-record WAL buffer flush and at commit), ~50x measured write throughput with identical durability. See [Write throughput & durability](#write-throughput--durability). Run schema changes (`type`, `alter`, `drop`, `link`, `materialize`) **outside** the transaction: DDL is not transactional and is refused inside `begin`/`commit`. See [docs/POWQL.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#ddl-is-not-transactional).
 - [ ] Verify quiescent directories before serving them and run restore drills before trusting backup media:
   `powdb-cli verify --data-dir DIR --format json` and
