@@ -15,9 +15,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain-field projections on mutable and concurrent read-only execution;
   offsets, residual filters and other shapes retain their existing paths.
   Unfiltered nullable keys retain the generic path so null rows are preserved.
+- Index lookups and index range scans that match more than one row read their
+  heap pages as one batch. Contiguous pages are read with one positioned read,
+  and every page checksum is verified. A batch that needs eight or more disk
+  pages reads them on up to 16 threads, and the calling thread finishes the
+  batch if the OS refuses a thread. A single matching row keeps the existing
+  point read. This covers mutable and read-only execution, update and
+  delete discovery, residual rechecks and nested index probes.
+- On a table that has spilled a value to overflow pages, `count`, `sum`, `avg`,
+  `min` and `max` of an integer or float column, constant-group aggregates,
+  projected scans and `order ... limit` on an integer or float key now use the
+  raw-row fast paths instead of the generic decoder. A spilled value is read
+  only when its column is projected. A predicate that names a string, bytes or
+  json column still takes the generic path.
+
+### Added
+
+- `powdb-storage`: `Table::get_many`, `Table::get_many_projected`,
+  `Table::try_for_each_on_disk_row` (with `OnDiskSlot`),
+  `Catalog::try_for_each_on_disk_row`, `HeapFile::get_many` and
+  `disk::read_pages_verified` for batched, checksum-verified row and page reads.
+
+### Changed
+
+- On a table with spilled values, a query reads an overflow chain only for a
+  value it needs. An indexed projection, a projected scan, `order ... limit`,
+  and `count` / `sum` / `avg` / `min` / `max` of an integer or float column no
+  longer fail because of a corrupt overflow chain or overflow page in a column
+  they do not read. Before, these shapes read every chain of every row they
+  touched, so the same corruption failed the query. Projecting the corrupt
+  column still returns the error, and full-row reads (`Table::get`,
+  `Table::get_many`, a scan without a projection) still read every chain.
+  Expression-index projections already behaved this way.
 
 ### Fixed
 
+- On a table with spilled values, a projected scan, `order ... limit`, or an
+  integer or float aggregate that meets a corrupt overflow chain whose pages
+  still pass their checksums no longer treats every column of that row as
+  empty. The other columns keep their values, so a `sum` no longer drops the
+  row and a top-N no longer ranks it as null. Projecting the corrupt column
+  returns the overflow error instead of an empty value.
 - Repeated queries with literals in both a projection and a limit/offset no
   longer swap those values when clauses are written in different orders.
   These ambiguous shapes replan until source literal positions are preserved.

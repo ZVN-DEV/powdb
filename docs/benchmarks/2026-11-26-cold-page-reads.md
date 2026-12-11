@@ -4,6 +4,8 @@ Evicting this heap from the page cache makes the next `pread` show up as real NV
 
 This is a non-shipping probe. Production reads are unchanged. The file is smaller than RAM. The enforced budget is "this file is not resident," applied with `posix_fadvise(POSIX_FADV_DONTNEED)` before every cold sample. Nothing here is an `io_uring`, `O_DIRECT`, or larger-than-RAM result.
 
+That was true of this probe on 26 November. Later commits on the same branch do change production reads: multi-row index fetches now read their heap pages through `Table::get_many`. The [scorecard and experiment log](2026-11-26-grade-card.md) covers those runs.
+
 ![Cold random and sequential medians](2026-11-26-cold-page-reads.png)
 
 ## What changed since 9 November

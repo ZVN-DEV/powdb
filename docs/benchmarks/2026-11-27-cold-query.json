@@ -1,7 +1,7 @@
 {
   "compression_disabled": false,
   "filesystem": "ext4",
-  "fixture": "/mnt/models/powdb-grade-q1/.tmplL7vm8",
+  "fixture": "temporary directory on the ext4 volume (path redacted)",
   "heap_bytes": 33558528,
   "observations": [
     {
