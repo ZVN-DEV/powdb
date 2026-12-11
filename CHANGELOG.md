@@ -25,7 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies a row's last version once the rest of the log has run. When the
   heap and the log disagree in a way recovery cannot settle, opening the
   database (or the rollback) now fails with an error naming the table, page
-  and slot instead of silently losing a row.
+  and slot instead of silently losing a row. Recovery and rollback also no
+  longer apply the logged changes of a dropped table to a new table created
+  under the same name before the next checkpoint. Those changes describe a
+  heap the drop discards, and replaying them onto the new one could stop the
+  database from opening.
+- A database whose recovery failed could open on the next attempt without the
+  rest of its write-ahead log. The failed open, or the failed replay of a
+  rollback, still ran the checkpoint a clean close runs: it wrote the partly
+  recovered tables to disk and emptied the log. The next open then succeeded,
+  and every committed change after the point of failure was gone. The log is
+  now left as it was, so every later open fails the same way until the cause
+  is fixed. Recovery also keeps a dropped table's files until the catalog
+  without that table is on disk, so a recovery that stops part way can be
+  retried.
 - A row that was updated and later removed by a bulk delete could come back
   after a crash or a rollback, when its page had reached disk before the log
   was checkpointed (ENG-9339).

@@ -2102,3 +2102,78 @@ fn an_auto_archive_hook_publishes_the_log_and_then_truncates_it() {
         "the hook must see the log through its newest record, not a prefix of it"
     );
 }
+
+/// One record of a synthetic replay log, numbered by its position.
+fn replay_record(index: usize, record_type: WalRecordType, data: Vec<u8>) -> WalRecord {
+    WalRecord {
+        tx_id: 0,
+        record_type,
+        lsn: index as u64 + 1,
+        data,
+    }
+}
+
+/// N2 of the PR #297 review: a RowId names a row only within one instance
+/// and one layout of its table, so a committed write of the same RowId after
+/// DROP + CREATE, or after an ALTER rewrite, must not explain a record
+/// before it. Within one stretch of the log it still does.
+#[test]
+fn committed_row_writes_never_match_across_a_drop_create_or_alter_boundary() {
+    let rid = RowId {
+        page_id: 1,
+        slot_index: 0,
+    };
+    let row = |kind| (kind, encode_wal_payload("T", rid, b"row"));
+    let col = ColumnDef {
+        name: "extra".into(),
+        type_id: TypeId::Int,
+        required: false,
+        position: 1,
+    };
+    let log: Vec<(WalRecordType, Vec<u8>)> = vec![
+        row(WalRecordType::Insert),                                // 0
+        row(WalRecordType::Update),                                // 1
+        (WalRecordType::DdlDropTable, encode_ddl_drop_table("T")), // 2
+        (
+            WalRecordType::DdlCreateTable,
+            encode_ddl_create_table(
+                &Schema {
+                    table_name: "T".into(),
+                    columns: vec![ColumnDef {
+                        name: "id".into(),
+                        type_id: TypeId::Int,
+                        required: false,
+                        position: 0,
+                    }],
+                },
+                &[],
+                &[],
+            ),
+        ), // 3
+        row(WalRecordType::Insert),                                // 4
+        (
+            WalRecordType::DdlAddColumn,
+            encode_ddl_alter_add_column("T", &col),
+        ), // 5
+        row(WalRecordType::Delete),                                // 6
+        (WalRecordType::Insert, encode_wal_payload("U", rid, b"row")), // 7
+    ];
+    let records: Vec<WalRecord> = log
+        .into_iter()
+        .enumerate()
+        .map(|(index, (kind, data))| replay_record(index, kind, data))
+        .collect();
+    let committed = vec![true; records.len()];
+    let writes = committed_row_writes(&records, &committed);
+
+    // Same instance, same layout: the update explains the insert before it.
+    assert_eq!(writes.of(0, rid).map(|w| w.write), Some(1));
+    // The new instance's insert is not explained by the old instance's
+    // update, and the old instance's records are not explained by the
+    // delete that follows the ALTER.
+    assert!(writes.of(4, rid).is_none());
+    assert_eq!(writes.of(6, rid).map(|w| w.delete), Some(Some(6)));
+    assert_eq!(writes.of(1, rid).map(|w| w.write), Some(1));
+    // Another table's row at the same RowId is its own row.
+    assert!(writes.of(7, rid).is_none());
+}

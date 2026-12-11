@@ -289,6 +289,28 @@ struct LastWrites {
     delete: Option<usize>,
 }
 
+/// Where the last committed writes of each row sit in a replayed log.
+///
+/// A RowId names a row only within one instance and one layout of its table.
+/// DROP TABLE followed by CREATE TABLE of the same name starts a new heap
+/// whose slots reuse the old instance's RowIds, and an ALTER rewrite can move
+/// rows to other slots. So rows are keyed by the table's *segment*: the
+/// stretch of the log between two DDL records that name the table. A write in
+/// one segment never explains a record in another.
+struct LaterWrites {
+    /// Segment of each Insert, Update and Delete record; `u32::MAX` for any
+    /// other record.
+    segment: Vec<u32>,
+    last: FxHashMap<(u32, RowId), LastWrites>,
+}
+
+impl LaterWrites {
+    /// The last committed writes of the row that record `index` names.
+    fn of(&self, index: usize, rid: RowId) -> Option<LastWrites> {
+        self.last.get(&(self.segment[index], rid)).copied()
+    }
+}
+
 /// For each row a committed Update or Delete record names, where its last
 /// such records sit in `records`.
 ///
@@ -300,32 +322,86 @@ struct LastWrites {
 /// expected exactly when a later committed write of the same row is still to
 /// come: that write sets the row's final state, so the older record has
 /// nothing left to contribute. Without one, the page does not match the log.
-fn committed_row_writes(
-    records: &[WalRecord],
-    committed: &[bool],
-) -> FxHashMap<(String, RowId), LastWrites> {
-    let mut positions: FxHashMap<(String, RowId), LastWrites> = FxHashMap::default();
+fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrites {
+    // Segment ids, dense from 0. Table names borrow from the records, so
+    // building this allocates per table and per DDL record, not per row.
+    let mut generation: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut segments: FxHashMap<(&str, u32), u32> = FxHashMap::default();
+    let mut segment = vec![u32::MAX; records.len()];
+    let mut last: FxHashMap<(u32, RowId), LastWrites> = FxHashMap::default();
     for (index, rec) in records.iter().enumerate() {
         let is_delete = match rec.record_type {
+            WalRecordType::DdlCreateTable
+            | WalRecordType::DdlDropTable
+            | WalRecordType::DdlAddColumn
+            | WalRecordType::DdlDropColumn => {
+                if let Some(name) = wal_record_table_name(rec) {
+                    *generation.entry(name).or_insert(0) += 1;
+                }
+                continue;
+            }
+            WalRecordType::Insert => false,
             WalRecordType::Update => false,
             WalRecordType::Delete => true,
             _ => continue,
         };
-        if !committed[index] {
+        let Some((name, rid, _)) = decode_wal_payload_ref(&rec.data) else {
+            continue;
+        };
+        let key = (name, generation.get(name).copied().unwrap_or(0));
+        let next_id = segments.len() as u32;
+        let id = *segments.entry(key).or_insert(next_id);
+        segment[index] = id;
+        if rec.record_type == WalRecordType::Insert || !committed[index] {
             continue;
         }
-        if let Some((table, rid, _)) = decode_wal_payload(&rec.data) {
-            let entry = positions.entry((table, rid)).or_insert(LastWrites {
-                write: index,
-                delete: None,
-            });
-            entry.write = index;
-            if is_delete {
-                entry.delete = Some(index);
+        let entry = last.entry((id, rid)).or_insert(LastWrites {
+            write: index,
+            delete: None,
+        });
+        entry.write = index;
+        if is_delete {
+            entry.delete = Some(index);
+        }
+    }
+    LaterWrites { segment, last }
+}
+
+/// Which records of a replayed log describe a table instance that does not
+/// survive to the end of the log. `None` when the log drops no table.
+///
+/// DDL does not checkpoint, so one log can hold the row records of a table,
+/// `DdlDropTable`, `DdlCreateTable` of the same name and the row records of
+/// the new instance. Both instances use the same heap file name and the same
+/// RowIds, so replaying the first instance's records onto the second's heap
+/// finds slots and pages it never had. A row, overflow or ALTER record for a
+/// table that a later `DdlDropTable` in the log removes is moot: the drop
+/// discards that heap whatever it holds.
+fn moot_table_records(records: &[WalRecord]) -> Option<Vec<bool>> {
+    let mut last_drop: FxHashMap<&str, usize> = FxHashMap::default();
+    for (index, rec) in records.iter().enumerate() {
+        if rec.record_type == WalRecordType::DdlDropTable {
+            if let Some(name) = wal_record_table_name(rec) {
+                last_drop.insert(name, index);
             }
         }
     }
-    positions
+    if last_drop.is_empty() {
+        return None;
+    }
+    let mut moot = vec![false; records.len()];
+    for (index, rec) in records.iter().enumerate() {
+        if matches!(
+            rec.record_type,
+            WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable
+        ) {
+            continue;
+        }
+        if let Some(name) = wal_record_table_name(rec) {
+            moot[index] = last_drop.get(name).is_some_and(|&dropped| dropped > index);
+        }
+    }
+    Some(moot)
 }
 
 /// A data page replay may not stamp past `cap` yet, because an Update record
@@ -816,7 +892,16 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
-        cat.replay_wal(archive)?;
+        if let Err(error) = cat.replay_wal(archive) {
+            // A refused or failed replay must leave the directory exactly as
+            // recoverable as it found it. Dropping `cat` normally would run
+            // `Drop`'s checkpoint: flush the half-replayed heap and truncate
+            // the log, so the next open would succeed without every record
+            // after the one that failed. Pages replay already wrote carry the
+            // LSNs it stamped, the same state a crash during recovery leaves.
+            cat.abandon_untrusted_state();
+            return Err(error);
+        }
         // Restore WAL LSN monotonicity across the restart. Heap pages carry
         // LSNs stamped by replay (catalog.rs set_page_lsn) and by DDL
         // rewrites (stamp_all_pages_min_lsn), but `Wal::open` reset the
@@ -1183,11 +1268,23 @@ impl Catalog {
         };
         // Built on first use only: where the last committed writes of each
         // row sit in this log. See `committed_row_writes`.
-        let mut later_writes: Option<FxHashMap<(String, RowId), LastWrites>> = None;
+        let mut later_writes: Option<LaterWrites> = None;
         let mut superseded = 0usize;
         let mut deferred: Vec<DeferredUpdate> = Vec::new();
         let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
+        let moot = moot_table_records(records);
+        let mut skipped_moot = 0usize;
+        // Files of tables a drop record removed. See the DdlDropTable arm.
+        let mut unlink_after_persist: Vec<PathBuf> = Vec::new();
         for (index, rec) in records.iter().enumerate() {
+            if moot.as_ref().is_some_and(|moot| moot[index]) {
+                saw_ddl |= matches!(
+                    rec.record_type,
+                    WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn
+                );
+                skipped_moot += 1;
+                continue;
+            }
             if has_boundaries
                 && !committed_row_records[index]
                 && matches!(
@@ -1259,7 +1356,7 @@ impl Catalog {
                                     let writes = later_writes.get_or_insert_with(|| {
                                         committed_row_writes(records, &committed_row_records)
                                     });
-                                    let later = writes.get(&(table_name.clone(), rid));
+                                    let later = writes.of(index, rid);
                                     let explained = if outcome == RedoOutcome::Deleted {
                                         later.and_then(|w| w.delete).is_some_and(|at| at > index)
                                     } else {
@@ -1327,7 +1424,7 @@ impl Catalog {
                             let writes = later_writes.get_or_insert_with(|| {
                                 committed_row_writes(records, &committed_row_records)
                             });
-                            let later = writes.get(&(table_name.clone(), rid)).copied();
+                            let later = writes.of(index, rid);
                             if outcome == RedoOutcome::Deleted {
                                 if !later.and_then(|w| w.delete).is_some_and(|at| at > index) {
                                     return Err(replay_refusal(
@@ -1485,6 +1582,11 @@ impl Catalog {
                             table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
                             table.set_defaults(defaults);
                             table.set_auto_cols(auto_cols);
+                            // The heap file is this table's now, whatever an
+                            // earlier drop record in this log was going to
+                            // unlink.
+                            let heap_path = self.data_dir.join(format!("{table_name}.heap"));
+                            unlink_after_persist.retain(|path| *path != heap_path);
                             let slot = self.tables.len();
                             self.tables.push(table);
                             self.name_to_slot.insert(table_name, slot);
@@ -1500,22 +1602,24 @@ impl Catalog {
                         deferred.retain(|update| update.table != table_name);
                         held.remove(&table_name);
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
-                            let heap_path = self.data_dir.join(format!("{table_name}.heap"));
-                            if heap_path.exists() {
-                                let _ = fs::remove_file(&heap_path);
-                            }
+                            // The files go only once the catalog without
+                            // this table is on disk, as in `drop_table`.
+                            // Unlinked now, a replay that fails or is killed
+                            // later in the log leaves a catalog naming a heap
+                            // that no longer exists, and every later open
+                            // fails before it reaches the log.
+                            unlink_after_persist
+                                .push(self.data_dir.join(format!("{table_name}.heap")));
                             for col_name in self.tables[slot].indexed_column_names() {
-                                let idx_path =
-                                    self.data_dir.join(format!("{table_name}_{col_name}.idx"));
-                                if idx_path.exists() {
-                                    let _ = fs::remove_file(&idx_path);
-                                }
+                                unlink_after_persist.push(
+                                    self.data_dir.join(format!("{table_name}_{col_name}.idx")),
+                                );
                             }
                             for index_id in self.tables[slot].expression_index_ids() {
-                                let idx_path = self
-                                    .data_dir
-                                    .join(expression_index_file_name(&table_name, index_id));
-                                let _ = fs::remove_file(idx_path);
+                                unlink_after_persist.push(
+                                    self.data_dir
+                                        .join(expression_index_file_name(&table_name, index_id)),
+                                );
                             }
                             self.name_to_slot.remove(&table_name);
                             let last = self.tables.len() - 1;
@@ -1649,11 +1753,17 @@ impl Catalog {
             superseded = superseded,
             deferred_updates = deferred_updates,
             skipped_uncommitted = skipped_uncommitted,
+            skipped_moot = skipped_moot,
             dropped = dropped,
             "WAL record apply complete (commit-boundary + LSN idempotent)"
         );
         if saw_ddl {
             self.persist()?;
+        }
+        for path in unlink_after_persist {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
         }
         // Persist the replayed changes to disk before truncating the WAL,
         // otherwise a crash between here and the next checkpoint would lose
