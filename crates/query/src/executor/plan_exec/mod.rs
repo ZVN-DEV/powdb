@@ -437,6 +437,126 @@ pub(crate) fn project_materialized_rows(
     })
 }
 
+/// True when `node` is `Sort(..)` or `Offset(Sort(..))`, i.e. the child of a
+/// bounded ordered `Limit` node that may qualify for index-ordered paging or
+/// bounded top-K execution.
+#[inline]
+pub(crate) fn is_ordered_limit_input(node: &PlanNode) -> bool {
+    match node {
+        PlanNode::Sort { .. } => true,
+        PlanNode::Offset { input, .. } => matches!(input.as_ref(), PlanNode::Sort { .. }),
+        _ => false,
+    }
+}
+
+/// Collect the schema column indices referenced by a single-table scalar
+/// expression. Returns `false` if the expression uses an unknown column or a
+/// construct that must stay on the generic executor (qualified fields,
+/// subqueries, aggregates, windows, nested projections, links, or unbound
+/// parameters).
+pub(super) fn collect_simple_expr_deps(expr: &Expr, schema: &Schema, out: &mut Vec<usize>) -> bool {
+    match expr {
+        Expr::Field(name) => match schema.column_index(name) {
+            Some(idx) => {
+                out.push(idx);
+                true
+            }
+            None => false,
+        },
+        Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null => true,
+        Expr::BinaryOp(left, _, right) | Expr::Coalesce(left, right) => {
+            collect_simple_expr_deps(left, schema, out)
+                && collect_simple_expr_deps(right, schema, out)
+        }
+        Expr::UnaryOp(_, inner) | Expr::Cast(inner, _) | Expr::JsonPath { base: inner, .. } => {
+            collect_simple_expr_deps(inner, schema, out)
+        }
+        Expr::ScalarFunc(_, args) => args
+            .iter()
+            .all(|arg| collect_simple_expr_deps(arg, schema, out)),
+        Expr::InList { expr, list, .. } => {
+            collect_simple_expr_deps(expr, schema, out)
+                && list
+                    .iter()
+                    .all(|item| collect_simple_expr_deps(item, schema, out))
+        }
+        Expr::Case { whens, else_expr } => {
+            whens.iter().all(|(cond, then)| {
+                collect_simple_expr_deps(cond, schema, out)
+                    && collect_simple_expr_deps(then, schema, out)
+            }) && else_expr
+                .as_ref()
+                .is_none_or(|e| collect_simple_expr_deps(e, schema, out))
+        }
+        Expr::QualifiedField { .. }
+        | Expr::Param(_)
+        | Expr::FunctionCall(..)
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::Window { .. }
+        | Expr::NestedQuery(_)
+        | Expr::LinkPath { .. } => false,
+    }
+}
+
+/// Whether evaluating `expr` on some row can record an arithmetic fault
+/// (`eval::arith_fault`), which fails the whole statement.
+///
+/// The fault sources are integer `+ - * /` (overflow, zero divisor) and a
+/// `like` whose pattern only a row supplies (a literal pattern is judged at
+/// validation). This is deliberately conservative: arithmetic is flagged
+/// whatever its operand types, and any construct not listed is flagged.
+///
+/// The bounded ordered paths use it to decline. Whether a fault surfaces
+/// depends on which rows an expression is evaluated for. The generic `Sort`
+/// evaluates expression keys lazily in its comparator (a secondary key only
+/// for pairs tied on the earlier keys, no key at all for a single row) and the
+/// generic `Filter` evaluates a residual on every row in range. A top-K heap or
+/// an index walk that stops early evaluates a different set of rows, so it
+/// would raise faults the generic path does not, and miss ones it does.
+pub(super) fn expr_can_record_fault(expr: &Expr) -> bool {
+    match expr {
+        Expr::Field(_) | Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null => false,
+        Expr::BinaryOp(left, op, right) => {
+            let op_can_fault = match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => true,
+                BinOp::Like => !matches!(right.as_ref(), Expr::Literal(Literal::String(_))),
+                BinOp::Eq
+                | BinOp::Neq
+                | BinOp::Lt
+                | BinOp::Gt
+                | BinOp::Lte
+                | BinOp::Gte
+                | BinOp::And
+                | BinOp::Or => false,
+            };
+            op_can_fault || expr_can_record_fault(left) || expr_can_record_fault(right)
+        }
+        Expr::Coalesce(left, right) => expr_can_record_fault(left) || expr_can_record_fault(right),
+        Expr::UnaryOp(_, inner) | Expr::Cast(inner, _) | Expr::JsonPath { base: inner, .. } => {
+            expr_can_record_fault(inner)
+        }
+        Expr::ScalarFunc(_, args) => args.iter().any(expr_can_record_fault),
+        Expr::InList { expr, list, .. } => {
+            expr_can_record_fault(expr) || list.iter().any(expr_can_record_fault)
+        }
+        Expr::Case { whens, else_expr } => {
+            whens
+                .iter()
+                .any(|(cond, then)| expr_can_record_fault(cond) || expr_can_record_fault(then))
+                || else_expr.as_deref().is_some_and(expr_can_record_fault)
+        }
+        Expr::QualifiedField { .. }
+        | Expr::Param(_)
+        | Expr::FunctionCall(..)
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::Window { .. }
+        | Expr::NestedQuery(_)
+        | Expr::LinkPath { .. } => true,
+    }
+}
+
 mod aggregate;
 mod coerce;
 mod dispatch;
@@ -447,6 +567,7 @@ mod join;
 mod lowering;
 mod mutation;
 mod scan;
+mod top_k;
 mod validate;
 
 use lowering::{stored_json_path_expr, synthesize_expr_range_predicate};

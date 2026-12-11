@@ -136,6 +136,52 @@ fn bounded_index_page_cancels_during_traversal_on_both_surfaces() {
 }
 
 #[test]
+fn top_k_tiers_cancel_during_scan_on_both_surfaces() {
+    let dir = tempfile::tempdir().expect("database");
+    let mut engine = Engine::new(dir.path()).expect("open");
+    engine
+        .execute_powql("type Big { required id: int, required score: int, required title: str }")
+        .expect("schema");
+    let tbl = engine.catalog_mut().get_table_mut("Big").expect("table");
+    for i in 0..10_000i64 {
+        tbl.insert(&vec![
+            Value::Int(i),
+            Value::Int((i * 31) % 1_000),
+            Value::Str(format!("t_{i:05}")),
+        ])
+        .expect("row");
+    }
+    for query in [
+        "Big order .score desc limit 10",
+        "Big order .score desc, .id desc limit 10",
+        "Big order .title asc limit 10",
+        "Big order .score + .id desc limit 10",
+    ] {
+        for readonly in [false, true] {
+            let cancel = CancelArc::new(ExecCancel::new());
+            let signal = cancel_after_checkpoint(CancelArc::clone(&cancel), 2);
+            let result = if readonly {
+                engine.execute_powql_readonly_with_cancel(query, cancel)
+            } else {
+                engine.execute_powql_with_cancel(query, cancel)
+            };
+            signal.join().expect("cancellation signal");
+            assert!(
+                matches!(result, Err(QueryError::Cancelled)),
+                "expected Cancelled for `{query}` (readonly={readonly}), got {result:?}"
+            );
+        }
+    }
+    assert_eq!(
+        engine
+            .execute_powql("Big order .score desc limit 1")
+            .expect("next query")
+            .row_count(),
+        1
+    );
+}
+
+#[test]
 fn nested_loop_join_honors_deadline() {
     // 1200 x 1200 = 1.44M inner iterations of the unindexed nested-loop join —
     // seconds of work uninstrumented. With a ~100ms deadline it must return the
