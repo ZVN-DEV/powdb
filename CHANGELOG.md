@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A committed row could be missing after a crash, or after a later rollback
+  in the same database (ENG-9339). An insert that did not fit on a page could
+  compact that page without logging it. A later update then fit in place on
+  the live page, but not on the page recovery rebuilt from the write-ahead
+  log, so recovery moved the row to a new slot, where it could collide with
+  another row and be dropped. Recovery now writes every row back to the exact
+  slot the log names, compacting the page first when it needs room, and an
+  insert no longer compacts a page the row will not fit on anyway. When the
+  heap and the log disagree in a way recovery cannot settle, opening the
+  database (or the rollback) now fails with an error naming the table, page
+  and slot instead of silently losing a row.
+- A row that was updated and later removed by a bulk delete could come back
+  after a crash or a rollback, when its page had reached disk before the log
+  was checkpointed (ENG-9339).
+- A bulk `delete` or `update` whose write-ahead log write failed is no longer
+  reported as a success. The statement now fails. Before, the error was
+  discarded, so the change could be acknowledged with no log record behind
+  it.
+- A server killed while it was checkpointing could refuse to start again,
+  reporting that the write-ahead log was not a PowDB log (ENG-9340). The log
+  header was written in three pieces, so a crash could leave only part of it
+  on disk. The header is now written in one piece, and a log that holds only
+  the start of a header opens as an empty log, which is what the checkpoint
+  had left it as.
+
 ### Performance
 
 - Grouped and constant-group aggregates now stream directly from on-disk heap
