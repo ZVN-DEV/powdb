@@ -11,10 +11,10 @@
 //!
 //! The executor cannot call into Tokio itself, so the server installs a hook
 //! for the scope of an inline statement with [`install`]. The executor wraps
-//! each long blocking section in [`run`], which hands it to the hook (the
+//! each long blocking section in `run`, which hands it to the hook (the
 //! server's hook uses `tokio::task::block_in_place`, which moves the worker's
 //! other tasks to another thread for the duration). With no hook installed,
-//! which is every embedded caller and every `spawn_blocking` thread, [`run`]
+//! which is every embedded caller and every `spawn_blocking` thread, `run`
 //! calls the section directly.
 //!
 //! The hook is thread-local for the same reason the cancellation token is
@@ -28,7 +28,7 @@ use std::marker::PhantomData;
 /// A function that runs a blocking section exactly once, possibly after
 /// moving the caller's other work elsewhere.
 ///
-/// The hook MUST call the section exactly once before returning. [`run`]
+/// The hook MUST call the section exactly once before returning. `run`
 /// panics if it does not, because the section is a rollback the engine relies
 /// on having happened.
 pub type BlockingHook = fn(&mut dyn FnMut());
