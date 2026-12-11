@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -34,6 +33,46 @@ async fn connect_client(addr: &str) -> TcpStream {
     stream.write_all(&encode_connect("testdb")).await.unwrap();
     assert_eq!(read_response(&mut stream).await[0], MSG_CONNECT_OK);
     stream
+}
+
+/// Copy a live data directory the way a process crash leaves it, and return
+/// the copy's handle. Taken under the engine's write lock, so no statement is
+/// half applied; read through the page cache, so WAL bytes that reached the
+/// OS are there whether or not their fsync finished, and heap or index pages
+/// the engine had not written back are not. Opening an engine on the copy
+/// therefore runs real crash recovery (WAL replay), unlike reopening the live
+/// directory or reopening after a clean drop. Lock artifacts stay behind.
+fn crash_image(
+    engine: &RwLock<powdb_query::executor::Engine>,
+    dir: &std::path::Path,
+) -> tempfile::TempDir {
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            // Lock artifacts describe the live process, not the data.
+            if name == powdb_storage::data_dir::WRITER_LOCK_FILE
+                || name == powdb_storage::data_dir::READERS_DIR
+            {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&path, &dst.join(&name));
+            } else {
+                std::fs::copy(&path, dst.join(&name)).unwrap();
+            }
+        }
+    }
+    let image = tempfile::tempdir().unwrap();
+    let _quiesced = engine.write().unwrap();
+    copy_dir(dir, image.path());
+    image
+}
+
+fn scalar(engine: &mut powdb_query::executor::Engine, q: &str) -> String {
+    format!("{:?}", engine.execute_powql(q).unwrap())
 }
 
 /// Concurrent autocommit writers + concurrent readers coalesce fsyncs through
@@ -136,7 +175,8 @@ async fn concurrent_writers_and_readers_coalesce_fsyncs() {
 
 /// Within a single coalesced write batch, a failing statement (unique
 /// constraint violation) rolls back cleanly without corrupting or dropping its
-/// valid sibling writes, and every valid sibling survives reopen.
+/// valid sibling writes, and every valid sibling survives a crash: the check
+/// recovers a crash image of the data directory, not a cleanly closed one.
 #[tokio::test]
 async fn failing_write_in_coalesced_batch_preserves_siblings() {
     let tmp = tempfile::tempdir().unwrap();
@@ -213,15 +253,25 @@ async fn failing_write_in_coalesced_batch_preserves_siblings() {
         ok_ids.sort_unstable();
         assert_eq!(ok_ids, vec![10, 11, 12, 13, 14, 15]);
         assert_eq!(err_count, 2);
-    }
 
-    // Reopen from disk and confirm all 7 committed rows (seed + 6 valid) exist.
-    let mut reopened = powdb_query::executor::Engine::new(tmp.path()).unwrap();
-    let res = reopened.execute_powql("count(U)").unwrap();
-    assert!(matches!(
-        res,
-        powdb_query::result::QueryResult::Scalar(powdb_storage::types::Value::Int(7))
-    ));
+        // Crash-recover a copy of the directory as it stands now, with the
+        // server still running: all 7 committed rows (seed + 6 valid) exist,
+        // and the failed duplicates left nothing behind.
+        let image = crash_image(&engine, tmp.path());
+        let mut recovered = powdb_query::executor::Engine::new(image.path()).unwrap();
+        assert_eq!(scalar(&mut recovered, "count(U)"), "Scalar(Int(7))");
+        assert_eq!(
+            scalar(&mut recovered, "count(U filter .id = 1)"),
+            "Scalar(Int(1))"
+        );
+        for id in [10, 11, 12, 13, 14, 15] {
+            assert_eq!(
+                scalar(&mut recovered, &format!("count(U filter .id = {id})")),
+                "Scalar(Int(1))",
+                "id {id}"
+            );
+        }
+    }
 }
 
 /// Queued writes that hit `tx_wait_timeout` abandon cleanly and leave zero
@@ -288,10 +338,137 @@ async fn timed_out_batched_writes_do_not_leak_gate_waiters() {
     }
 }
 
-/// Real process-level SIGKILL crash test under multi-client write coalescing:
-/// 12 concurrent TCP clients issue autocommit inserts against a real
-/// `powdb-server` in Full durability mode; SIGKILL lands mid-burst; on restart
-/// EVERY acknowledged insert must survive and zero corrupt rows may appear.
+/// Run one query and return its rows as text (a scalar as one 1x1 row).
+#[cfg(unix)]
+async fn query_rows(stream: &mut TcpStream, q: &str) -> Vec<Vec<String>> {
+    stream.write_all(&encode_query(q)).await.unwrap();
+    match read_response_message(stream).await {
+        Message::ResultRows { rows, .. } => rows,
+        Message::ResultScalar { value } => vec![vec![value]],
+        other => panic!("unexpected reply to {q}: {other:?}"),
+    }
+}
+
+/// One client's view of its own rows: id -> (g, v, note). Clients own
+/// disjoint id ranges, so each model is exact for the rows it owns.
+#[cfg(unix)]
+type ClientRows = std::collections::BTreeMap<i64, (i64, i64, String)>;
+
+/// A write a crash client sends, and what it does to that client's rows if it
+/// commits. A statement is atomic, so after a crash its rows are either all in
+/// the "before" state or all in the "after" state.
+#[cfg(unix)]
+struct CrashOp {
+    /// Which of the eight op shapes this is (`step % 8`).
+    kind: u64,
+    query: String,
+    after: ClientRows,
+    /// The statement must fail (a duplicate key); `after` equals before.
+    expect_error: bool,
+}
+
+/// Deterministic per-client op mix over the client's own id range: single and
+/// multi-row inserts (70-row batches take the batched non-unique index path),
+/// point updates and deletes by unique key, filter updates that grow a string
+/// column, filter deletes, and duplicate-key inserts that must roll back.
+#[cfg(unix)]
+fn next_crash_op(client: i64, step: u64, rng: &mut u64, rows: &ClientRows) -> CrashOp {
+    let base = client * 1_000_000;
+    let mut roll = || {
+        *rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *rng >> 33
+    };
+    let next_id = base + 1 + step as i64 * 100;
+    let live: Vec<i64> = rows.keys().copied().collect();
+    let pick = |r: u64| live[(r % live.len() as u64) as usize];
+    let mut after = rows.clone();
+    let kind = if live.is_empty() { 0 } else { step % 8 };
+    let query = match kind {
+        0 => {
+            after.insert(next_id, (next_id % 7, 0, "n".into()));
+            format!(
+                r#"insert Log {{ id := {next_id}, g := {}, v := 0, note := "n" }}"#,
+                next_id % 7
+            )
+        }
+        1 | 5 => {
+            let n = if kind == 5 { 70 } else { 3 };
+            let body: Vec<String> = (0..n)
+                .map(|k| {
+                    let id = next_id + k;
+                    after.insert(id, (id % 7, k, "m".into()));
+                    format!(
+                        r#"{{ id := {id}, g := {}, v := {k}, note := "m" }}"#,
+                        id % 7
+                    )
+                })
+                .collect();
+            format!("insert Log {}", body.join(", "))
+        }
+        2 => {
+            let id = pick(roll());
+            let v = step as i64;
+            after.get_mut(&id).unwrap().1 = v;
+            format!("Log filter .id = {id} update {{ v := {v} }}")
+        }
+        3 => {
+            let id = pick(roll());
+            after.remove(&id);
+            format!("Log filter .id = {id} delete")
+        }
+        4 => {
+            // Grow a string column on a window of the client's rows.
+            let lo = pick(roll());
+            let hi = lo + 40;
+            let note = format!("grown-{step}-{}", "x".repeat((step % 5) as usize * 30));
+            for (_, row) in after.range_mut(lo..hi) {
+                row.2 = note.clone();
+            }
+            format!(r#"Log filter .id >= {lo} and .id < {hi} update {{ note := "{note}" }}"#)
+        }
+        6 => {
+            let lo = pick(roll());
+            let hi = lo + 3;
+            let doomed: Vec<i64> = after.range(lo..hi).map(|(id, _)| *id).collect();
+            for id in doomed {
+                after.remove(&id);
+            }
+            format!("Log filter .id >= {lo} and .id < {hi} delete")
+        }
+        _ => {
+            let id = pick(roll());
+            return CrashOp {
+                kind,
+                query: format!(r#"insert Log {{ id := {id}, g := 0, v := 0, note := "dup" }}"#),
+                after,
+                expect_error: true,
+            };
+        }
+    };
+    CrashOp {
+        kind,
+        query,
+        after,
+        expect_error: false,
+    }
+}
+
+/// Real process-level SIGKILL crash test under multi-client write coalescing.
+///
+/// 12 concurrent TCP clients run a mixed autocommit workload against a real
+/// `powdb-server` in Full durability mode: single and multi-row inserts,
+/// point and filter updates (including growing string updates), point and
+/// filter deletes, and duplicate-key inserts that roll back inside a batch.
+/// SIGKILL lands mid-burst. After restart, for every client:
+///
+/// - its rows equal its acknowledged state exactly, or that state plus the
+///   one statement in flight when the server died (all of it, never part);
+/// - no acknowledged write is missing and no row appears that the client
+///   never wrote (no phantom from a failed or unacknowledged statement);
+///
+/// and the unique and non-unique indexes agree with a full scan.
 #[cfg(unix)]
 #[tokio::test]
 async fn sigkill_under_concurrent_write_batching_preserves_every_ack() {
@@ -300,15 +477,17 @@ async fn sigkill_under_concurrent_write_batching_preserves_every_ack() {
     let mut setup = wait_for_bind(port, Duration::from_secs(20)).await;
     setup.write_all(&encode_connect("testdb")).await.unwrap();
     assert_eq!(read_response(&mut setup).await[0], MSG_CONNECT_OK);
-    setup
-        .write_all(&encode_query("type Log { required unique id: int }"))
-        .await
-        .unwrap();
-    assert_ack(&read_response(&mut setup).await);
+    for q in [
+        "type Log { required unique id: int, g: int, v: int, note: str }",
+        "alter Log add index .g",
+    ] {
+        setup.write_all(&encode_query(q)).await.unwrap();
+        assert_ack(&read_response(&mut setup).await);
+    }
     drop(setup);
 
-    const CLIENTS: usize = 12;
-    const PER_CLIENT: i64 = 40;
+    const CLIENTS: i64 = 12;
+    const MIN_ACKED_OPS: usize = 200;
     let ack_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();
     for c in 0..CLIENTS {
@@ -317,34 +496,49 @@ async fn sigkill_under_concurrent_write_batching_preserves_every_ack() {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             stream.write_all(&encode_connect("testdb")).await.unwrap();
             assert_eq!(read_response(&mut stream).await[0], MSG_CONNECT_OK);
-            let mut acked = Vec::new();
-            for i in 0..PER_CLIENT {
-                let id = (c as i64) * 1_000 + i;
-                if stream
-                    .write_all(&encode_query(&format!("insert Log {{ id := {id} }}")))
-                    .await
-                    .is_err()
-                {
-                    break;
+            let mut rows = ClientRows::new();
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (c as u64);
+            // Statements answered as expected, per op kind.
+            let mut acked_ops = [0usize; 8];
+            for step in 0u64.. {
+                let op = next_crash_op(c, step, &mut rng, &rows);
+                if stream.write_all(&encode_query(&op.query)).await.is_err() {
+                    return (c, rows, Some(op), acked_ops);
                 }
-                match tokio::time::timeout(Duration::from_secs(10), read_message(&mut stream)).await
-                {
-                    Ok(Some(Message::ResultOk { affected: 1 })) => {
-                        acked.push(id);
+                let reply =
+                    tokio::time::timeout(Duration::from_secs(10), read_message(&mut stream)).await;
+                match reply {
+                    Ok(Some(Message::ResultOk { .. })) if !op.expect_error => {
+                        rows = op.after;
+                        acked_ops[op.kind as usize] += 1;
                         ack_counter_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    Ok(Some(other)) => panic!("unexpected reply before SIGKILL: {other:?}"),
-                    Ok(None) | Err(_) => break,
+                    Ok(Some(Message::ErrorWithClass {
+                        class: ErrorClass::ConstraintViolation,
+                        ..
+                    })) if op.expect_error => acked_ops[op.kind as usize] += 1,
+                    Ok(Some(Message::Error { message }))
+                        if op.expect_error && message.contains("unique constraint") =>
+                    {
+                        acked_ops[op.kind as usize] += 1
+                    }
+                    Ok(Some(other)) => {
+                        panic!(
+                            "client {c} step {step}: unexpected reply {other:?} to {}",
+                            op.query
+                        )
+                    }
+                    Ok(None) | Err(_) => return (c, rows, Some(op), acked_ops),
                 }
             }
-            acked
+            unreachable!()
         }));
     }
 
-    // Wait until concurrent clients have built up acknowledged writes, then
-    // SIGKILL the server right in the middle of the multi-client burst.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while ack_counter.load(std::sync::atomic::Ordering::Relaxed) < 60
+    // Let the clients build up acknowledged writes of every kind, then
+    // SIGKILL the server in the middle of the burst.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while ack_counter.load(std::sync::atomic::Ordering::Relaxed) < MIN_ACKED_OPS
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -353,53 +547,119 @@ async fn sigkill_under_concurrent_write_batching_preserves_every_ack() {
     let status = wait_with_timeout(&mut child, Duration::from_secs(10));
     assert!(!status.success(), "kill -9 must terminate server");
 
-    let mut all_acked = HashSet::new();
+    let mut clients = Vec::new();
     for h in handles {
-        for id in h.await.unwrap() {
-            assert!(all_acked.insert(id), "duplicate acked id {id}");
+        clients.push(h.await.unwrap());
+    }
+    let mut per_kind = [0usize; 8];
+    for c in &clients {
+        for (k, n) in c.3.iter().enumerate() {
+            per_kind[k] += n;
         }
     }
+    let total_acked: usize = per_kind.iter().sum();
     assert!(
-        all_acked.len() >= 60,
-        "expected >= 60 acked inserts before SIGKILL, got {}",
-        all_acked.len()
+        total_acked >= MIN_ACKED_OPS,
+        "expected >= {MIN_ACKED_OPS} acked statements before SIGKILL, got {total_acked}"
+    );
+    // Every statement shape was acknowledged at least once, so the recovery
+    // checks below cover multi-row inserts, updates and deletes, not only
+    // single-row inserts.
+    assert!(
+        per_kind.iter().all(|&n| n > 0),
+        "every op kind must be answered before SIGKILL: {per_kind:?}"
     );
 
-    // Restart server on the same data dir and verify EVERY acknowledged write
-    // survived WAL replay.
+    // Restart on the same data dir and read everything back.
     let (mut child2, port2) =
         spawn_server_bound_env(tmp.path(), &[], &[("POWDB_SYNC_MODE", "full")]);
     let mut verify = wait_for_bind(port2, Duration::from_secs(20)).await;
     verify.write_all(&encode_connect("testdb")).await.unwrap();
     assert_eq!(read_response(&mut verify).await[0], MSG_CONNECT_OK);
-    verify.write_all(&encode_query("Log")).await.unwrap();
-    let recovered: HashSet<i64> = match read_response_message(&mut verify).await {
-        Message::ResultRows { rows, .. } => rows
-            .into_iter()
-            .map(|r| r[0].parse::<i64>().unwrap())
-            .collect(),
-        other => panic!("expected ResultRows after restart, got {other:?}"),
-    };
+    let scanned = query_rows(&mut verify, "Log { .id, .g, .v, .note }").await;
+    let mut recovered = ClientRows::new();
+    for r in &scanned {
+        let id: i64 = r[0].parse().unwrap();
+        let row = (r[1].parse().unwrap(), r[2].parse().unwrap(), r[3].clone());
+        assert!(
+            recovered.insert(id, row).is_none(),
+            "duplicate id {id} in a scan"
+        );
+    }
+
+    // Exact per-client state: acknowledged, or acknowledged plus the whole
+    // in-flight statement.
+    for (c, acked, in_flight, _) in &clients {
+        let lo = c * 1_000_000;
+        let mine: ClientRows = recovered
+            .range(lo..lo + 1_000_000)
+            .map(|(id, row)| (*id, row.clone()))
+            .collect();
+        let with_in_flight = in_flight.as_ref().map(|op| &op.after);
+        assert!(
+            &mine == acked || Some(&mine) == with_in_flight,
+            "client {c}: recovered rows match neither the acknowledged state nor the \
+             acknowledged state plus the in-flight statement ({:?}); recovered {} rows, \
+             acked {} rows; missing acked ids {:?}; unexpected ids {:?}",
+            in_flight.as_ref().map(|op| &op.query),
+            mine.len(),
+            acked.len(),
+            acked
+                .keys()
+                .filter(|id| !mine.contains_key(id))
+                .take(10)
+                .collect::<Vec<_>>(),
+            mine.keys()
+                .filter(|id| !acked.contains_key(id))
+                .take(10)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let owned = clients
+        .iter()
+        .map(|c| c.0 * 1_000_000..(c.0 + 1) * 1_000_000);
+    let owned: Vec<_> = owned.collect();
+    assert!(
+        recovered
+            .keys()
+            .all(|id| owned.iter().any(|r| r.contains(id))),
+        "a recovered row belongs to no client"
+    );
+
+    // Indexes agree with the heap: the non-unique `g` index per key, and the
+    // unique `id` index for a sample of rows.
+    let plan = query_rows(&mut verify, "explain count(Log filter .g = 3)").await;
+    assert!(
+        plan.iter().flatten().any(|line| line.contains("IndexScan")),
+        "the g counts below must read the g index: {plan:?}"
+    );
+    for g in 0..7i64 {
+        let want = recovered.values().filter(|row| row.0 == g).count();
+        let got = query_rows(&mut verify, &format!("count(Log filter .g = {g})")).await;
+        assert_eq!(
+            got,
+            vec![vec![want.to_string()]],
+            "g index count for g = {g}"
+        );
+    }
+    for id in recovered.keys().step_by(37) {
+        let got = query_rows(&mut verify, &format!("Log filter .id = {id} {{ .v }}")).await;
+        assert_eq!(
+            got,
+            vec![vec![recovered[id].1.to_string()]],
+            "id index lookup {id}"
+        );
+    }
     drop(verify);
     send_sigkill(&child2);
     let _ = wait_with_timeout(&mut child2, Duration::from_secs(10));
-
-    let missing: Vec<i64> = all_acked
-        .iter()
-        .copied()
-        .filter(|id| !recovered.contains(id))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "acknowledged writes lost across SIGKILL: {missing:?} (acked={}, recovered={})",
-        all_acked.len(),
-        recovered.len()
-    );
 }
 
 /// Inline point-DML execution (direct and batched via `SyncSettler`) and its
 /// blocking-pool fallbacks (materialized views, near-checkpoint WAL threshold)
-/// must preserve exact row state and crash-recovery durability across reopen.
+/// must preserve exact row state, and crash recovery must rebuild it: once
+/// from the WAL alone (inline writes, before any checkpoint), and once after
+/// the forced checkpoint.
 #[tokio::test]
 async fn inline_point_dml_and_fallback_preserve_state_and_durability() {
     let tmp = tempfile::tempdir().unwrap();
@@ -464,6 +724,36 @@ async fn inline_point_dml_and_fallback_preserve_state_and_durability() {
         t.await.unwrap();
     }
 
+    // Crash-recover a copy taken now. Nothing has checkpointed yet (the
+    // threshold is the 64 MiB default), so recovery rebuilds every inline
+    // write from its WAL records.
+    {
+        let image = crash_image(&engine, tmp.path());
+        // 160 inline statements' records are still in the log.
+        let wal_len = std::fs::metadata(image.path().join("wal.log"))
+            .unwrap()
+            .len();
+        assert!(wal_len > 8 * 1024, "WAL holds only {wal_len} bytes");
+        let mut recovered = powdb_query::executor::Engine::new(image.path()).unwrap();
+        assert_eq!(scalar(&mut recovered, "count(Item)"), "Scalar(Int(80))");
+        assert_eq!(
+            scalar(&mut recovered, "count(Item filter .id = 1)"),
+            "Scalar(Int(0))"
+        );
+        for c in 0..8i64 {
+            for i in 0..10i64 {
+                let id = 100 + c * 100 + i;
+                let row = recovered
+                    .execute_powql(&format!("Item filter .id = {id} {{ .score }}"))
+                    .unwrap();
+                assert!(
+                    format!("{row:?}").contains(&format!("Int({})", i + 1000)),
+                    "id {id}: {row:?}"
+                );
+            }
+        }
+    }
+
     // Add a materialized view so `can_inline_point_dml` returns false and
     // forces the blocking-pool fallback; verify writes and view refresh work.
     setup
@@ -508,11 +798,13 @@ async fn inline_point_dml_and_fallback_preserve_state_and_durability() {
     }
     drop(setup);
 
-    // Reopen from disk without a clean Engine drop to confirm WAL durability.
-    let mut reopened = powdb_query::executor::Engine::new(tmp.path()).unwrap();
-    let count = reopened.execute_powql("count(Item)").unwrap();
-    assert!(matches!(
-        count,
-        powdb_query::result::QueryResult::Scalar(powdb_storage::types::Value::Int(81))
-    ));
+    // Crash-recover a second copy, taken after the forced checkpoint and the
+    // fallback-path writes.
+    let image = crash_image(&engine, tmp.path());
+    let mut recovered = powdb_query::executor::Engine::new(image.path()).unwrap();
+    assert_eq!(scalar(&mut recovered, "count(Item)"), "Scalar(Int(81))");
+    let row = recovered
+        .execute_powql("Item filter .id = 9999 { .score }")
+        .unwrap();
+    assert!(format!("{row:?}").contains("Int(2001)"), "{row:?}");
 }
