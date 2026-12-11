@@ -16,12 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offsets, residual filters and other shapes retain their existing paths.
   Unfiltered nullable keys retain the generic path so null rows are preserved.
 - Index lookups and index range scans that match more than one row read their
-  heap pages as one batch. Contiguous pages are read with one positioned read,
-  and every page checksum is verified. A batch that needs eight or more disk
-  pages reads them on up to 16 threads, and the calling thread finishes the
-  batch if the OS refuses a thread. A single matching row keeps the existing
-  point read. This covers mutable and read-only execution, update and
-  delete discovery, residual rechecks and nested index probes.
+  heap pages as one batch. Each distinct page is read once and its checksum
+  verified, however many matching rows it holds, and rows are decoded straight
+  from the page. Rows on pages still in memory are read in place, as a point
+  read does. Pages the OS already caches are read one at a time on the calling
+  thread, with no threads and no batch buffer. Once a read has to wait on the
+  device, the rest of a batch that needs eight or more disk pages is read on up
+  to 16 threads, contiguous pages are joined into one positioned read, and the
+  calling thread finishes the batch if the OS refuses a thread. A single
+  matching row keeps the existing point read. This covers mutable and read-only
+  execution, update and delete discovery, residual rechecks and nested index
+  probes.
 - On a table that has spilled a value to overflow pages, `count`, `sum`, `avg`,
   `min` and `max` of an integer or float column, constant-group aggregates,
   projected scans and `order ... limit` on an integer or float key now use the
@@ -33,8 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `powdb-storage`: `Table::get_many`, `Table::get_many_projected`,
   `Table::try_for_each_on_disk_row` (with `OnDiskSlot`),
-  `Catalog::try_for_each_on_disk_row`, `HeapFile::get_many` and
-  `disk::read_pages_verified` for batched, checksum-verified row and page reads.
+  `Catalog::try_for_each_on_disk_row`, `HeapFile::get_many`,
+  `HeapFile::visit_many` and `disk::read_pages_verified` for batched,
+  checksum-verified row and page reads. `heap::COLD_PAGE_READ` and
+  `heap::MIN_PARALLEL_PAGES` name when a batch switches to reader threads.
 
 ### Changed
 
@@ -56,6 +63,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty. The other columns keep their values, so a `sum` no longer drops the
   row and a top-N no longer ranks it as null. Projecting the corrupt column
   returns the overflow error instead of an empty value.
+- A full table scan, a filter or sort without a projection, and any query the
+  generic executor runs now fail with the overflow error when a row's overflow
+  chain is corrupt but its pages still pass their checksums. Before,
+  `Table::scan` turned every column of that row into an empty value, so these
+  queries returned wrong results with no error (for example a `sum` that left
+  the row out), while `Table::get` on the same row already failed. The same
+  applies to the heap scan that rebuilds a missing column index when a table
+  opens, which used to index that row as empty. The raw row visitors
+  `Table::for_each_row_raw` and `Table::try_for_each_row_raw` return the error
+  too instead of skipping the row. A query that never reads the corrupt column
+  through a projection or aggregate fast path still succeeds, as described
+  under Changed.
 - An index file larger than 512 MiB no longer makes the whole database refuse
   to open. Loading capped index files at 512 MiB while saving had no cap, so a
   table that outgrew it (about 35 million rows for an integer key, about 9

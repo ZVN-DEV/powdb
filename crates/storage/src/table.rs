@@ -200,6 +200,28 @@ fn expression_unique_error(table: &str, expression: &str) -> io::Error {
     )
 }
 
+/// A v2 row as an equivalent v1 row, for the raw-byte visitors.
+///
+/// `Err` when a chain will not reassemble: that is corruption, and the scan
+/// must fail rather than drop the row. `Ok(None)` when a value is too large
+/// for the v1 encoding's u16 offsets: that row is valid but has no v1 form.
+fn rehydrate_for_raw_visit(
+    schema: &Schema,
+    layout: &RowLayout,
+    heap: &HeapFile,
+    data: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    let values = crate::row::decode_row_v2(schema, layout, data, |stub| {
+        heap.read_overflow_value(stub).map_err(io::Error::from)
+    })?;
+    let mut v1 = Vec::new();
+    Ok(
+        crate::row::try_encode_row_into_with_layout(schema, layout, &values, &mut v1)
+            .ok()
+            .map(|()| v1),
+    )
+}
+
 fn expression_key(meta: &ExpressionIndexMeta, root: &Value) -> io::Result<Value> {
     let Value::Json(document) = root else {
         if root.is_empty() {
@@ -1534,27 +1556,26 @@ impl Table {
         Ok(Some(decode_row(&self.schema, &data)))
     }
 
-    /// Read many rows in request order. Disk pages are fetched together.
-    /// A v2 row still reassembles each overflow chain, one chain at a time.
+    /// Read many rows in request order: the same answers as [`Self::get`] for
+    /// each id. Each distinct disk page is read once (see
+    /// [`HeapFile::visit_many`]), and rows are decoded straight from the page
+    /// bytes. A v2 row still reassembles each overflow chain, one chain at a
+    /// time.
     pub fn get_many(&self, rids: &[RowId], depth: usize) -> io::Result<Vec<Option<Row>>> {
-        let raw = self.heap.get_many(rids, depth)?;
-        let mut rows = Vec::with_capacity(raw.len());
-        for data in raw {
+        let mut rows: Vec<Option<Row>> = std::iter::repeat_with(|| None).take(rids.len()).collect();
+        self.heap.visit_many(rids, depth, |position, data| {
             let Some(data) = data else {
-                rows.push(None);
-                continue;
+                return Ok(());
             };
-            if crate::row::row_is_v2(&data) {
-                rows.push(Some(crate::row::decode_row_v2(
-                    &self.schema,
-                    &self.row_layout,
-                    &data,
-                    |stub| self.heap.read_overflow_value(stub).map_err(io::Error::from),
-                )?));
+            rows[position] = Some(if crate::row::row_is_v2(data) {
+                crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+                    self.heap.read_overflow_value(stub).map_err(io::Error::from)
+                })?
             } else {
-                rows.push(Some(decode_row(&self.schema, &data)));
-            }
-        }
+                decode_row(&self.schema, data)
+            });
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -1651,12 +1672,12 @@ impl Table {
 
     /// Read only the requested logical columns from many rows.
     ///
-    /// Row bodies come from one [`HeapFile::get_many`] at `depth`. Output
+    /// Row bodies come from one [`HeapFile::visit_many`] at `depth`. Output
     /// order matches `rids`, and a missing row is `None`. Each present body
     /// is decoded the same way as [`Self::get_projected`], so an overflow
     /// chain is followed only for a requested column. A chain error is
     /// returned. An out-of-range column index is rejected before any I/O.
-    /// [`Self::get_many`] is unchanged and still reassembles every chain.
+    /// [`Self::get_many`] still reassembles every chain.
     pub fn get_many_projected(
         &self,
         rids: &[RowId],
@@ -1664,21 +1685,21 @@ impl Table {
         depth: usize,
     ) -> io::Result<Vec<Option<Vec<Value>>>> {
         self.ensure_projected_column_indexes(column_indices)?;
-        let raw = self.heap.get_many(rids, depth)?;
-        let mut rows = Vec::with_capacity(raw.len());
-        for data in raw {
+        let mut rows: Vec<Option<Vec<Value>>> =
+            std::iter::repeat_with(|| None).take(rids.len()).collect();
+        self.heap.visit_many(rids, depth, |position, data| {
             let Some(data) = data else {
-                rows.push(None);
-                continue;
+                return Ok(());
             };
-            rows.push(Some(Self::projected_values_from_body(
+            rows[position] = Some(Self::projected_values_from_body(
                 &self.schema,
                 &self.row_layout,
                 &self.heap,
-                &data,
+                data,
                 column_indices,
-            )?));
-        }
+            )?);
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -2355,28 +2376,31 @@ impl Table {
         self.heap.format_version() >= crate::heap::HEAP_FORMAT_VERSION_WITH_OVERFLOW
     }
 
+    /// Every live row, fully decoded, in heap order.
+    ///
+    /// A v2 row reassembles each overflow chain. A chain that will not
+    /// reassemble is an `Err` item, the same error [`Self::get`] returns for
+    /// that row. It used to become a row of `Empty` cells, so a full scan
+    /// returned wrong values (a `sum` that skipped the row) with no error.
     pub fn scan(&self) -> impl Iterator<Item = io::Result<(RowId, Row)>> + '_ {
         self.heap.scan().map(|item| {
             let (rid, data) = item?;
-            if crate::row::row_is_v2(&data) {
-                let row =
-                    crate::row::decode_row_v2(&self.schema, &self.row_layout, &data, |stub| {
-                        self.heap.read_overflow_value(stub).map_err(io::Error::from)
-                    })
-                    // A corrupt chain during a scan degrades to Empty cells rather
-                    // than aborting the whole scan; `get` surfaces the typed error.
-                    .unwrap_or_else(|_| vec![Value::Empty; self.schema.columns.len()]);
-                Ok((rid, row))
+            let row = if crate::row::row_is_v2(&data) {
+                self.decode_spilled_row(&data)?
             } else {
-                Ok((
-                    rid,
-                    crate::row::decode_inline_row_with_layout(
-                        &self.schema,
-                        &self.row_layout,
-                        &data,
-                    ),
-                ))
-            }
+                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, &data)
+            };
+            Ok((rid, row))
+        })
+    }
+
+    /// Decode a v2 row, reassembling every overflow chain. A chain that will
+    /// not reassemble is the error. Kept out of line so the scan's per-row
+    /// closure stays as small as the inline-row path needs.
+    #[inline(never)]
+    fn decode_spilled_row(&self, data: &[u8]) -> io::Result<Row> {
+        crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+            self.heap.read_overflow_value(stub).map_err(io::Error::from)
         })
     }
 
@@ -2386,8 +2410,13 @@ impl Table {
     /// fetched from the overflow chains — so every downstream consumer
     /// (`decode_row`, `decode_column`, compiled predicates) sees a v1 layout
     /// and needs no v2 awareness. Only the rare v2 rows pay the reassembly;
-    /// v1 rows stay on the mmap zero-copy path. A row whose chain is corrupt
-    /// is skipped (its typed error surfaces via `get`).
+    /// v1 rows stay on the mmap zero-copy path.
+    ///
+    /// A row whose chain will not reassemble fails the scan with that chain's
+    /// error, after the walk finishes; it used to be skipped silently. A row
+    /// holding a value too large for the v1 encoding (>= 64KB) is still
+    /// skipped: the executor routes overflow tables to the decoded paths, so
+    /// the raw visitors never see one there.
     pub fn for_each_row_raw<F>(&self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RowId, &[u8]),
@@ -2395,17 +2424,25 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         let heap = &self.heap;
+        let mut chain_error: Option<io::Error> = None;
         heap.for_each_row(|rid, data| {
             if crate::row::row_is_v2(data) {
-                if let Ok(v1) = crate::row::rehydrate_v2_to_v1(schema, layout, data, |stub| {
-                    heap.read_overflow_value(stub).map_err(io::Error::from)
-                }) {
-                    f(rid, &v1);
+                if chain_error.is_some() {
+                    return;
+                }
+                match rehydrate_for_raw_visit(schema, layout, heap, data) {
+                    Ok(Some(v1)) => f(rid, &v1),
+                    Ok(None) => {}
+                    Err(error) => chain_error = Some(error),
                 }
             } else {
                 f(rid, data);
             }
-        })
+        })?;
+        match chain_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Zero-copy scan with early termination. The callback returns
@@ -2419,18 +2456,25 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         let heap = &self.heap;
+        let mut chain_error: Option<io::Error> = None;
         heap.try_for_each_row(|rid, data| {
             if crate::row::row_is_v2(data) {
-                match crate::row::rehydrate_v2_to_v1(schema, layout, data, |stub| {
-                    heap.read_overflow_value(stub).map_err(io::Error::from)
-                }) {
-                    Ok(v1) => f(rid, &v1),
-                    Err(_) => ControlFlow::Continue(()),
+                match rehydrate_for_raw_visit(schema, layout, heap, data) {
+                    Ok(Some(v1)) => f(rid, &v1),
+                    Ok(None) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        chain_error = Some(error);
+                        ControlFlow::Break(())
+                    }
                 }
             } else {
                 f(rid, data)
             }
-        })
+        })?;
+        match chain_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Walk every live slot's raw on-disk bytes, with early termination.

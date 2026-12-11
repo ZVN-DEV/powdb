@@ -248,44 +248,49 @@ fn wide_indexed_projection_over_spilled_rows_matches_generic() {
         .map(|rid| rid.page_id)
         .collect();
     assert!(
-        pages.len() >= 8,
-        "the batch needs 8 disk pages to use reader threads, got {}",
+        pages.len() >= powdb_storage::heap::MIN_PARALLEL_PAGES,
+        "the batch needs {} disk pages to use reader threads, got {}",
+        powdb_storage::heap::MIN_PARALLEL_PAGES,
         pages.len()
     );
 
-    let ids = rows(&mut engine, "T filter .k = 1 { .id }");
-    let expected: Vec<Vec<Value>> = (0..400_i64)
-        .filter(|id| id % 3 == 1)
-        .map(|id| vec![Value::Int(id)])
-        .collect();
-    let mut sorted = ids.clone();
-    sorted.sort_by_key(|row| match row[0] {
-        Value::Int(id) => id,
-        _ => unreachable!(),
-    });
-    assert_eq!(sorted, expected);
+    // Cached pages are read on the calling thread. Reads that look cold send
+    // the rest of the batch to the reader threads. Both must agree.
+    for cold in [false, true] {
+        powdb_storage::heap::testing::treat_page_reads_as_cold(cold);
+        let ids = rows(&mut engine, "T filter .k = 1 { .id }");
+        let expected: Vec<Vec<Value>> = (0..400_i64)
+            .filter(|id| id % 3 == 1)
+            .map(|id| vec![Value::Int(id)])
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_by_key(|row| match row[0] {
+            Value::Int(id) => id,
+            _ => unreachable!(),
+        });
+        assert_eq!(sorted, expected, "cold reads {cold}");
 
-    let with_payload = rows(&mut engine, "T filter .k = 1 { .id, .payload }");
-    assert_eq!(with_payload.len(), expected.len());
-    for row in with_payload {
-        let Value::Int(id) = row[0] else {
-            panic!("id column");
-        };
-        let want = if id % 7 == 0 {
-            big((id % 251) as u8)
-        } else {
-            Value::Bytes(vec![(id % 251) as u8; 300])
-        };
-        assert_eq!(row[1], want, "payload for id {id}");
+        let with_payload = rows(&mut engine, "T filter .k = 1 { .id, .payload }");
+        assert_eq!(with_payload.len(), expected.len(), "cold reads {cold}");
+        for row in with_payload {
+            let Value::Int(id) = row[0] else {
+                panic!("id column");
+            };
+            let want = if id % 7 == 0 {
+                big((id % 251) as u8)
+            } else {
+                Value::Bytes(vec![(id % 251) as u8; 300])
+            };
+            assert_eq!(row[1], want, "payload for id {id}, cold reads {cold}");
+        }
     }
+    powdb_storage::heap::testing::treat_page_reads_as_cold(false);
 }
 
-/// A chain whose pages pass their checksums but whose content is wrong. The
-/// generic scan turns every column of that row into Empty, so `sum` dropped
-/// the row and a top-N ranked it as null. The fast paths read the fixed
-/// columns from the row itself and fail only when the chain is projected.
-#[test]
-fn a_bad_chain_with_valid_page_checksums_does_not_blank_the_row() {
+/// `T { id, payload }` with two rows: id 1 with a spilled payload whose
+/// chain is rewritten to a short chunk (every page still passes its CRC, the
+/// chain length does not match the stub), and id 2 inline.
+fn seed_bad_chain() -> (tempfile::TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::new(dir.path()).unwrap();
     engine
@@ -310,6 +315,17 @@ fn a_bad_chain_with_valid_page_checksums_does_not_blank_the_row() {
             0,
         )
         .unwrap();
+    (dir, engine)
+}
+
+/// A chain whose pages pass their checksums but whose content is wrong. The
+/// generic scan used to turn every column of that row into Empty, so `sum`
+/// dropped the row and a top-N ranked it as null. The fast paths read the
+/// fixed columns from the row itself and fail only when the chain is
+/// projected.
+#[test]
+fn a_bad_chain_with_valid_page_checksums_does_not_blank_the_row() {
+    let (_dir, mut engine) = seed_bad_chain();
 
     for query_result in [
         engine.execute_powql("sum(T { .id })"),
@@ -342,4 +358,60 @@ fn a_bad_chain_with_valid_page_checksums_does_not_blank_the_row() {
         let error = query_result.expect_err("a projected bad chain must error, not read as empty");
         assert!(error.to_string().contains("overflow"), "{error}");
     }
+}
+
+/// ENG-9328: the same bad chain must fail every read that decodes the whole
+/// row, never come back as a row of Empty cells. That covers a full scan, an
+/// unprojected filter or sort, the forced generic path (which materializes
+/// every column, so it reads the chain even for `sum(T { .id })`), and the
+/// storage-level scan and raw visitors underneath them.
+#[test]
+fn a_bad_chain_fails_full_row_scans_instead_of_reading_as_empty() {
+    let (_dir, mut engine) = seed_bad_chain();
+
+    for query in ["T", "T filter .id > 0", "T order .id", "T filter .id = 1"] {
+        for query_result in [
+            engine.execute_powql(query),
+            engine.execute_powql_readonly(query),
+        ] {
+            let error = query_result
+                .expect_err("a full-row read of a bad chain must error, not read as empty");
+            assert!(error.to_string().contains("overflow"), "{query}: {error}");
+        }
+    }
+
+    engine.set_force_generic_path(true);
+    for query in ["sum(T { .id })", "T { .id }", "count(T filter .id > 0)"] {
+        let error = engine
+            .execute_powql(query)
+            .expect_err("the generic path decodes every column, so it must error");
+        assert!(error.to_string().contains("overflow"), "{query}: {error}");
+    }
+    engine.set_force_generic_path(false);
+
+    let table = engine.catalog().get_table("T").unwrap();
+    let scanned: Vec<_> = table.scan().collect();
+    assert_eq!(scanned.len(), 2, "one item per live row");
+    let error = scanned
+        .iter()
+        .find_map(|item| item.as_ref().err())
+        .expect("the bad chain is an Err item, not a row of Empty cells");
+    assert!(error.to_string().contains("overflow"), "{error}");
+    assert!(
+        scanned
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .all(|(_, row)| row.iter().all(|value| !value.is_empty())),
+        "no row comes back blanked"
+    );
+
+    let mut visited = 0;
+    let error = table
+        .for_each_row_raw(|_, _| visited += 1)
+        .expect_err("the raw visitor must not skip a bad chain");
+    assert!(error.to_string().contains("overflow"), "{error}");
+    let error = table
+        .try_for_each_row_raw(|_, _| std::ops::ControlFlow::Continue(()))
+        .expect_err("the early-exit raw visitor must not skip a bad chain");
+    assert!(error.to_string().contains("overflow"), "{error}");
 }
