@@ -147,7 +147,8 @@ impl Engine {
         // entries: lowering is a function of catalog state, and a prepared
         // statement outlives the DDL that changes it. Lowering therefore
         // happens per execution, below.
-        let (plan, _) = self.plan_text_and_lower(query)?;
+        let (plan, _) = self.plan_text_and_lower(query, true)?;
+        let plan = plan.expect("retain_raw=true returns raw plan");
         // Same walk-order restriction as the plan cache: a nested block that
         // wrote `offset` before `limit` cannot have its slots rebound in
         // source order.

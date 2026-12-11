@@ -993,6 +993,30 @@ impl HeapFile {
         Ok(())
     }
 
+    /// Install a clean, already-verified on-disk page as the hot page without
+    /// re-reading from disk. Parks any previous hot page first.
+    fn install_clean_hot(&mut self, page_id: u32, buf: &[u8]) -> io::Result<()> {
+        self.park_hot_page()?;
+        let page = Page::from_bytes(buf)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid page bytes"))?;
+        self.hot_page = Some(HotPage {
+            page_id,
+            page,
+            dirty: false,
+        });
+        Ok(())
+    }
+
+    /// True when `page_id` currently lives in `hot_page` or `dirty_buffer`
+    /// (so its authoritative bytes are in memory, not on disk/mmap).
+    #[inline]
+    fn is_page_in_memory(&self, page_id: u32) -> bool {
+        self.hot_page
+            .as_ref()
+            .is_some_and(|hot| hot.page_id == page_id)
+            || self.dirty_buffer.contains_key(&page_id)
+    }
+
     /// Install a freshly-allocated page (no disk read) as the hot page.
     /// The previous hot page, if any, is parked into the dirty buffer.
     fn install_fresh_hot(&mut self, page_id: u32, page: Page) -> io::Result<()> {
@@ -2053,62 +2077,167 @@ impl HeapFile {
         P: FnMut(&[u8]) -> bool,
         H: FnMut(RowId, &[u8]),
     {
+        const CHUNK_PAGES: usize = 64;
         let num_pages = self.disk.num_pages();
-        if num_pages == 0 {
+        let start_page = self.first_data_page;
+        if start_page >= num_pages {
             return Ok(0);
         }
         let mut count = 0u64;
-        for page_id in 0..num_pages {
-            self.ensure_hot(page_id)?;
-            if self
-                .hot_page
-                .as_ref()
-                .expect("ensure_hot guarantees Some")
-                .page
-                .is_overflow()
-            {
+        let mut chunk_buf: Vec<[u8; PAGE_SIZE]> = Vec::new();
+        let mut page_id = start_page;
+
+        while page_id < num_pages {
+            // In-memory page (hot or parked dirty) — inspect via ensure_hot.
+            if self.is_page_in_memory(page_id) {
+                self.ensure_hot(page_id)?;
+                count +=
+                    self.delete_matching_on_hot_page(page_id, 0, true, &mut pred, &mut hook)?;
+                page_id += 1;
                 continue;
             }
-            let mut released = 0usize;
-            let slot_count = self
-                .hot_page
-                .as_ref()
-                .expect("ensure_hot guarantees Some")
-                .page
-                .slot_count();
-            for slot in 0..slot_count {
-                let matched_len = {
-                    let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
-                    match hot.page.get(slot) {
-                        Some(bytes) if pred(bytes) => Some(bytes.len()),
-                        _ => None,
-                    }
-                };
-                if let Some(len) = matched_len {
-                    self.remember_page_before_statement_write(page_id)?;
-                    let rid = RowId {
-                        page_id,
-                        slot_index: slot,
-                    };
-                    {
-                        let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
-                        if let Some(bytes) = hot.page.get(slot) {
-                            hook(rid, bytes);
+
+            // Mmap fast path: scan the mapped page directly; install as hot
+            // only if at least one row matches `pred`.
+            if let Some((ptr, len)) = self.mmap_ptr {
+                let offset = page_id as usize * PAGE_SIZE;
+                if offset + PAGE_SIZE <= len {
+                    // SAFETY: `offset + PAGE_SIZE <= len` is verified above and
+                    // `mmap_ptr` is a valid read-only mapping for `len` bytes.
+                    let page_bytes =
+                        unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+                    if page_bytes[4] != crate::page::PageType::Overflow as u8 {
+                        let slot_count = crate::page::slot_count_from_page(page_bytes);
+                        let mut first_match = None;
+                        for slot in 0..slot_count {
+                            if let Some(bytes) = crate::page::slot_bytes_from_page(page_bytes, slot)
+                            {
+                                if pred(bytes) {
+                                    first_match = Some(slot);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(first_slot) = first_match {
+                            self.install_clean_hot(page_id, page_bytes)?;
+                            count += self.delete_matching_on_hot_page(
+                                page_id, first_slot, false, &mut pred, &mut hook,
+                            )?;
                         }
                     }
-                    let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
-                    hot.page.delete(slot);
-                    released += len;
-                    count += 1;
+                    page_id += 1;
+                    continue;
                 }
             }
-            if released > 0 {
+
+            // Disk path: coalesce up to CHUNK_PAGES contiguous non-memory pages
+            // into a single positioned read, verify each page CRC, and install
+            // only pages with at least one matching row.
+            let run_start = page_id;
+            let max_end = num_pages.min(run_start + CHUNK_PAGES as u32);
+            let mut run_end = run_start + 1;
+            while run_end < max_end && !self.is_page_in_memory(run_end) {
+                run_end += 1;
+            }
+            let run_len = (run_end - run_start) as usize;
+            if chunk_buf.len() < run_len {
+                chunk_buf.resize(run_len, [0u8; PAGE_SIZE]);
+            }
+            self.disk
+                .read_contiguous_into(run_start, &mut chunk_buf[..run_len])?;
+
+            for (i, buf) in chunk_buf.iter().enumerate().take(run_len) {
+                let pid = run_start + i as u32;
+                Page::verify_bytes(buf).map_err(io::Error::from)?;
+                if buf[4] == crate::page::PageType::Overflow as u8 {
+                    continue;
+                }
+                let slot_count = crate::page::slot_count_from_page(buf);
+                let mut first_match = None;
+                for slot in 0..slot_count {
+                    if let Some(bytes) = crate::page::slot_bytes_from_page(buf, slot) {
+                        if pred(bytes) {
+                            first_match = Some(slot);
+                            break;
+                        }
+                    }
+                }
+                if let Some(first_slot) = first_match {
+                    self.install_clean_hot(pid, buf)?;
+                    count += self.delete_matching_on_hot_page(
+                        pid, first_slot, false, &mut pred, &mut hook,
+                    )?;
+                }
+            }
+            page_id = run_end;
+        }
+        Ok(count)
+    }
+
+    /// Delete matching slots on the currently installed `hot_page` for `page_id`
+    /// starting at `start_slot`. When `eval_first` is `false`, `start_slot` has
+    /// already matched `pred` during the pre-scan.
+    fn delete_matching_on_hot_page<P, H>(
+        &mut self,
+        page_id: u32,
+        start_slot: u16,
+        eval_first: bool,
+        pred: &mut P,
+        hook: &mut H,
+    ) -> io::Result<u64>
+    where
+        P: FnMut(&[u8]) -> bool,
+        H: FnMut(RowId, &[u8]),
+    {
+        if self
+            .hot_page
+            .as_ref()
+            .expect("ensure_hot guarantees Some")
+            .page
+            .is_overflow()
+        {
+            return Ok(0);
+        }
+        let mut count = 0u64;
+        let mut released = 0usize;
+        let slot_count = self
+            .hot_page
+            .as_ref()
+            .expect("ensure_hot guarantees Some")
+            .page
+            .slot_count();
+        for slot in start_slot..slot_count {
+            let matched_len = {
+                let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
+                match hot.page.get(slot) {
+                    Some(bytes) if (!eval_first && slot == start_slot) || pred(bytes) => {
+                        Some(bytes.len())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(len) = matched_len {
+                self.remember_page_before_statement_write(page_id)?;
+                let rid = RowId {
+                    page_id,
+                    slot_index: slot,
+                };
+                {
+                    let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
+                    if let Some(bytes) = hot.page.get(slot) {
+                        hook(rid, bytes);
+                    }
+                }
                 let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
-                hot.dirty = true;
+                hot.page.delete(slot);
+                released += len;
+                count += 1;
             }
-            if released > 0 {
-                self.adjust_free_bytes(page_id, released as i32);
-            }
+        }
+        if released > 0 {
+            let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
+            hot.dirty = true;
+            self.adjust_free_bytes(page_id, released as i32);
         }
         Ok(count)
     }
@@ -2142,87 +2271,208 @@ impl HeapFile {
         M: FnMut(&mut [u8]) -> Option<u16>,
         H: FnMut(RowId, &[u8]),
     {
+        const CHUNK_PAGES: usize = 64;
         let num_pages = self.disk.num_pages();
-        if num_pages == 0 {
+        let start_page = self.first_data_page;
+        if start_page >= num_pages {
             return Ok((0, Vec::new()));
         }
         let mut count = 0u64;
         let mut fallback: Vec<RowId> = Vec::new();
-        for page_id in 0..num_pages {
-            self.ensure_hot(page_id)?;
-            // Skip overflow-chain pages (no slot directory to patch).
-            if self
-                .hot_page
-                .as_ref()
-                .expect("ensure_hot guarantees Some")
-                .page
-                .is_overflow()
-            {
+        let mut chunk_buf: Vec<[u8; PAGE_SIZE]> = Vec::new();
+        let mut page_id = start_page;
+
+        while page_id < num_pages {
+            if self.is_page_in_memory(page_id) {
+                self.ensure_hot(page_id)?;
+                count += self.patch_matching_on_hot_page(
+                    page_id,
+                    0,
+                    true,
+                    &mut pred,
+                    &mut try_mutate,
+                    &mut hook,
+                    &mut fallback,
+                )?;
+                page_id += 1;
                 continue;
             }
-            let slot_count = self
-                .hot_page
-                .as_ref()
-                .expect("ensure_hot guarantees Some")
-                .page
-                .slot_count();
-            let mut any_mutated = false;
-            for slot in 0..slot_count {
-                let matches = {
-                    let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
-                    match hot.page.get(slot) {
-                        Some(bytes) => pred(bytes),
-                        None => false,
-                    }
-                };
-                if matches {
-                    let rid = RowId {
-                        page_id,
-                        slot_index: slot,
-                    };
-                    // v0.11 overflow safety: never byte-patch a v2 row here —
-                    // `try_mutate` closures assume v1 layout and would corrupt a
-                    // spilled row (and Path-1 fixed patches write unconditionally).
-                    // Route it to the fallback list so the caller re-applies the
-                    // mutation through the reassembling update path.
-                    if self
-                        .hot_page
-                        .as_ref()
-                        .expect("ensure_hot guarantees Some")
-                        .page
-                        .get(slot)
-                        .map(row_is_v2)
-                        .unwrap_or(false)
-                    {
-                        fallback.push(rid);
-                        continue;
-                    }
-                    self.remember_page_before_statement_write(page_id)?;
-                    let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
-                    if let Some(bytes) = hot.page.slot_bytes_mut(slot) {
-                        let old_len = bytes.len() as u16;
-                        if let Some(new_len) = try_mutate(bytes) {
-                            if new_len < old_len {
-                                hot.page.shrink_slot(slot, new_len);
+
+            if let Some((ptr, len)) = self.mmap_ptr {
+                let offset = page_id as usize * PAGE_SIZE;
+                if offset + PAGE_SIZE <= len {
+                    // SAFETY: `offset + PAGE_SIZE <= len` is verified above and
+                    // `mmap_ptr` is a valid read-only mapping for `len` bytes.
+                    let page_bytes =
+                        unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+                    if page_bytes[4] != crate::page::PageType::Overflow as u8 {
+                        let slot_count = crate::page::slot_count_from_page(page_bytes);
+                        let mut first_match = None;
+                        for slot in 0..slot_count {
+                            if let Some(bytes) = crate::page::slot_bytes_from_page(page_bytes, slot)
+                            {
+                                if pred(bytes) {
+                                    first_match = Some(slot);
+                                    break;
+                                }
                             }
-                            // Re-read the (possibly shrunk) bytes for the hook.
-                            if let Some(final_bytes) = hot.page.get(slot) {
-                                hook(rid, final_bytes);
-                            }
-                            any_mutated = true;
-                            count += 1;
-                        } else {
-                            fallback.push(rid);
+                        }
+                        if let Some(first_slot) = first_match {
+                            self.install_clean_hot(page_id, page_bytes)?;
+                            count += self.patch_matching_on_hot_page(
+                                page_id,
+                                first_slot,
+                                false,
+                                &mut pred,
+                                &mut try_mutate,
+                                &mut hook,
+                                &mut fallback,
+                            )?;
+                        }
+                    }
+                    page_id += 1;
+                    continue;
+                }
+            }
+
+            let run_start = page_id;
+            let max_end = num_pages.min(run_start + CHUNK_PAGES as u32);
+            let mut run_end = run_start + 1;
+            while run_end < max_end && !self.is_page_in_memory(run_end) {
+                run_end += 1;
+            }
+            let run_len = (run_end - run_start) as usize;
+            if chunk_buf.len() < run_len {
+                chunk_buf.resize(run_len, [0u8; PAGE_SIZE]);
+            }
+            self.disk
+                .read_contiguous_into(run_start, &mut chunk_buf[..run_len])?;
+
+            for (i, buf) in chunk_buf.iter().enumerate().take(run_len) {
+                let pid = run_start + i as u32;
+                Page::verify_bytes(buf).map_err(io::Error::from)?;
+                if buf[4] == crate::page::PageType::Overflow as u8 {
+                    continue;
+                }
+                let slot_count = crate::page::slot_count_from_page(buf);
+                let mut first_match = None;
+                for slot in 0..slot_count {
+                    if let Some(bytes) = crate::page::slot_bytes_from_page(buf, slot) {
+                        if pred(bytes) {
+                            first_match = Some(slot);
+                            break;
                         }
                     }
                 }
+                if let Some(first_slot) = first_match {
+                    self.install_clean_hot(pid, buf)?;
+                    count += self.patch_matching_on_hot_page(
+                        pid,
+                        first_slot,
+                        false,
+                        &mut pred,
+                        &mut try_mutate,
+                        &mut hook,
+                        &mut fallback,
+                    )?;
+                }
             }
-            if any_mutated {
-                let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
-                hot.dirty = true;
-            }
+            page_id = run_end;
         }
         Ok((count, fallback))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_matching_on_hot_page<P, M, H>(
+        &mut self,
+        page_id: u32,
+        start_slot: u16,
+        eval_first: bool,
+        pred: &mut P,
+        try_mutate: &mut M,
+        hook: &mut H,
+        fallback: &mut Vec<RowId>,
+    ) -> io::Result<u64>
+    where
+        P: FnMut(&[u8]) -> bool,
+        M: FnMut(&mut [u8]) -> Option<u16>,
+        H: FnMut(RowId, &[u8]),
+    {
+        // Skip overflow-chain pages (no slot directory to patch).
+        if self
+            .hot_page
+            .as_ref()
+            .expect("ensure_hot guarantees Some")
+            .page
+            .is_overflow()
+        {
+            return Ok(0);
+        }
+        let slot_count = self
+            .hot_page
+            .as_ref()
+            .expect("ensure_hot guarantees Some")
+            .page
+            .slot_count();
+        let mut count = 0u64;
+        let mut any_mutated = false;
+        for slot in start_slot..slot_count {
+            let matches = if !eval_first && slot == start_slot {
+                true
+            } else {
+                let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
+                match hot.page.get(slot) {
+                    Some(bytes) => pred(bytes),
+                    None => false,
+                }
+            };
+            if matches {
+                let rid = RowId {
+                    page_id,
+                    slot_index: slot,
+                };
+                // v0.11 overflow safety: never byte-patch a v2 row here —
+                // `try_mutate` closures assume v1 layout and would corrupt a
+                // spilled row (and Path-1 fixed patches write unconditionally).
+                // Route it to the fallback list so the caller re-applies the
+                // mutation through the reassembling update path.
+                if self
+                    .hot_page
+                    .as_ref()
+                    .expect("ensure_hot guarantees Some")
+                    .page
+                    .get(slot)
+                    .map(row_is_v2)
+                    .unwrap_or(false)
+                {
+                    fallback.push(rid);
+                    continue;
+                }
+                self.remember_page_before_statement_write(page_id)?;
+                let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
+                if let Some(bytes) = hot.page.slot_bytes_mut(slot) {
+                    let old_len = bytes.len() as u16;
+                    if let Some(new_len) = try_mutate(bytes) {
+                        if new_len < old_len {
+                            hot.page.shrink_slot(slot, new_len);
+                        }
+                        // Re-read the (possibly shrunk) bytes for the hook.
+                        if let Some(final_bytes) = hot.page.get(slot) {
+                            hook(rid, final_bytes);
+                        }
+                        any_mutated = true;
+                        count += 1;
+                    } else {
+                        fallback.push(rid);
+                    }
+                }
+            }
+        }
+        if any_mutated {
+            let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
+            hot.dirty = true;
+        }
+        Ok(count)
     }
 
     /// Where an update of `rid` to `row_len` bytes would land, without touching

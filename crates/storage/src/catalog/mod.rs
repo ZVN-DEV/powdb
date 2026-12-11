@@ -2,7 +2,7 @@ use crate::btree::{BTree, IndexStats};
 use crate::error::StorageError;
 use crate::heap::{DirtyPageBudget, HeapFile};
 use crate::page::{UpdateFit, OVERFLOW_CHAIN_END, OVERFLOW_PAYLOAD_CAP};
-use crate::row::{encode_row_into, encode_row_v2_into, plan_spill, OverflowStub, MAX_VALUE_SIZE};
+use crate::row::{encode_row_v2_into, plan_spill, OverflowStub, MAX_VALUE_SIZE};
 use crate::stored_json_path::{StoredJsonPathSegmentV1, StoredJsonPathV1};
 use crate::table::{OnDiskSlot, Table};
 use crate::types::*;
@@ -495,6 +495,9 @@ pub struct Catalog {
     /// are applied only after commit/rollback, so rollback semantics stay tied
     /// to the mode that was active at BEGIN.
     pending_wal_sync_mode: Option<WalSyncMode>,
+    /// Reusable row-encoding buffer for WAL-logged inserts/updates. Avoids
+    /// allocating a fresh `Vec<u8>` on every mutation.
+    wal_encode_scratch: Vec<u8>,
 }
 
 impl Catalog {
@@ -546,6 +549,7 @@ impl Catalog {
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
+            wal_encode_scratch: Vec::new(),
         };
         cat.persist()?;
         Ok(cat)
@@ -690,6 +694,7 @@ impl Catalog {
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
+            wal_encode_scratch: Vec::new(),
         };
         debug!(
             directory_catalog_version = active_catalog_version,
@@ -825,6 +830,7 @@ impl Catalog {
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
+            wal_encode_scratch: Vec::new(),
         })
     }
 
@@ -2442,73 +2448,44 @@ impl Catalog {
     }
 
     pub fn insert(&mut self, table: &str, values: &Row) -> io::Result<RowId> {
-        // Mission 2: encode the row into a scratch buffer first so we can
-        // log it to the WAL before touching the heap. We re-encode inside
-        // `Table::insert`, which keeps the insert hot path untouched — the
-        // WAL encode here is additive.
-        //
-        // Mission B (post-review, second pass): in `WalSyncMode::Off` the
-        // entire WAL pipeline is a no-op, so skip the per-row
-        // `encode_row_into` allocation and `wal_log` call entirely.
-        if self.wal.is_off() {
-            let slot = self.slot_of(table)?;
-            self.ensure_table_rollback_memento(slot);
-            return self.tables[slot].insert(values);
-        }
         let slot = self.slot_of(table)?;
-        self.ensure_table_rollback_memento(slot);
-        let _ = self.tables[slot].preflight_insert(values)?;
-        // Allocate the tx id up front: any overflow chains for a spilled row
-        // must be logged under the SAME tx (and before the Insert record) so
-        // an uncommitted big row's chain writes are skipped on replay.
-        let tx_id = self.next_tx();
-        let row_bytes = {
-            let Catalog { tables, wal, .. } = self;
-            encode_row_with_spill_logged(&mut tables[slot], wal, tx_id, values)?
-        };
-        // Insert the (v1 or v2) row bytes into the heap FIRST so the Insert
-        // record carries the real RowId. Index maintenance uses the logical
-        // `values`, so a spilled column is indexed by its full value, never
-        // the stub. See the v0.4.x idempotency rationale in the git history.
-        let new_rid = self.tables[slot].insert_encoded(values, &row_bytes)?;
-        self.wal_log(tx_id, WalRecordType::Insert, table, new_rid, &row_bytes)?;
-        let lsn = self.wal.last_appended_lsn();
-        if lsn > 0 {
-            self.tables[slot].heap.set_page_lsn(new_rid.page_id, lsn)?;
-        }
-        Ok(new_rid)
+        self.insert_by_slot(slot, values)
     }
 
     /// WAL-logged insert addressed by table slot index instead of name.
     /// Backs the executor's prepared-insert fast path, which resolves the
     /// slot at prepare time to skip the name→slot hash probe. Behaves exactly
     /// like [`Self::insert`] (logs the record with the real RowId, stamps the
-    /// landing page's LSN) — the prepared path previously called the raw
-    /// `Table::insert` and bypassed the WAL entirely, silently losing every
-    /// prepared insert on a crash.
+    /// landing page's LSN).
     pub fn insert_by_slot(&mut self, slot: usize, values: &Row) -> io::Result<RowId> {
         self.ensure_table_rollback_memento(slot);
         if self.wal.is_off() {
             return self.tables[slot].insert(values);
         }
-        let _ = self.tables[slot].preflight_insert(values)?;
+        let expr_keys = self.tables[slot].preflight_insert(values)?;
         let tx_id = self.next_tx();
         let autocommit = self.active_tx_id.is_none();
-        let Catalog { tables, wal, .. } = self;
+        let Catalog {
+            tables,
+            wal,
+            wal_encode_scratch,
+            ..
+        } = self;
         let tbl = &mut tables[slot];
-        // Spill-aware encode (logs any overflow chains under `tx_id`, before
-        // the Insert record). Returns v1 bytes for rows that fit inline.
-        let row_bytes = encode_row_with_spill_logged(tbl, wal, tx_id, values)?;
-        // Insert first so the WAL record carries the real RowId (see
-        // `insert` for the ordering/durability argument).
-        let new_rid = tbl.insert_encoded(values, &row_bytes)?;
+        // Spill-aware encode into the reusable scratch buffer (logs any
+        // overflow chains under `tx_id`, before the Insert record).
+        encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
+        // Insert first so the WAL record carries the real RowId (unique
+        // preflight already succeeded above).
+        let new_rid =
+            tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
         wal.append_row_record(
             tx_id,
             WalRecordType::Insert,
             &tbl.schema.table_name,
             new_rid.page_id,
             new_rid.slot_index,
-            &row_bytes,
+            wal_encode_scratch,
         )?;
         if autocommit {
             self.pending_autocommit_tx_ids.push(tx_id);
@@ -2518,6 +2495,55 @@ impl Catalog {
             tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
         }
         Ok(new_rid)
+    }
+
+    /// Bulk WAL-logged insert of multiple rows into one table. Resolves the
+    /// table slot and rollback memento once, shares a single transaction id
+    /// across the batch, and reuses the catalog's scratch buffer for every row.
+    pub fn insert_many(&mut self, table: &str, rows: &[Row]) -> io::Result<()> {
+        let slot = self.slot_of(table)?;
+        self.ensure_table_rollback_memento(slot);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if self.wal.is_off() {
+            let tbl = &mut self.tables[slot];
+            for values in rows {
+                tbl.insert(values)?;
+            }
+            return Ok(());
+        }
+        let tx_id = self.next_tx();
+        let autocommit = self.active_tx_id.is_none();
+        let Catalog {
+            tables,
+            wal,
+            wal_encode_scratch,
+            ..
+        } = self;
+        let tbl = &mut tables[slot];
+        for values in rows {
+            let expr_keys = tbl.preflight_insert(values)?;
+            encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
+            let new_rid =
+                tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
+            wal.append_row_record(
+                tx_id,
+                WalRecordType::Insert,
+                &tbl.schema.table_name,
+                new_rid.page_id,
+                new_rid.slot_index,
+                wal_encode_scratch,
+            )?;
+            let lsn = wal.last_appended_lsn();
+            if lsn > 0 {
+                tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+            }
+        }
+        if autocommit {
+            self.pending_autocommit_tx_ids.push(tx_id);
+        }
+        Ok(())
     }
 
     /// Read one row by [`RowId`].
@@ -2788,73 +2814,78 @@ impl Catalog {
         values: &Row,
         changed_col_indices: Option<&[usize]>,
     ) -> io::Result<RowId> {
-        self.tables[slot].preflight_update(rid, values)?;
+        self.tables[slot].preflight_update_hinted(rid, values, changed_col_indices)?;
         let tx_id = self.next_tx();
+        let autocommit = self.active_tx_id.is_none();
         // Capture the old row's overflow chain (empty for inline-only tables)
         // BEFORE the update replaces it, so it can be freed once safe (design
         // 3.6). A chain-replacing update always orphans the old chain.
         let old_pages = self.tables[slot].overflow_chain_pages_at(rid)?;
-        // Spill-aware encode: logs any overflow chains under `tx_id` (before
-        // the row record) and returns the v1/v2 row bytes. An overflow
-        // transition relocates the row via heap delete+insert inside
-        // `update_encoded`; the old row's chain (if any) is left for `sweep`.
-        let row_bytes = {
-            let Catalog { tables, wal, .. } = self;
-            encode_row_with_spill_logged(&mut tables[slot], wal, tx_id, values)?
-        };
+        let Catalog {
+            tables,
+            wal,
+            wal_encode_scratch,
+            pending_autocommit_tx_ids,
+            ..
+        } = self;
+        let tbl = &mut tables[slot];
+        // Spill-aware encode into the reusable scratch buffer: logs any
+        // overflow chains under `tx_id` (before the row record).
+        encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
         // Reject oversized rows BEFORE appending any record: a logged mutation
         // the heap then rejects would poison the next replay. (A v2 stub row is
         // always small; only a non-spilled v1 row can trip this.)
-        check_encoded_row_size(&row_bytes)?;
-        let fit = self.tables[slot].heap.update_fit(rid, row_bytes.len())?;
+        check_encoded_row_size(wal_encode_scratch)?;
+        let fit = tbl.heap.update_fit(rid, wal_encode_scratch.len())?;
         if fit == UpdateFit::Relocates {
-            // A row that no longer fits its page is moved by the heap with
-            // delete + insert, and *that* is not idempotent: `HeapFile::insert`
-            // self-assigns a slot, so redoing one Update record would drop the
-            // row wherever recovery's free list happens to point. If the
-            // pre-crash copy was already durable that leaves two live copies of
-            // the row; and either way every later Insert record loses the page
-            // layout it was logged against. So log the two physical steps the
-            // heap is about to take: a Delete redoes idempotently, and an
-            // Insert redoes at its exact RowId through `insert_at`.
-            self.wal_log(tx_id, WalRecordType::Delete, table, rid, &[])?;
-            let delete_lsn = self.wal.last_appended_lsn();
+            wal.append_row_record(
+                tx_id,
+                WalRecordType::Delete,
+                table,
+                rid.page_id,
+                rid.slot_index,
+                &[],
+            )?;
+            let delete_lsn = wal.last_appended_lsn();
             let new_rid =
-                self.tables[slot].update_encoded(rid, values, &row_bytes, changed_col_indices)?;
-            // Like `insert`, the record is appended after the heap call so it
-            // carries the real landing RowId.
-            self.wal_log(tx_id, WalRecordType::Insert, table, new_rid, &row_bytes)?;
-            let insert_lsn = self.wal.last_appended_lsn();
-            // Stamp both pages so the per-page redo guard can fire on each
-            // half independently, a crash that flushed one page but not the
-            // other must redo only the missing half.
+                tbl.update_encoded_checked(rid, values, wal_encode_scratch, changed_col_indices)?;
+            wal.append_row_record(
+                tx_id,
+                WalRecordType::Insert,
+                table,
+                new_rid.page_id,
+                new_rid.slot_index,
+                wal_encode_scratch,
+            )?;
+            if autocommit {
+                pending_autocommit_tx_ids.push(tx_id);
+            }
+            let insert_lsn = wal.last_appended_lsn();
             if delete_lsn > 0 {
-                self.tables[slot]
-                    .heap
-                    .set_page_lsn(rid.page_id, delete_lsn)?;
+                tbl.heap.set_page_lsn(rid.page_id, delete_lsn)?;
             }
             if insert_lsn > 0 {
-                self.tables[slot]
-                    .heap
-                    .set_page_lsn(new_rid.page_id, insert_lsn)?;
+                tbl.heap.set_page_lsn(new_rid.page_id, insert_lsn)?;
             }
             self.free_overflow_chain(slot, old_pages);
             return Ok(new_rid);
         }
-        // `Missing` also lands here: `update_encoded` rejects a vanished row
-        // with a typed error, and reaching that error without having logged
-        // anything is what keeps a failed statement out of the next replay.
-        self.wal_log(tx_id, WalRecordType::Update, table, rid, &row_bytes)?;
-        let lsn = self.wal.last_appended_lsn();
+        wal.append_row_record(
+            tx_id,
+            WalRecordType::Update,
+            table,
+            rid.page_id,
+            rid.slot_index,
+            wal_encode_scratch,
+        )?;
+        if autocommit {
+            pending_autocommit_tx_ids.push(tx_id);
+        }
+        let lsn = wal.last_appended_lsn();
         let new_rid =
-            self.tables[slot].update_encoded(rid, values, &row_bytes, changed_col_indices)?;
-        // An in-place redo is idempotent, but stamping is what lets the guard
-        // skip it once the page is durable. Unstamped, every Update record
-        // re-applied on every recovery, and a grow-in-place update re-appends
-        // its bytes at `free_start` each time until the page runs out of room
-        // and the redo starts relocating rows.
+            tbl.update_encoded_checked(rid, values, wal_encode_scratch, changed_col_indices)?;
         if lsn > 0 {
-            self.tables[slot].heap.set_page_lsn(new_rid.page_id, lsn)?;
+            tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
         }
         self.free_overflow_chain(slot, old_pages);
         Ok(new_rid)
@@ -2961,18 +2992,42 @@ impl Catalog {
         if self.wal.is_off() {
             return Ok(true);
         }
-        // Step 2: snapshot the now-mutated bytes. `HeapFile::get`
-        // observes the pinned hot page, so it returns the fresh row.
-        let new_bytes = match tbl.heap.get(rid)? {
-            Some(b) => b,
-            // Shouldn't happen — we just patched it — but be defensive.
-            None => return Ok(false),
-        };
-        // Step 3: log + flush. Clone the table name out of the schema
-        // so we can drop the `&mut tbl` borrow before touching `self.wal`.
-        let table_name = tbl.schema.table_name.clone();
+        // Step 2: borrow the now-mutated bytes directly off the pinned hot
+        // page and stream straight into the WAL (zero Vec/String allocations).
         let tx_id = self.next_tx();
-        self.wal_log(tx_id, WalRecordType::Update, &table_name, rid, &new_bytes)?;
+        let autocommit = self.active_tx_id.is_none();
+        let Catalog {
+            tables,
+            wal,
+            pending_autocommit_tx_ids,
+            ..
+        } = self;
+        let tbl = &mut tables[slot];
+        let table_name = &tbl.schema.table_name;
+        let mut logged = false;
+        let mut wal_err: Option<io::Error> = None;
+        let found = tbl.heap.with_row_bytes(rid, |new_bytes| {
+            match wal.append_row_record(
+                tx_id,
+                WalRecordType::Update,
+                table_name,
+                rid.page_id,
+                rid.slot_index,
+                new_bytes,
+            ) {
+                Ok(()) => logged = true,
+                Err(e) => wal_err = Some(e),
+            }
+        })?;
+        if let Some(e) = wal_err {
+            return Err(e);
+        }
+        if found.is_none() || !logged {
+            return Ok(false);
+        }
+        if autocommit {
+            pending_autocommit_tx_ids.push(tx_id);
+        }
         Ok(true)
     }
 
@@ -3027,14 +3082,156 @@ impl Catalog {
         if self.wal.is_off() {
             return Ok(true);
         }
-        let new_bytes = match tbl.heap.get(rid)? {
-            Some(b) => b,
-            None => return Ok(false),
-        };
-        let table_name = tbl.schema.table_name.clone();
         let tx_id = self.next_tx();
-        self.wal_log(tx_id, WalRecordType::Update, &table_name, rid, &new_bytes)?;
+        let autocommit = self.active_tx_id.is_none();
+        let Catalog {
+            tables,
+            wal,
+            pending_autocommit_tx_ids,
+            ..
+        } = self;
+        let tbl = &mut tables[slot];
+        let table_name = &tbl.schema.table_name;
+        let mut logged = false;
+        let mut wal_err: Option<io::Error> = None;
+        let found = tbl.heap.with_row_bytes(rid, |new_bytes| {
+            match wal.append_row_record(
+                tx_id,
+                WalRecordType::Update,
+                table_name,
+                rid.page_id,
+                rid.slot_index,
+                new_bytes,
+            ) {
+                Ok(()) => logged = true,
+                Err(e) => wal_err = Some(e),
+            }
+        })?;
+        if let Some(e) = wal_err {
+            return Err(e);
+        }
+        if found.is_none() || !logged {
+            return Ok(false);
+        }
+        if autocommit {
+            pending_autocommit_tx_ids.push(tx_id);
+        }
         Ok(true)
+    }
+
+    /// Batch zero-decode update for a single non-indexed variable-length
+    /// column across `rids` (used for growing fallback rows from
+    /// `scan_patch_matching_logged`). Patches raw v0/v1 row bytes directly into
+    /// the catalog's scratch buffer, handles both in-place and relocating heap
+    /// updates with full WAL logging and index repointing, and returns
+    /// `(updated_count, unhandled_rids)` for any v2 or oversized rows that must
+    /// fall back to the full reassembling update path.
+    pub fn patch_var_cols_growing_logged(
+        &mut self,
+        table: &str,
+        rids: &[RowId],
+        col_idx: usize,
+        new_value: Option<&[u8]>,
+    ) -> io::Result<(u64, Vec<RowId>)> {
+        if rids.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let slot = self.slot_of(table)?;
+        if self.tables[slot].has_indexed_col(col_idx)
+            || !self.tables[slot].expression_indexes.is_empty()
+        {
+            return Ok((0, rids.to_vec()));
+        }
+        self.ensure_table_rollback_memento(slot);
+        let wal_off = self.wal.is_off();
+        let tx_id = if wal_off { 0 } else { self.next_tx() };
+        let autocommit = self.active_tx_id.is_none();
+        let Catalog {
+            tables,
+            wal,
+            wal_encode_scratch,
+            pending_autocommit_tx_ids,
+            ..
+        } = self;
+        let tbl = &mut tables[slot];
+        let mut updated = 0u64;
+        let mut unhandled: Vec<RowId> = Vec::new();
+
+        for &rid in rids {
+            let patched =
+                tbl.patch_var_col_raw_into(rid, col_idx, new_value, wal_encode_scratch)?;
+            match patched {
+                None => continue, // row disappeared
+                Some(None) => {
+                    unhandled.push(rid);
+                    continue;
+                }
+                Some(Some(())) => {}
+            }
+
+            if wal_off {
+                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                if new_rid != rid {
+                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                }
+                updated += 1;
+                continue;
+            }
+
+            let fit = tbl.heap.update_fit(rid, wal_encode_scratch.len())?;
+            if fit == UpdateFit::Relocates {
+                wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Delete,
+                    table,
+                    rid.page_id,
+                    rid.slot_index,
+                    &[],
+                )?;
+                let delete_lsn = wal.last_appended_lsn();
+                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                if new_rid != rid {
+                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                }
+                wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Insert,
+                    table,
+                    new_rid.page_id,
+                    new_rid.slot_index,
+                    wal_encode_scratch,
+                )?;
+                let insert_lsn = wal.last_appended_lsn();
+                if delete_lsn > 0 {
+                    tbl.heap.set_page_lsn(rid.page_id, delete_lsn)?;
+                }
+                if insert_lsn > 0 {
+                    tbl.heap.set_page_lsn(new_rid.page_id, insert_lsn)?;
+                }
+            } else {
+                wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Update,
+                    table,
+                    rid.page_id,
+                    rid.slot_index,
+                    wal_encode_scratch,
+                )?;
+                let lsn = wal.last_appended_lsn();
+                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                if new_rid != rid {
+                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                }
+                if lsn > 0 {
+                    tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+                }
+            }
+            updated += 1;
+        }
+        if !wal_off && autocommit && updated > 0 {
+            pending_autocommit_tx_ids.push(tx_id);
+        }
+        Ok((updated, unhandled))
     }
 
     pub fn scan(

@@ -2,6 +2,7 @@
 //! the byte layouts `Catalog` logs and replays for data mutations.
 
 use super::*;
+use crate::row::encode_row_into_with_layout;
 
 #[cfg(test)]
 pub(super) fn encode_wal_payload(table: &str, rid: RowId, row_bytes: &[u8]) -> Vec<u8> {
@@ -98,25 +99,30 @@ pub(super) fn write_overflow_chain_logged(
     ))
 }
 
-/// Spill-aware encode for the WAL path. If the row fits inline, returns its v1
-/// bytes untouched. Otherwise writes each spilled value's chain (with WAL
-/// logging under `tx_id`) and returns the v2 stub-row bytes to be inserted and
-/// logged in the row's Insert/Update record.
-pub(super) fn encode_row_with_spill_logged(
+/// Spill-aware encode for the WAL path into a caller-owned reusable scratch
+/// buffer `out`. If the row fits inline (v1), encodes directly via the table's
+/// cached `RowLayout` with zero extra allocations. Otherwise writes each
+/// spilled value's chain (with WAL logging under `tx_id`) and encodes the v2
+/// stub row into `out`.
+pub(super) fn encode_row_with_spill_logged_into(
     tbl: &mut Table,
     wal: &mut Wal,
     tx_id: u64,
     values: &Row,
-) -> io::Result<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
     // Size the v1 encoding WITHOUT encoding it (a >64KB value would panic the
     // debug-mode v1 encoder). Only actually encode v1 when the row fits inline.
     let v1_len = crate::row::v1_encoded_len(tbl.row_layout(), values);
+    if v1_len <= crate::page::MAX_ROW_DATA_SIZE {
+        encode_row_into_with_layout(&tbl.schema, tbl.row_layout(), values, out);
+        return Ok(());
+    }
     let is_indexed = tbl.indexed_col_mask();
     let chosen = plan_spill(tbl.row_layout(), values, v1_len, &is_indexed);
     if chosen.is_empty() {
-        let mut v1 = Vec::new();
-        encode_row_into(&tbl.schema, values, &mut v1);
-        return Ok(v1);
+        encode_row_into_with_layout(&tbl.schema, tbl.row_layout(), values, out);
+        return Ok(());
     }
     let table_name = tbl.schema.table_name.clone();
     let n_var = tbl.row_layout().n_var();
@@ -126,18 +132,17 @@ pub(super) fn encode_row_with_spill_logged(
             .row_layout()
             .var_index(col_idx)
             .expect("plan_spill only returns var columns");
-        let bytes: Vec<u8> = match &values[col_idx] {
-            Value::Str(s) => s.as_bytes().to_vec(),
-            Value::Bytes(b) => b.to_vec(),
-            Value::Json(b) => b.to_vec(),
+        let bytes: &[u8] = match &values[col_idx] {
+            Value::Str(s) => s.as_bytes(),
+            Value::Bytes(b) => b.as_slice(),
+            Value::Json(b) => b.as_ref(),
             _ => continue,
         };
-        let stub = write_overflow_chain_logged(&mut tbl.heap, wal, &table_name, tx_id, &bytes)?;
+        let stub = write_overflow_chain_logged(&mut tbl.heap, wal, &table_name, tx_id, bytes)?;
         spilled[var_idx] = Some(stub);
     }
-    let mut out = Vec::new();
-    encode_row_v2_into(&tbl.schema, tbl.row_layout(), values, &spilled, &mut out);
-    Ok(out)
+    encode_row_v2_into(&tbl.schema, tbl.row_layout(), values, &spilled, out);
+    Ok(())
 }
 
 /// `OverflowWrite` payload: `table_len u16 | table | page_id u32 |

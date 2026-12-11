@@ -594,6 +594,12 @@ pub struct Engine {
     forced_generic_sites: std::sync::Mutex<Vec<&'static str>>,
 }
 
+/// Maximum query text size eligible for plan caching. Queries larger than this
+/// (such as multi-hundred/thousand-row bulk inserts) are unlikely to repeat
+/// with the exact same literal count and would pay double lexing plus multi-MB
+/// plan clones on every miss.
+const MAX_CACHEABLE_QUERY_BYTES: usize = 16 * 1024;
+
 impl Engine {
     /// Open or create a PowDB engine rooted at `data_dir`.
     ///
@@ -782,7 +788,7 @@ impl Engine {
     /// `tests/cross_type_index_parity.rs` fails the build if a second call to
     /// the planner appears anywhere under `src/executor/`.
     fn plan_and_lower(&self, stmt: Statement) -> Result<LoweredPlan, QueryError> {
-        Ok(self.plan_and_lower_cacheable(stmt)?.1)
+        Ok(self.plan_and_lower_cacheable_opt(stmt, false)?.1)
     }
 
     /// [`Engine::plan_and_lower`] for the callers that also need the raw plan,
@@ -793,18 +799,41 @@ impl Engine {
         &self,
         stmt: Statement,
     ) -> Result<(PlanNode, LoweredPlan), QueryError> {
+        let (raw, lowered) = self.plan_and_lower_cacheable_opt(stmt, true)?;
+        Ok((raw.expect("retain_raw=true returns raw plan"), lowered))
+    }
+
+    fn plan_and_lower_cacheable_opt(
+        &self,
+        stmt: Statement,
+        retain_raw: bool,
+    ) -> Result<(Option<PlanNode>, LoweredPlan), QueryError> {
         let plan =
             crate::planner::plan_statement(stmt).map_err(|e| QueryError::Parse(e.to_string()))?;
-        let lowered = self.lower(&plan)?;
-        Ok((plan, lowered))
+        if retain_raw {
+            let lowered = self.lower(&plan)?;
+            Ok((Some(plan), lowered))
+        } else {
+            let lowered = LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())?;
+            Ok((None, lowered))
+        }
     }
 
     /// [`Engine::plan_and_lower_cacheable`] from PowQL text. The only call to
     /// `planner::plan` under `src/executor/`, for the same reason.
-    fn plan_text_and_lower(&self, input: &str) -> Result<(PlanNode, LoweredPlan), QueryError> {
+    fn plan_text_and_lower(
+        &self,
+        input: &str,
+        retain_raw: bool,
+    ) -> Result<(Option<PlanNode>, LoweredPlan), QueryError> {
         let plan = planner::plan(input).map_err(|e| QueryError::Parse(e.to_string()))?;
-        let lowered = self.lower(&plan)?;
-        Ok((plan, lowered))
+        if retain_raw {
+            let lowered = self.lower(&plan)?;
+            Ok((Some(plan), lowered))
+        } else {
+            let lowered = LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())?;
+            Ok((None, lowered))
+        }
     }
 
     /// Lower a plan that came from somewhere other than the planner: the plan
@@ -813,6 +842,10 @@ impl Engine {
     /// already is a no-op.
     fn lower(&self, plan: &PlanNode) -> Result<LoweredPlan, QueryError> {
         LoweredPlan::of(&self.catalog, plan, self.query_memory_limit())
+    }
+
+    fn lower_owned(&self, plan: PlanNode) -> Result<LoweredPlan, QueryError> {
+        LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())
     }
 
     /// Test-only: the EXPLAIN text of `query`'s plan after `passes` rounds of
@@ -828,7 +861,7 @@ impl Engine {
     /// Only available with the `testing` feature.
     #[cfg(feature = "testing")]
     pub fn lowered_plan_text(&self, query: &str, passes: usize) -> Result<String, QueryError> {
-        let (_, mut plan) = self.plan_text_and_lower(query)?;
+        let (_, mut plan) = self.plan_text_and_lower(query, false)?;
         for _ in 1..passes.max(1) {
             plan = self.lower(plan.node())?;
         }
@@ -1307,31 +1340,39 @@ impl Engine {
         crate::cancel::check()?;
         // Hot path: tracing disabled. Zero syscalls, zero formatting.
         if !tracing::enabled!(Level::INFO) {
-            // D9: try the plan cache first. Canonicalisation lexes the
-            // query once; on a hit we skip the parser and planner entirely.
-            if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
-                let cached = self
-                    .plan_cache
-                    .lock()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .get_with_substitution(hash, &canonical, &literals);
-                if let Some(plan) = cached {
-                    let plan = self.lower(&plan)?;
+            if input.len() <= MAX_CACHEABLE_QUERY_BYTES {
+                // D9: try the plan cache first. Canonicalisation lexes the
+                // query once; on a hit we skip the parser and planner entirely.
+                if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
+                    let cached = self
+                        .plan_cache
+                        .lock()
+                        .map_err(|e| {
+                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                        })?
+                        .get_with_substitution(hash, &canonical, &literals);
+                    if let Some(plan) = cached {
+                        let plan = self.lower_owned(plan)?;
+                        let result = self.execute_lowered(&plan);
+                        return result;
+                    }
+                    // Miss — plan, insert, execute.
+                    let (raw, plan) = self.plan_text_and_lower(input, true)?;
+                    if let Some(raw) = raw {
+                        self.plan_cache
+                            .lock()
+                            .map_err(|e| {
+                                QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                            })?
+                            .insert(hash, canonical, raw, literals.len());
+                    }
                     let result = self.execute_lowered(&plan);
                     return result;
                 }
-                // Miss — plan, insert, execute.
-                let (raw, plan) = self.plan_text_and_lower(input)?;
-                self.plan_cache
-                    .lock()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .insert(hash, canonical, raw, literals.len());
-                let result = self.execute_lowered(&plan);
-                return result;
             }
-            // Lex error — fall through to the planner so the caller gets a
-            // consistent error shape.
-            let (_, plan) = self.plan_text_and_lower(input)?;
+            // Oversized query or lex error — plan directly without caching or
+            // cloning the raw AST.
+            let (_, plan) = self.plan_text_and_lower(input, false)?;
             let result = self.execute_lowered(&plan);
             return result;
         }
@@ -1343,7 +1384,7 @@ impl Engine {
         // the caller's point of view (lowering is not optional, an unlowered
         // plan answers differently), and keeping them one call is what keeps
         // the planner reachable from a single place.
-        let (_, plan) = self.plan_text_and_lower(input).inspect_err(|err| {
+        let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
             error!(query = %input, error = %err, "query plan failed");
         })?;
         let plan_us = plan_start.elapsed().as_micros();

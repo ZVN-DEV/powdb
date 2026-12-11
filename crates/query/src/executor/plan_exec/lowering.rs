@@ -1050,6 +1050,19 @@ impl LoweredPlan {
         )))
     }
 
+    /// Owned counterpart to [`Self::of`]. Avoids deep-cloning `PlanNode::Insert`
+    /// (which contains no scan subtrees or predicate literals to rewrite).
+    pub(crate) fn from_owned(
+        catalog: &Catalog,
+        plan: PlanNode,
+        query_memory_limit: usize,
+    ) -> Result<Self, QueryError> {
+        if matches!(plan, PlanNode::Insert { .. }) {
+            return Ok(LoweredPlan(plan));
+        }
+        Self::of(catalog, &plan, query_memory_limit)
+    }
+
     /// The lowered tree, for dispatch.
     pub(crate) fn node(&self) -> &PlanNode {
         &self.0

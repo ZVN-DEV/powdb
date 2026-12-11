@@ -704,52 +704,76 @@ impl Table {
         Ok(Some(keys))
     }
 
-    pub(crate) fn preflight_update(&self, rid: RowId, values: &Row) -> io::Result<()> {
-        let old_row = if self.indexed_cols.iter().any(|index| index.unique) {
+    pub(crate) fn preflight_update_hinted(
+        &self,
+        rid: RowId,
+        values: &Row,
+        changed_col_indices: Option<&[usize]>,
+    ) -> io::Result<()> {
+        let checks_unique_col = self.indexed_cols.iter().any(|index| {
+            index.unique
+                && changed_col_indices.is_none_or(|changed| changed.contains(&index.col_idx))
+        });
+        let checks_unique_expr = self.expression_indexes.iter().any(|index| {
+            index.meta.unique
+                && changed_col_indices.is_none_or(|changed| changed.contains(&index.root_col_idx))
+        });
+        if !checks_unique_col && !checks_unique_expr {
+            return Ok(());
+        }
+
+        let old_row = if checks_unique_col {
             self.get(rid)?
         } else {
             None
         };
-        for entry in self.indexed_cols.iter().filter(|index| index.unique) {
-            let new_value = &values[entry.col_idx];
-            if new_value.is_empty()
-                || old_row
-                    .as_ref()
-                    .is_some_and(|old| old[entry.col_idx] == *new_value)
-            {
-                continue;
-            }
-            if entry
-                .btree
-                .lookup(new_value)
-                .is_some_and(|existing| existing != rid)
-            {
-                return Err(unique_column_error(
-                    &self.schema.table_name,
-                    &entry.col_name,
-                ));
+        if checks_unique_col {
+            for entry in self.indexed_cols.iter().filter(|index| {
+                index.unique
+                    && changed_col_indices.is_none_or(|changed| changed.contains(&index.col_idx))
+            }) {
+                let new_value = &values[entry.col_idx];
+                if new_value.is_empty()
+                    || old_row
+                        .as_ref()
+                        .is_some_and(|old| old[entry.col_idx] == *new_value)
+                {
+                    continue;
+                }
+                if entry
+                    .btree
+                    .lookup(new_value)
+                    .is_some_and(|existing| existing != rid)
+                {
+                    return Err(unique_column_error(
+                        &self.schema.table_name,
+                        &entry.col_name,
+                    ));
+                }
             }
         }
 
-        let new_keys = self.expression_keys(values)?;
-        let old_keys = self.expression_keys_at(rid)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "row not found for index update")
-        })?;
-        for ((index, old_key), new_key) in
-            self.expression_indexes.iter().zip(old_keys).zip(new_keys)
-        {
-            if !index.meta.unique || new_key.is_empty() || old_key == new_key {
-                continue;
-            }
-            if index
-                .btree
-                .lookup(&new_key)
-                .is_some_and(|existing| existing != rid)
+        if checks_unique_expr {
+            let new_keys = self.expression_keys(values)?;
+            let old_keys = self.expression_keys_at(rid)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "row not found for index update")
+            })?;
+            for ((index, old_key), new_key) in
+                self.expression_indexes.iter().zip(old_keys).zip(new_keys)
             {
-                return Err(expression_unique_error(
-                    &self.schema.table_name,
-                    &index.meta.canonical_text,
-                ));
+                if !index.meta.unique || new_key.is_empty() || old_key == new_key {
+                    continue;
+                }
+                if index
+                    .btree
+                    .lookup(&new_key)
+                    .is_some_and(|existing| existing != rid)
+                {
+                    return Err(expression_unique_error(
+                        &self.schema.table_name,
+                        &index.meta.canonical_text,
+                    ));
+                }
             }
         }
         Ok(())
@@ -1376,16 +1400,17 @@ impl Table {
         ))
     }
 
-    /// Insert a row whose bytes were encoded by the caller (used by the
-    /// overflow spill path, which builds a v2 stub row and writes the
-    /// out-of-line chains before calling here). Index maintenance still uses
-    /// the LOGICAL `values` — extraction happens on the full value before
-    /// spill, so indexes never see a stub.
-    pub(crate) fn insert_encoded(&mut self, values: &Row, encoded: &[u8]) -> io::Result<RowId> {
-        let expression_keys = self.preflight_insert(values)?;
+    /// Insert a row whose bytes were encoded by the caller and whose unique
+    /// constraints were already verified via [`Self::preflight_insert`].
+    pub(crate) fn insert_encoded_checked(
+        &mut self,
+        values: &Row,
+        encoded: &[u8],
+        expression_keys: Option<&[Value]>,
+    ) -> io::Result<RowId> {
         let rid = self.heap.insert(encoded)?;
         self.maintain_indexes_on_insert(values, rid);
-        if let Some(expression_keys) = expression_keys.as_deref() {
+        if let Some(expression_keys) = expression_keys {
             self.maintain_expression_indexes_on_insert(expression_keys, rid);
         }
         Ok(rid)
@@ -1412,7 +1437,7 @@ impl Table {
                 }
                 entry.btree.insert(val.clone(), rid);
             } else {
-                entry.btree.insert_non_unique(val.clone(), rid);
+                entry.btree.insert_non_unique_ref(val, rid);
             }
         }
     }
@@ -1860,24 +1885,9 @@ impl Table {
             return Ok(rids.len() as u64);
         }
 
-        // All indexed cols must be int AND unique for the batch btree
-        // path to apply. Non-unique indexes use composite keys, so the
-        // `delete_many_int` primitive (which searches by raw i64) won't
-        // find them.
-        let all_int_unique = self.indexed_cols.iter().all(|c| c.is_int && c.unique);
-        if !all_int_unique {
-            // Mixed index types — defer to the generic per-row path.
-            let mut count = 0u64;
-            for &rid in rids {
-                self.delete(rid)?;
-                count += 1;
-            }
-            return Ok(count);
-        }
-
-        // Split the borrow so the closure can capture `schema`/`layout`/
-        // `indexed_cols` while `heap` is borrowed mutably by
-        // `delete_with_hook`.
+        // Batch-compact every index independently: unique int indexes use
+        // `delete_many_int`, while unique non-int and non-unique composite
+        // indexes use `delete_many_sorted`.
         let Table {
             heap,
             schema,
@@ -1886,17 +1896,48 @@ impl Table {
             ..
         } = self;
 
-        let n_indexed = indexed_cols.len();
-        let mut keys_per_index: Vec<Vec<i64>> = (0..n_indexed)
-            .map(|_| Vec::with_capacity(rids.len()))
+        enum IndexDeleteBatch {
+            UniqueInt(Vec<i64>),
+            SortedKeys(Vec<Value>),
+        }
+
+        let mut batches: Vec<IndexDeleteBatch> = indexed_cols
+            .iter()
+            .map(|entry| {
+                if entry.is_int && entry.unique {
+                    IndexDeleteBatch::UniqueInt(Vec::with_capacity(rids.len()))
+                } else {
+                    IndexDeleteBatch::SortedKeys(Vec::with_capacity(rids.len()))
+                }
+            })
             .collect();
+        let mut deferred: Vec<(usize, crate::row::OverflowStub, RowId)> = Vec::new();
 
         let mut count = 0u64;
         for &rid in rids {
             let found = heap.delete_with_hook(rid, |data| {
                 for (slot_i, entry) in indexed_cols.iter().enumerate() {
-                    if let Value::Int(i) = decode_column(schema, layout, data, entry.col_idx) {
-                        keys_per_index[slot_i].push(i);
+                    if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx) {
+                        deferred.push((slot_i, stub, rid));
+                        continue;
+                    }
+                    let v = decode_column(schema, layout, data, entry.col_idx);
+                    if v.is_empty() {
+                        continue;
+                    }
+                    match &mut batches[slot_i] {
+                        IndexDeleteBatch::UniqueInt(keys) => {
+                            if let Value::Int(i) = v {
+                                keys.push(i);
+                            }
+                        }
+                        IndexDeleteBatch::SortedKeys(keys) => {
+                            if entry.unique {
+                                keys.push(v);
+                            } else {
+                                keys.push(BTree::make_composite_key(&v, rid));
+                            }
+                        }
                     }
                 }
             })?;
@@ -1905,19 +1946,49 @@ impl Table {
             }
         }
 
-        // Batch-compact each btree in a single leaf-chain walk. Mission C
-        // Phase 17: btrees now live inline in indexed_cols, so this is a
-        // direct `iter_mut()` over the same slice the hook above borrowed
-        // immutably — no HashMap probe required.
-        for (slot_i, entry) in indexed_cols.iter_mut().enumerate() {
-            let keys = &mut keys_per_index[slot_i];
-            keys.sort_unstable();
-            entry.btree.delete_many_int(keys);
+        for (slot_i, stub, rid) in deferred {
+            let bytes = heap.read_overflow_value(&stub).map_err(io::Error::from)?;
+            let entry = &indexed_cols[slot_i];
+            let v = match schema.columns[entry.col_idx].type_id {
+                TypeId::Str => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
+                TypeId::Bytes => Value::Bytes(bytes),
+                TypeId::Json => Value::Json(bytes.into()),
+                _ => continue,
+            };
+            if let IndexDeleteBatch::SortedKeys(keys) = &mut batches[slot_i] {
+                if entry.unique {
+                    keys.push(v);
+                } else {
+                    keys.push(BTree::make_composite_key(&v, rid));
+                }
+            }
         }
 
-        // Blocker B3: indexes are now dirty in memory; `delete_many_int`
-        // already flipped the dirty flag on each mutated btree above.
-        // Checkpoint batches the persist.
+        const BATCH_DELETE_THRESHOLD: usize = 16;
+        for (slot_i, entry) in indexed_cols.iter_mut().enumerate() {
+            match &mut batches[slot_i] {
+                IndexDeleteBatch::UniqueInt(keys) => {
+                    if keys.len() <= BATCH_DELETE_THRESHOLD {
+                        for &k in keys.iter() {
+                            entry.btree.delete_int(k);
+                        }
+                    } else {
+                        keys.sort_unstable();
+                        entry.btree.delete_many_int(keys);
+                    }
+                }
+                IndexDeleteBatch::SortedKeys(keys) => {
+                    if keys.len() <= BATCH_DELETE_THRESHOLD {
+                        for k in keys.iter() {
+                            entry.btree.delete(k);
+                        }
+                    } else {
+                        keys.sort_unstable();
+                        entry.btree.delete_many_sorted(keys);
+                    }
+                }
+            }
+        }
 
         Ok(count)
     }
@@ -1995,40 +2066,21 @@ impl Table {
             ..
         } = self;
 
-        let n_indexed = indexed_cols.len();
-        let all_int_unique = indexed_cols.iter().all(|c| c.is_int && c.unique);
-
-        if all_int_unique {
-            let mut keys_per_index: Vec<Vec<i64>> =
-                (0..n_indexed).map(|_| Vec::with_capacity(1024)).collect();
-
-            let count = heap.scan_delete_matching(pred, |rid, data| {
-                for (slot_i, entry) in indexed_cols.iter().enumerate() {
-                    if let Value::Int(i) = decode_column(schema, layout, data, entry.col_idx) {
-                        keys_per_index[slot_i].push(i);
-                    }
-                }
-                user_hook(rid, data);
-            })?;
-
-            // Mission C Phase 17: btrees live inline in indexed_cols,
-            // so this direct iter_mut replaces the old HashMap probe.
-            for (slot_i, entry) in indexed_cols.iter_mut().enumerate() {
-                let keys = &mut keys_per_index[slot_i];
-                keys.sort_unstable();
-                entry.btree.delete_many_int(keys);
-            }
-            // Blocker B3: dirty flags are already set by the
-            // per-btree `delete_many_int` call above; checkpoint
-            // handles the persist.
-            return Ok(count);
+        enum IndexDeleteBatch {
+            UniqueInt(Vec<i64>),
+            SortedKeys(Vec<Value>),
         }
 
-        // Mixed / non-int / non-unique secondary indexes: single heap
-        // pass, per-key btree deletes at the end. We collect (value, rid)
-        // pairs so non-unique indexes can delete the correct composite key.
-        let mut entries_per_index: Vec<Vec<(Value, RowId)>> =
-            (0..n_indexed).map(|_| Vec::with_capacity(256)).collect();
+        let mut batches: Vec<IndexDeleteBatch> = indexed_cols
+            .iter()
+            .map(|entry| {
+                if entry.is_int && entry.unique {
+                    IndexDeleteBatch::UniqueInt(Vec::with_capacity(1024))
+                } else {
+                    IndexDeleteBatch::SortedKeys(Vec::with_capacity(1024))
+                }
+            })
+            .collect();
         // Spilled indexed columns (v2 rows) can't be decoded inline — collect
         // their stubs and reassemble after the scan releases the heap borrow
         // (P2: a v1-only decode_column would yield Empty ⇒ dangling entry).
@@ -2041,8 +2093,22 @@ impl Table {
                     continue;
                 }
                 let v = decode_column(schema, layout, data, entry.col_idx);
-                if !v.is_empty() {
-                    entries_per_index[slot_i].push((v, rid));
+                if v.is_empty() {
+                    continue;
+                }
+                match &mut batches[slot_i] {
+                    IndexDeleteBatch::UniqueInt(keys) => {
+                        if let Value::Int(i) = v {
+                            keys.push(i);
+                        }
+                    }
+                    IndexDeleteBatch::SortedKeys(keys) => {
+                        if entry.unique {
+                            keys.push(v);
+                        } else {
+                            keys.push(BTree::make_composite_key(&v, rid));
+                        }
+                    }
                 }
             }
             user_hook(rid, data);
@@ -2053,26 +2119,47 @@ impl Table {
         // scan clears slots only, not chains).
         for (slot_i, stub, rid) in deferred {
             let bytes = heap.read_overflow_value(&stub).map_err(io::Error::from)?;
-            let v = match schema.columns[indexed_cols[slot_i].col_idx].type_id {
+            let entry = &indexed_cols[slot_i];
+            let v = match schema.columns[entry.col_idx].type_id {
                 TypeId::Str => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
                 TypeId::Bytes => Value::Bytes(bytes),
                 TypeId::Json => Value::Json(bytes.into()),
                 _ => continue,
             };
-            entries_per_index[slot_i].push((v, rid));
-        }
-
-        for (slot_i, entry) in indexed_cols.iter_mut().enumerate() {
-            for (v, rid) in &entries_per_index[slot_i] {
+            if let IndexDeleteBatch::SortedKeys(keys) = &mut batches[slot_i] {
                 if entry.unique {
-                    entry.btree.delete(v);
+                    keys.push(v);
                 } else {
-                    entry.btree.delete_non_unique(v, *rid);
+                    keys.push(BTree::make_composite_key(&v, rid));
                 }
             }
         }
-        // Blocker B3: btree dirty flags are set by `delete`; checkpoint
-        // flushes later.
+
+        const BATCH_DELETE_THRESHOLD: usize = 16;
+        for (slot_i, entry) in indexed_cols.iter_mut().enumerate() {
+            match &mut batches[slot_i] {
+                IndexDeleteBatch::UniqueInt(keys) => {
+                    if keys.len() <= BATCH_DELETE_THRESHOLD {
+                        for &k in keys.iter() {
+                            entry.btree.delete_int(k);
+                        }
+                    } else {
+                        keys.sort_unstable();
+                        entry.btree.delete_many_int(keys);
+                    }
+                }
+                IndexDeleteBatch::SortedKeys(keys) => {
+                    if keys.len() <= BATCH_DELETE_THRESHOLD {
+                        for k in keys.iter() {
+                            entry.btree.delete(k);
+                        }
+                    } else {
+                        keys.sort_unstable();
+                        entry.btree.delete_many_sorted(keys);
+                    }
+                }
+            }
+        }
         Ok(count)
     }
 
@@ -2139,7 +2226,7 @@ impl Table {
         values: &Row,
         changed_col_indices: Option<&[usize]>,
     ) -> io::Result<RowId> {
-        self.preflight_update(rid, values)?;
+        self.preflight_update_hinted(rid, values, changed_col_indices)?;
         // Size the new row first: if it exceeds the inline cap, an overflow
         // transition takes delete+insert of a v2 stub row (self-contained,
         // no WAL — the WAL path lives in `Catalog::update`). In-place patch
@@ -2162,10 +2249,10 @@ impl Table {
         result
     }
 
-    /// Update a row with caller-supplied pre-encoded bytes (used by the
-    /// catalog WAL path, which builds the v2 stub row and logs the overflow
-    /// chains itself). Index maintenance uses the logical `values`.
-    pub(crate) fn update_encoded(
+    /// Update a row with caller-supplied pre-encoded bytes whose unique
+    /// constraints have already been checked via [`Self::preflight_update_hinted`].
+    /// Index maintenance uses the logical `values`.
+    pub(crate) fn update_encoded_checked(
         &mut self,
         rid: RowId,
         values: &Row,
@@ -2175,9 +2262,44 @@ impl Table {
         self.apply_update(rid, values, encoded, changed_col_indices)
     }
 
-    /// Shared core of the update paths: unique pre-check, heap update with the
-    /// already-encoded bytes, and secondary-index maintenance from the logical
-    /// `values`.
+    /// Repoint every column index entry for an inline (v1/v0) row that
+    /// relocated from `old_rid` to `new_rid` without changing any indexed
+    /// column, decoding only the indexed columns from `raw_row_bytes`.
+    pub(crate) fn repoint_indexes_from_raw(
+        &mut self,
+        old_rid: RowId,
+        new_rid: RowId,
+        raw_row_bytes: &[u8],
+    ) {
+        if old_rid == new_rid || self.indexed_cols.is_empty() {
+            return;
+        }
+        debug_assert!(self.expression_indexes.is_empty());
+        let schema = &self.schema;
+        let layout = &self.row_layout;
+        for entry in self.indexed_cols.iter_mut() {
+            let val = decode_column(schema, layout, raw_row_bytes, entry.col_idx);
+            if val.is_empty() {
+                continue;
+            }
+            if entry.unique {
+                if entry.is_int {
+                    if let Value::Int(i) = val {
+                        entry.btree.insert_int(i, new_rid);
+                        continue;
+                    }
+                }
+                entry.btree.insert(val, new_rid);
+            } else {
+                entry.btree.delete_non_unique(&val, old_rid);
+                entry.btree.insert_non_unique_ref(&val, new_rid);
+            }
+        }
+    }
+
+    /// Shared core of the update paths: assumes unique pre-check already ran,
+    /// performs the heap update with the already-encoded bytes, and updates
+    /// secondary indexes from the logical `values`.
     fn apply_update(
         &mut self,
         rid: RowId,
@@ -2185,7 +2307,6 @@ impl Table {
         encoded: &[u8],
         changed_col_indices: Option<&[usize]>,
     ) -> io::Result<RowId> {
-        self.preflight_update(rid, values)?;
         let old_expression_keys = self.expression_keys_at(rid)?.ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "row not found for index update")
         })?;
@@ -2221,11 +2342,18 @@ impl Table {
                     continue;
                 }
                 if entry.unique {
-                    entry.btree.delete(val);
+                    // Unique key value did not change: `insert` overwrites the
+                    // stored RowId in place in a single tree descent.
+                    if entry.is_int {
+                        if let Value::Int(i) = val {
+                            entry.btree.insert_int(*i, new_rid);
+                            continue;
+                        }
+                    }
                     entry.btree.insert(val.clone(), new_rid);
                 } else {
                     entry.btree.delete_non_unique(val, rid);
-                    entry.btree.insert_non_unique(val.clone(), new_rid);
+                    entry.btree.insert_non_unique_ref(val, new_rid);
                 }
             }
         }
@@ -2243,11 +2371,35 @@ impl Table {
                         if old_val == new_val && new_rid == rid {
                             continue;
                         }
+                        if old_val == new_val && !new_val.is_empty() {
+                            if entry.is_int {
+                                if let Value::Int(i) = new_val {
+                                    entry.btree.insert_int(*i, new_rid);
+                                    continue;
+                                }
+                            }
+                            entry.btree.insert(new_val.clone(), new_rid);
+                            continue;
+                        }
                         if !old_val.is_empty() {
-                            entry.btree.delete(old_val);
+                            if entry.is_int {
+                                if let Value::Int(i) = old_val {
+                                    entry.btree.delete_int(*i);
+                                } else {
+                                    entry.btree.delete(old_val);
+                                }
+                            } else {
+                                entry.btree.delete(old_val);
+                            }
                         }
                     }
                     if !new_val.is_empty() {
+                        if entry.is_int {
+                            if let Value::Int(i) = new_val {
+                                entry.btree.insert_int(*i, new_rid);
+                                continue;
+                            }
+                        }
                         entry.btree.insert(new_val.clone(), new_rid);
                     }
                 } else {
@@ -2261,7 +2413,7 @@ impl Table {
                         }
                     }
                     if !new_val.is_empty() {
-                        entry.btree.insert_non_unique(new_val.clone(), new_rid);
+                        entry.btree.insert_non_unique_ref(new_val, new_rid);
                     }
                 }
             }
@@ -2334,6 +2486,24 @@ impl Table {
         let layout = &self.row_layout;
         self.heap.patch_row_shrink(rid, |bytes| {
             patch_var_column_in_place(bytes, layout, col_idx, new_value)
+        })
+    }
+
+    /// Patch a single var-length column from `rid`'s raw bytes into `out`
+    /// without decoding the row. Returns `Ok(None)` if the row is missing,
+    /// `Ok(Some(None))` if the row is v2 or exceeds inline bounds, or
+    /// `Ok(Some(Some(())))` when `out` holds the patched row bytes.
+    #[inline]
+    pub(crate) fn patch_var_col_raw_into(
+        &mut self,
+        rid: RowId,
+        col_idx: usize,
+        new_value: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> io::Result<Option<Option<()>>> {
+        let layout = &self.row_layout;
+        self.heap.with_row_bytes(rid, |old_bytes| {
+            crate::row::patch_var_column_into(old_bytes, layout, col_idx, new_value, out)
         })
     }
 

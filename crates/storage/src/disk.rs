@@ -204,7 +204,11 @@ impl DiskManager {
     /// so the read is one `pages.len() * PAGE_SIZE` byte buffer which is
     /// already split into pages. A short read is `UnexpectedEof`, from the
     /// same helper `read_page` uses.
-    fn read_contiguous_into(&self, start_id: u32, pages: &mut [[u8; PAGE_SIZE]]) -> io::Result<()> {
+    pub(crate) fn read_contiguous_into(
+        &self,
+        start_id: u32,
+        pages: &mut [[u8; PAGE_SIZE]],
+    ) -> io::Result<()> {
         let offset = start_id as u64 * PAGE_SIZE as u64;
         read_exact_at(&self.file, pages.as_flattened_mut(), offset)
     }
