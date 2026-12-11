@@ -26,10 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Indexed point lookups (`IndexScan` and plain-field `Project(IndexScan)`) now
   use a zero-allocation ASCII canonicalizer, generation-guarded
   `PointIndexFast` cache metadata (including plan-cache lookup before parsing
-  on read-only hits), single-pass plan validation, zero-copy single-pass inline
-  row decoding, and a bounded sharded CRC-verified clean-page read cache
-  (`CleanPageCache`, 128 MiB catalog default, lazily allocated and invalidated
-  lock-free on writes, `discard_dirty`, and rollbacks).
+  on read-only hits), single-pass plan validation, and zero-copy single-pass
+  inline row decoding.
 
 ### Added
 
