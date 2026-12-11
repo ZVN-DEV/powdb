@@ -16,7 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log, so recovery moved the row to a new slot, where it could collide with
   another row and be dropped. Recovery now writes every row back to the exact
   slot the log names, compacting the page first when it needs room, and an
-  insert no longer compacts a page the row will not fit on anyway. When the
+  insert no longer compacts a page the row will not fit on anyway. Bulk
+  deletes, bulk updates and in-place updates now mark every page they change
+  with their place in the log, as inserts already did, so recovery never
+  redoes an older version of a row onto a page that already holds newer
+  ones. Pages written by earlier releases can still be in that state:
+  recovery skips an older version that a later logged change replaces, and
+  applies a row's last version once the rest of the log has run. When the
   heap and the log disagree in a way recovery cannot settle, opening the
   database (or the rollback) now fails with an error naming the table, page
   and slot instead of silently losing a row.
