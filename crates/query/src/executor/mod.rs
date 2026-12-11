@@ -2282,25 +2282,22 @@ impl Engine {
                     }
                 }
 
-                // Fast paths over Limit(Sort(...)) / Limit(Filter(...)) / Limit(SeqScan).
+                // Fast paths over Limit([Offset](Sort(...))) / Limit(Filter(...)) / Limit(SeqScan).
                 if let PlanNode::Limit {
                     input: inner,
                     count: limit_expr,
                 } = input.as_ref()
                 {
+                    if plan_exec::is_ordered_limit_input(inner) {
+                        if let Some(result) = self.try_bounded_index_page(plan)? {
+                            return Ok(result);
+                        }
+                    }
                     if let PlanNode::Sort {
                         input: sort_input,
                         keys,
                     } = inner.as_ref()
                     {
-                        if matches!(
-                            sort_input.as_ref(),
-                            PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }
-                        ) {
-                            if let Some(result) = self.try_bounded_index_page(plan)? {
-                                return Ok(result);
-                            }
-                        }
                         if keys.len() == 1 {
                             if let (Expr::Field(sort_field), Some(limit)) =
                                 (&keys[0].expr, literal_limit(limit_expr))
@@ -2484,9 +2481,7 @@ impl Engine {
             }
 
             PlanNode::Limit { input, count } => {
-                if matches!(input.as_ref(), PlanNode::Sort { input: source, .. }
-                    if matches!(source.as_ref(), PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }))
-                {
+                if plan_exec::is_ordered_limit_input(input) {
                     if let Some(result) = self.try_bounded_index_page(plan)? {
                         return Ok(result);
                     }

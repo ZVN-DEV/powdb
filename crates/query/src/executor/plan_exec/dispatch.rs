@@ -330,28 +330,23 @@ impl Engine {
                     }
                 }
 
-                // Fast path: Project(Limit(Sort(Filter(SeqScan)))) — bounded
-                // top-N heap. Decodes only the sort key + projected columns,
-                // keeps at most `limit` rows in a heap. Also handles the
-                // Project(Limit(Sort(SeqScan))) variant (no filter).
+                // Fast path: Project(Limit([Offset](Sort(...)))) — index-ordered
+                // early-stop first, then bounded top-N heap.
                 if let PlanNode::Limit {
                     input: inner,
                     count: limit_expr,
                 } = input.as_ref()
                 {
+                    if is_ordered_limit_input(inner) {
+                        if let Some(result) = self.try_bounded_index_page(plan)? {
+                            return Ok(result);
+                        }
+                    }
                     if let PlanNode::Sort {
                         input: sort_input,
                         keys,
                     } = inner.as_ref()
                     {
-                        if matches!(
-                            sort_input.as_ref(),
-                            PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }
-                        ) {
-                            if let Some(result) = self.try_bounded_index_page(plan)? {
-                                return Ok(result);
-                            }
-                        }
                         // Fast path only for single-key sorts, and only for a
                         // bound this path may act on, an unreadable count is
                         // the generic `Limit` arm's error to report.
@@ -558,9 +553,7 @@ impl Engine {
             }
 
             PlanNode::Limit { input, count } => {
-                if matches!(input.as_ref(), PlanNode::Sort { input: source, .. }
-                    if matches!(source.as_ref(), PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }))
-                {
+                if is_ordered_limit_input(input) {
                     if let Some(result) = self.try_bounded_index_page(plan)? {
                         return Ok(result);
                     }

@@ -39,6 +39,68 @@ pub(super) fn literal_limit(count: &Expr) -> Option<usize> {
     }
 }
 
+/// True when `node` is `Sort(..)` or `Offset(Sort(..))`, i.e. the child of a
+/// bounded ordered `Limit` node that may qualify for index-ordered paging or
+/// bounded top-K execution.
+#[inline]
+pub(crate) fn is_ordered_limit_input(node: &PlanNode) -> bool {
+    match node {
+        PlanNode::Sort { .. } => true,
+        PlanNode::Offset { input, .. } => matches!(input.as_ref(), PlanNode::Sort { .. }),
+        _ => false,
+    }
+}
+
+/// Collect the schema column indices referenced by a single-table scalar
+/// expression. Returns `false` if the expression uses an unknown column or a
+/// construct that must stay on the generic executor (qualified fields,
+/// subqueries, aggregates, windows, nested projections, links, or unbound
+/// parameters).
+pub(super) fn collect_simple_expr_deps(expr: &Expr, schema: &Schema, out: &mut Vec<usize>) -> bool {
+    match expr {
+        Expr::Field(name) => match schema.column_index(name) {
+            Some(idx) => {
+                out.push(idx);
+                true
+            }
+            None => false,
+        },
+        Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null => true,
+        Expr::BinaryOp(left, _, right) | Expr::Coalesce(left, right) => {
+            collect_simple_expr_deps(left, schema, out)
+                && collect_simple_expr_deps(right, schema, out)
+        }
+        Expr::UnaryOp(_, inner) | Expr::Cast(inner, _) | Expr::JsonPath { base: inner, .. } => {
+            collect_simple_expr_deps(inner, schema, out)
+        }
+        Expr::ScalarFunc(_, args) => args
+            .iter()
+            .all(|arg| collect_simple_expr_deps(arg, schema, out)),
+        Expr::InList { expr, list, .. } => {
+            collect_simple_expr_deps(expr, schema, out)
+                && list
+                    .iter()
+                    .all(|item| collect_simple_expr_deps(item, schema, out))
+        }
+        Expr::Case { whens, else_expr } => {
+            whens.iter().all(|(cond, then)| {
+                collect_simple_expr_deps(cond, schema, out)
+                    && collect_simple_expr_deps(then, schema, out)
+            }) && else_expr
+                .as_ref()
+                .is_none_or(|e| collect_simple_expr_deps(e, schema, out))
+        }
+        Expr::QualifiedField { .. }
+        | Expr::Param(_)
+        | Expr::FunctionCall(..)
+        | Expr::InSubquery { .. }
+        | Expr::ExistsSubquery { .. }
+        | Expr::Window { .. }
+        | Expr::NestedQuery(_)
+        | Expr::LinkPath { .. } => false,
+    }
+}
+
 /// Combine the two branches of a `union`.
 ///
 /// Without `all` the result is a set, and a duplicate is dropped wherever it
