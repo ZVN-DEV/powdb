@@ -19,6 +19,7 @@
 //! promises.
 
 pub mod ast;
+pub mod blocking;
 pub mod cancel;
 #[doc(hidden)]
 pub mod canonicalize;

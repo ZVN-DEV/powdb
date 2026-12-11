@@ -704,17 +704,30 @@ pub enum Message {
 impl Message {
     /// Encode message into wire format: `[type(1)][flags(1)][len(4)][payload]`
     pub fn encode(&self) -> Vec<u8> {
-        let (msg_type, payload) = match self {
+        let mut frame = Vec::new();
+        self.encode_into(&mut frame);
+        frame
+    }
+
+    /// Encode message directly into `out`, clearing any previous contents.
+    /// Avoids intermediate per-string and payload `Vec` allocations on hot
+    /// reply paths while producing wire bytes identical to [`Self::encode`].
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        // Reserve the 6-byte frame header `[type(1)][flags(1)][len(4)]`;
+        // `out[0]` and `out[2..6]` are filled in once the payload is written.
+        out.extend_from_slice(&[0u8; 6]);
+        let msg_type = match self {
             Message::Connect {
                 db_name,
                 password,
                 username,
             } => {
-                let mut buf = encode_string(db_name);
+                encode_string_into(out, db_name);
                 // Password is encoded as a length-prefixed string. Empty (len=0) means None.
                 match password {
-                    Some(p) => buf.extend_from_slice(&encode_string(p)),
-                    None => buf.extend_from_slice(&0u32.to_le_bytes()),
+                    Some(p) => encode_string_into(out, p),
+                    None => out.extend_from_slice(&0u32.to_le_bytes()),
                 }
                 // Username is appended after the password (append-only
                 // extension), and omitted entirely when absent, which is
@@ -723,9 +736,9 @@ impl Message {
                 // encoding so the Rust and TypeScript encoders agree
                 // byte-for-byte (crates/server/tests/wire_conformance.rs).
                 if let Some(u) = username {
-                    buf.extend_from_slice(&encode_string(u));
+                    encode_string_into(out, u);
                 }
-                (MSG_CONNECT, buf)
+                MSG_CONNECT
             }
             Message::ConnectWithHello {
                 db_name,
@@ -733,39 +746,58 @@ impl Message {
                 username,
                 hello,
             } => {
-                let mut buf = encode_string(db_name);
+                encode_string_into(out, db_name);
                 match password {
-                    Some(p) => buf.extend_from_slice(&encode_string(p)),
-                    None => buf.extend_from_slice(&0u32.to_le_bytes()),
+                    Some(p) => encode_string_into(out, p),
+                    None => out.extend_from_slice(&0u32.to_le_bytes()),
                 }
                 // The username field is always written here, even when absent:
                 // the hello block sits after it positionally, so it cannot be
                 // elided the way a legacy no-username frame elides it.
                 match username {
-                    Some(u) => buf.extend_from_slice(&encode_string(u)),
-                    None => buf.extend_from_slice(&0u32.to_le_bytes()),
+                    Some(u) => encode_string_into(out, u),
+                    None => out.extend_from_slice(&0u32.to_le_bytes()),
                 }
-                encode_client_hello(&mut buf, hello);
-                (MSG_CONNECT, buf)
+                encode_client_hello(out, hello);
+                MSG_CONNECT
             }
-            Message::ConnectOk { version } => (MSG_CONNECT_OK, encode_string(version)),
+            Message::ConnectOk { version } => {
+                encode_string_into(out, version);
+                MSG_CONNECT_OK
+            }
             Message::ConnectOkWithHello { version, hello } => {
-                let mut buf = encode_string(version);
-                encode_server_hello(&mut buf, hello);
-                (MSG_CONNECT_OK, buf)
+                encode_string_into(out, version);
+                encode_server_hello(out, hello);
+                MSG_CONNECT_OK
             }
-            Message::Query { query } => (MSG_QUERY, encode_string(query)),
-            Message::QuerySql { query } => (MSG_QUERY_SQL, encode_string(query)),
+            Message::Query { query } => {
+                encode_string_into(out, query);
+                MSG_QUERY
+            }
+            Message::QuerySql { query } => {
+                encode_string_into(out, query);
+                MSG_QUERY_SQL
+            }
             Message::QueryWithParams { query, params } => {
-                (MSG_QUERY_PARAMS, encode_query_with_params(query, params))
+                encode_query_with_params_into(out, query, params);
+                MSG_QUERY_PARAMS
             }
-            Message::QueryNative { query } => (MSG_QUERY_NATIVE, encode_string(query)),
-            Message::QueryWithParamsNative { query, params } => (
-                MSG_QUERY_PARAMS_NATIVE,
-                encode_query_with_params(query, params),
-            ),
-            Message::QuerySqlNative { query } => (MSG_QUERY_SQL_NATIVE, encode_string(query)),
-            Message::SyncStatus { replica_id } => (MSG_SYNC_STATUS, encode_string(replica_id)),
+            Message::QueryNative { query } => {
+                encode_string_into(out, query);
+                MSG_QUERY_NATIVE
+            }
+            Message::QueryWithParamsNative { query, params } => {
+                encode_query_with_params_into(out, query, params);
+                MSG_QUERY_PARAMS_NATIVE
+            }
+            Message::QuerySqlNative { query } => {
+                encode_string_into(out, query);
+                MSG_QUERY_SQL_NATIVE
+            }
+            Message::SyncStatus { replica_id } => {
+                encode_string_into(out, replica_id);
+                MSG_SYNC_STATUS
+            }
             Message::SyncPull {
                 replica_id,
                 since_lsn,
@@ -777,42 +809,43 @@ impl Message {
                 catalog_version,
                 segment_format_version,
             } => {
-                let mut buf = encode_string(replica_id);
-                buf.extend_from_slice(&since_lsn.to_le_bytes());
-                buf.extend_from_slice(&max_units.to_le_bytes());
-                buf.extend_from_slice(&max_bytes.to_le_bytes());
-                buf.extend_from_slice(database_id);
-                buf.extend_from_slice(&primary_generation.to_le_bytes());
-                buf.extend_from_slice(&wal_format_version.to_le_bytes());
-                buf.extend_from_slice(&catalog_version.to_le_bytes());
-                buf.extend_from_slice(&segment_format_version.to_le_bytes());
-                (MSG_SYNC_PULL, buf)
+                encode_string_into(out, replica_id);
+                out.extend_from_slice(&since_lsn.to_le_bytes());
+                out.extend_from_slice(&max_units.to_le_bytes());
+                out.extend_from_slice(&max_bytes.to_le_bytes());
+                out.extend_from_slice(database_id);
+                out.extend_from_slice(&primary_generation.to_le_bytes());
+                out.extend_from_slice(&wal_format_version.to_le_bytes());
+                out.extend_from_slice(&catalog_version.to_le_bytes());
+                out.extend_from_slice(&segment_format_version.to_le_bytes());
+                MSG_SYNC_PULL
             }
             Message::SyncAck {
                 replica_id,
                 applied_lsn,
                 remote_lsn,
             } => {
-                let mut buf = encode_string(replica_id);
-                buf.extend_from_slice(&applied_lsn.to_le_bytes());
-                buf.extend_from_slice(&remote_lsn.to_le_bytes());
-                (MSG_SYNC_ACK, buf)
+                encode_string_into(out, replica_id);
+                out.extend_from_slice(&applied_lsn.to_le_bytes());
+                out.extend_from_slice(&remote_lsn.to_le_bytes());
+                MSG_SYNC_ACK
             }
             Message::SyncStatusResult { status } => {
-                (MSG_SYNC_STATUS_RESULT, encode_sync_status(status))
+                out.extend_from_slice(&encode_sync_status(status));
+                MSG_SYNC_STATUS_RESULT
             }
             Message::SyncPullResult {
                 status,
                 units,
                 has_more,
             } => {
-                let mut buf = encode_sync_status(status);
-                buf.extend_from_slice(&(units.len() as u32).to_le_bytes());
+                out.extend_from_slice(&encode_sync_status(status));
+                out.extend_from_slice(&(units.len() as u32).to_le_bytes());
                 for unit in units {
-                    encode_retained_unit(&mut buf, unit);
+                    encode_retained_unit(out, unit);
                 }
-                buf.push(u8::from(*has_more));
-                (MSG_SYNC_PULL_RESULT, buf)
+                out.push(u8::from(*has_more));
+                MSG_SYNC_PULL_RESULT
             }
             Message::SyncAckResult {
                 previous_applied_lsn,
@@ -821,67 +854,81 @@ impl Message {
                 advanced,
                 status,
             } => {
-                let mut buf = Vec::new();
-                buf.extend_from_slice(&previous_applied_lsn.to_le_bytes());
-                buf.extend_from_slice(&applied_lsn.to_le_bytes());
-                buf.extend_from_slice(&remote_lsn.to_le_bytes());
-                buf.push(u8::from(*advanced));
-                buf.extend_from_slice(&encode_sync_status(status));
-                (MSG_SYNC_ACK_RESULT, buf)
+                out.extend_from_slice(&previous_applied_lsn.to_le_bytes());
+                out.extend_from_slice(&applied_lsn.to_le_bytes());
+                out.extend_from_slice(&remote_lsn.to_le_bytes());
+                out.push(u8::from(*advanced));
+                out.extend_from_slice(&encode_sync_status(status));
+                MSG_SYNC_ACK_RESULT
             }
             Message::ResultRows { columns, rows } => {
-                let mut buf = Vec::new();
-                buf.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+                out.extend_from_slice(&(columns.len() as u16).to_le_bytes());
                 for col in columns {
-                    buf.extend_from_slice(&encode_string(col));
+                    encode_string_into(out, col);
                 }
-                buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                 for row in rows {
                     for val in row {
-                        buf.extend_from_slice(&encode_string(val));
+                        encode_string_into(out, val);
                     }
                 }
-                (MSG_RESULT_ROWS, buf)
+                MSG_RESULT_ROWS
             }
-            Message::ResultScalar { value } => (MSG_RESULT_SCALAR, encode_string(value)),
+            Message::ResultScalar { value } => {
+                encode_string_into(out, value);
+                MSG_RESULT_SCALAR
+            }
             Message::ResultRowsNative { columns, rows } => {
-                let mut buf = Vec::new();
-                buf.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+                let mut est = 2 + 4;
                 for column in columns {
-                    buf.extend_from_slice(&encode_string(column));
+                    est += 4 + column.len();
                 }
-                buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                for row in rows {
+                    est += row.len() * 16;
+                }
+                out.reserve(est);
+                out.extend_from_slice(&(columns.len() as u16).to_le_bytes());
+                for column in columns {
+                    encode_string_into(out, column);
+                }
+                out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                 for row in rows {
                     for value in row {
-                        encode_typed_value(&mut buf, value);
+                        encode_typed_value(out, value);
                     }
                 }
-                (MSG_RESULT_ROWS_NATIVE, buf)
+                MSG_RESULT_ROWS_NATIVE
             }
             Message::ResultScalarNative { value } => {
-                let mut buf = Vec::new();
-                encode_typed_value(&mut buf, value);
-                (MSG_RESULT_SCALAR_NATIVE, buf)
+                encode_typed_value(out, value);
+                MSG_RESULT_SCALAR_NATIVE
             }
-            Message::ResultOk { affected } => (MSG_RESULT_OK, affected.to_le_bytes().to_vec()),
-            Message::ResultMessage { message } => (MSG_RESULT_MSG, encode_string(message)),
-            Message::Error { message } => (MSG_ERROR, encode_string(message)),
+            Message::ResultOk { affected } => {
+                out.extend_from_slice(&affected.to_le_bytes());
+                MSG_RESULT_OK
+            }
+            Message::ResultMessage { message } => {
+                encode_string_into(out, message);
+                MSG_RESULT_MSG
+            }
+            Message::Error { message } => {
+                encode_string_into(out, message);
+                MSG_ERROR
+            }
             Message::ErrorWithClass { message, class } => {
-                let mut buf = encode_string(message);
-                buf.push(class.as_u8());
-                (MSG_ERROR, buf)
+                encode_string_into(out, message);
+                out.push(class.as_u8());
+                MSG_ERROR
             }
-            Message::Disconnect => (MSG_DISCONNECT, Vec::new()),
-            Message::Ping => (MSG_PING, Vec::new()),
-            Message::Pong => (MSG_PONG, Vec::new()),
+            Message::Disconnect => MSG_DISCONNECT,
+            Message::Ping => MSG_PING,
+            Message::Pong => MSG_PONG,
         };
 
-        let mut frame = Vec::with_capacity(6 + payload.len());
-        frame.push(msg_type);
-        frame.push(0); // flags
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        frame
+        let payload_len = (out.len() - 6) as u32;
+        out[0] = msg_type;
+        out[1] = 0; // flags
+        out[2..6].copy_from_slice(&payload_len.to_le_bytes());
     }
 
     /// Decode message from wire format.
@@ -1362,31 +1409,30 @@ fn decode_server_hello(data: &[u8], pos: &mut usize) -> Result<ServerHello, Deco
     })
 }
 
-fn encode_query_with_params(query: &str, params: &[WireParam]) -> Vec<u8> {
-    let mut buf = encode_string(query);
-    buf.extend_from_slice(&(params.len() as u16).to_le_bytes());
+fn encode_query_with_params_into(out: &mut Vec<u8>, query: &str, params: &[WireParam]) {
+    encode_string_into(out, query);
+    out.extend_from_slice(&(params.len() as u16).to_le_bytes());
     for param in params {
         match param {
-            WireParam::Null => buf.push(0),
+            WireParam::Null => out.push(0),
             WireParam::Int(value) => {
-                buf.push(1);
-                buf.extend_from_slice(&value.to_le_bytes());
+                out.push(1);
+                out.extend_from_slice(&value.to_le_bytes());
             }
             WireParam::Float(value) => {
-                buf.push(2);
-                buf.extend_from_slice(&value.to_le_bytes());
+                out.push(2);
+                out.extend_from_slice(&value.to_le_bytes());
             }
             WireParam::Bool(value) => {
-                buf.push(3);
-                buf.push(u8::from(*value));
+                out.push(3);
+                out.push(u8::from(*value));
             }
             WireParam::Str(value) => {
-                buf.push(4);
-                buf.extend_from_slice(&encode_string(value));
+                out.push(4);
+                encode_string_into(out, value);
             }
         }
     }
-    buf
 }
 
 fn decode_query_with_params_exact(payload: &[u8]) -> Result<(String, Vec<WireParam>), DecodeError> {
@@ -1621,10 +1667,15 @@ fn decode_string_strict(data: &[u8], pos: &mut usize, label: &str) -> Result<Str
         .map_err(|error| format!("invalid UTF-8 in {label}: {error}"))
 }
 
+#[inline]
+fn encode_string_into(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
 fn encode_string(s: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(4 + s.len());
-    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-    buf.extend_from_slice(s.as_bytes());
+    encode_string_into(&mut buf, s);
     buf
 }
 

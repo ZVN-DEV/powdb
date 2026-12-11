@@ -658,3 +658,375 @@ fn test_checkpoint_then_crash_no_duplicates() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A large uncommitted explicit transaction (>64 KiB so records spill out of
+/// the WAL BufWriter to the OS file) must perform zero mid-tx fsyncs and
+/// must NOT replay any of its rows after a hard crash, while preserving prior
+/// committed rows.
+#[test]
+fn large_uncommitted_transaction_exceeding_wal_buffer_does_not_replay_on_crash() {
+    let dir = temp_dir("large_uncommitted_spill");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.insert(
+            "users",
+            &vec![Value::Int(0), Value::Str("committed".into())],
+        )
+        .unwrap();
+        cat.commit_autocommit().unwrap();
+
+        let base_fsyncs = cat.wal_fsync_count();
+        cat.begin_transaction().unwrap();
+        let pad = "p".repeat(120);
+        for i in 1..=1_500i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            cat.wal_fsync_count() - base_fsyncs,
+            0,
+            "BEGIN and uncommitted inserts must not issue fsyncs before COMMIT"
+        );
+        // Verify bytes actually spilled past the 64 KiB BufWriter to the OS file.
+        let wal_size = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+        assert!(
+            wal_size > 64 * 1024,
+            "expected uncommitted tx to spill past 64 KiB buffer, got {wal_size} bytes"
+        );
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let rows: Vec<_> = cat.scan("users").unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the pre-tx committed row may survive an uncommitted tx crash"
+        );
+        assert_eq!(rows[0].1[0], Value::Int(0));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A large explicit transaction (>64 KiB WAL bytes) must pay exactly ONE
+/// fsync on COMMIT, and every acknowledged row must survive a hard crash.
+#[test]
+fn large_transaction_commit_uses_single_fsync_and_survives_crash() {
+    let dir = temp_dir("large_tx_single_fsync");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.checkpoint().unwrap();
+
+        let base_fsyncs = cat.wal_fsync_count();
+        cat.begin_transaction().unwrap();
+        let pad = "q".repeat(120);
+        for i in 0..1_500i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        assert_eq!(cat.wal_fsync_count() - base_fsyncs, 0);
+        cat.commit_transaction().unwrap();
+        assert_eq!(
+            cat.wal_fsync_count() - base_fsyncs,
+            1,
+            "entire transaction (BEGIN + 1500 rows + COMMIT) must cost exactly 1 fsync"
+        );
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let rows: Vec<_> = cat.scan("users").unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            rows.len(),
+            1_500,
+            "all 1500 committed rows must survive crash"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Rolling back a large explicit transaction that spilled past the 64 KiB
+/// BufWriter must cleanly truncate the WAL and leave subsequent commits intact
+/// across a hard crash.
+#[test]
+fn large_transaction_rollback_truncates_spilled_wal_records() {
+    let dir = temp_dir("large_tx_rollback_spill");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.insert("users", &vec![Value::Int(1), Value::Str("before".into())])
+            .unwrap();
+        cat.commit_autocommit().unwrap();
+
+        cat.begin_transaction().unwrap();
+        let pad = "r".repeat(120);
+        for i in 10..1_510i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        cat.rollback_to_last_sync().unwrap();
+
+        cat.insert("users", &vec![Value::Int(2), Value::Str("after".into())])
+            .unwrap();
+        cat.commit_autocommit().unwrap();
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let mut ids: Vec<i64> = cat
+            .scan("users")
+            .unwrap()
+            .map(|r| match r.unwrap().1[0] {
+                Value::Int(v) => v,
+                _ => panic!("expected Int"),
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn post_like_schema() -> Schema {
+    Schema {
+        table_name: "Post".into(),
+        columns: vec![
+            ColumnDef {
+                name: "id".into(),
+                type_id: TypeId::Int,
+                required: true,
+                position: 0,
+            },
+            ColumnDef {
+                name: "user_id".into(),
+                type_id: TypeId::Str,
+                required: true,
+                position: 1,
+            },
+            ColumnDef {
+                name: "status".into(),
+                type_id: TypeId::Str,
+                required: true,
+                position: 2,
+            },
+            ColumnDef {
+                name: "score".into(),
+                type_id: TypeId::Int,
+                required: true,
+                position: 3,
+            },
+            ColumnDef {
+                name: "created_at".into(),
+                type_id: TypeId::DateTime,
+                required: true,
+                position: 4,
+            },
+        ],
+    }
+}
+
+/// Growing a non-indexed var column via `patch_var_cols_growing_logged` (both
+/// in-place and relocating across pages) must keep unique and non-unique
+/// indexes consistent and survive a hard crash with exact replay.
+#[test]
+fn growing_var_col_batch_update_repoints_indexes_and_survives_crash() {
+    let dir = temp_dir("grow_var_col_batch");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(post_like_schema()).unwrap();
+        cat.create_index_unique("Post", "id", true).unwrap();
+        cat.create_index("Post", "user_id").unwrap();
+        cat.create_index("Post", "created_at").unwrap();
+
+        let rows: Vec<Vec<Value>> = (0..600i64)
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::Str(format!("u{:02}", i % 20)),
+                    Value::Str(if i % 2 == 0 {
+                        "draft".into()
+                    } else {
+                        "active".into()
+                    }),
+                    Value::Int(i % 100),
+                    Value::DateTime(1_700_000_000_000_000 + (i % 50) * 1_000),
+                ]
+            })
+            .collect();
+        cat.insert_many("Post", &rows).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.checkpoint().unwrap();
+
+        // Collect all rids with score < 30 and grow `status` significantly to
+        // force both in-place updates and cross-page relocations.
+        let target_rids: Vec<_> = cat
+            .scan("Post")
+            .unwrap()
+            .filter_map(|r| {
+                let (rid, row) = r.unwrap();
+                matches!(row[3], Value::Int(s) if s < 30).then_some(rid)
+            })
+            .collect();
+        assert_eq!(target_rids.len(), 180);
+
+        cat.begin_statement_transaction().unwrap();
+        let (updated, unhandled) = cat
+            .patch_var_cols_growing_logged(
+                "Post",
+                &target_rids,
+                2,
+                Some(b"flagged_with_much_longer_status_text_to_force_relocation"),
+            )
+            .unwrap();
+        cat.commit_transaction().unwrap();
+        assert_eq!(updated, 180);
+        assert!(unhandled.is_empty());
+
+        // Verify all 3 indexes find the updated rows right away.
+        let tbl = cat.get_table("Post").unwrap();
+        for i in 0..600i64 {
+            let (_, row) = tbl
+                .index_lookup("id", &Value::Int(i))
+                .unwrap()
+                .expect("unique id lookup must find relocated row");
+            let want = if i % 100 < 30 {
+                "flagged_with_much_longer_status_text_to_force_relocation"
+            } else if i % 2 == 0 {
+                "draft"
+            } else {
+                "active"
+            };
+            assert_eq!(row[2], Value::Str(want.into()));
+        }
+        assert_eq!(
+            tbl.index_lookup_all("user_id", &Value::Str("u00".into()))
+                .len(),
+            30
+        );
+        assert_eq!(
+            tbl.index_lookup_all("created_at", &Value::DateTime(1_700_000_000_000_000))
+                .len(),
+            12
+        );
+
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let tbl = cat.get_table("Post").unwrap();
+        let mut flagged = 0usize;
+        for i in 0..600i64 {
+            let (_, row) = tbl
+                .index_lookup("id", &Value::Int(i))
+                .unwrap()
+                .expect("id lookup must succeed after crash recovery");
+            if i % 100 < 30 {
+                assert_eq!(
+                    row[2],
+                    Value::Str("flagged_with_much_longer_status_text_to_force_relocation".into())
+                );
+                flagged += 1;
+            }
+        }
+        assert_eq!(flagged, 180);
+        assert_eq!(
+            tbl.index_lookup_all("user_id", &Value::Str("u00".into()))
+                .len(),
+            30
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Filtered bulk delete on a table with mixed unique int + non-unique str +
+/// non-unique datetime indexes must compact every index accurately and replay
+/// cleanly across a hard crash.
+#[test]
+fn batch_delete_with_mixed_indexes_and_crash_recovery() {
+    let dir = temp_dir("batch_delete_mixed_idx");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(post_like_schema()).unwrap();
+        cat.create_index_unique("Post", "id", true).unwrap();
+        cat.create_index("Post", "user_id").unwrap();
+        cat.create_index("Post", "created_at").unwrap();
+
+        let rows: Vec<Vec<Value>> = (0..500i64)
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::Str(format!("u{:02}", i % 25)),
+                    Value::Str("active".into()),
+                    Value::Int(i % 10),
+                    Value::DateTime(1_700_000_000_000_000 + (i % 10) * 1_000),
+                ]
+            })
+            .collect();
+        cat.insert_many("Post", &rows).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.checkpoint().unwrap();
+
+        let schema = cat.schema("Post").unwrap().clone();
+        let layout = powdb_storage::row::RowLayout::new(&schema);
+        cat.begin_statement_transaction().unwrap();
+        let deleted = cat
+            .scan_delete_matching_logged("Post", |bytes| {
+                matches!(
+                    powdb_storage::row::decode_column(&schema, &layout, bytes, 3),
+                    Value::Int(s) if s >= 6
+                )
+            })
+            .unwrap();
+        cat.commit_transaction().unwrap();
+        assert_eq!(deleted, 200);
+
+        let tbl = cat.get_table("Post").unwrap();
+        assert_eq!(tbl.index("id").unwrap().stats().total_entries, 300);
+        assert_eq!(tbl.index("user_id").unwrap().stats().total_entries, 300);
+        assert_eq!(tbl.index("created_at").unwrap().stats().total_entries, 300);
+        assert_eq!(tbl.index("created_at").unwrap().stats().distinct_keys, 6);
+
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let rows: Vec<_> = cat.scan("Post").unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 300);
+        let tbl = cat.get_table("Post").unwrap();
+        assert_eq!(tbl.index("id").unwrap().stats().total_entries, 300);
+        assert_eq!(tbl.index("user_id").unwrap().stats().total_entries, 300);
+        assert_eq!(tbl.index("created_at").unwrap().stats().distinct_keys, 6);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

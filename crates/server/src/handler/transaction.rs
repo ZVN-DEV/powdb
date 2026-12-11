@@ -16,6 +16,7 @@ use super::auth::Principal;
 use super::classify::error_response;
 use super::query::dispatch_query;
 use super::wire::write_msg_with_budget;
+use super::write_batcher::WriteBatcher;
 
 /// Fixed reader-permit pool. Read-only autocommit statements take one permit;
 /// writers, sync operations, and explicit transactions take the entire pool.
@@ -51,6 +52,8 @@ pub struct TxGate {
     pub(super) reader_bypass: Arc<AtomicBool>,
     pub(super) permit_count: u32,
     pub(super) max_tx_lifetime: Option<Duration>,
+    /// Shared coalescer for contended autocommit DML writes.
+    pub(super) write_batcher: Arc<WriteBatcher>,
 }
 
 pub const DEFAULT_TX_GATE_READER_PERMITS: u32 = 1024;
@@ -94,6 +97,7 @@ fn new_tx_gate_with_permits_and_max_tx_lifetime(
         reader_bypass: Arc::new(AtomicBool::new(false)),
         permit_count,
         max_tx_lifetime,
+        write_batcher: Arc::new(WriteBatcher::new()),
     }
 }
 
@@ -135,10 +139,19 @@ impl TxGate {
     }
 
     pub(super) fn try_acquire_many_owned(
-        self,
+        &self,
         permits: u32,
     ) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        self.semaphore.try_acquire_many_owned(permits)
+        Arc::clone(&self.semaphore).try_acquire_many_owned(permits)
+    }
+
+    pub(super) async fn acquire_many_owned_ref(
+        &self,
+        permits: u32,
+    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.semaphore)
+            .acquire_many_owned(permits)
+            .await
     }
 }
 
@@ -207,7 +220,9 @@ pub(super) fn statement_admission(stmt: &powdb_query::ast::Statement) -> Admissi
     }
 }
 
-fn transaction_control(stmt: &powdb_query::ast::Statement) -> Option<TransactionControl> {
+pub(super) fn transaction_control(
+    stmt: &powdb_query::ast::Statement,
+) -> Option<TransactionControl> {
     use powdb_query::ast::Statement;
     match stmt {
         Statement::Begin => Some(TransactionControl::Begin),
@@ -391,11 +406,11 @@ pub(super) async fn acquire_autocommit_permit(
     // the permits are already available. If a reader or writer is queued, the
     // try-acquire fails and we fall back to Tokio's fair semaphore queue, so a
     // waiting writer still cannot be bypassed by later readers.
-    if let Ok(permit) = tx_gate.clone().try_acquire_many_owned(permits) {
+    if let Ok(permit) = tx_gate.try_acquire_many_owned(permits) {
         return Ok(permit);
     }
 
-    let acquire = tx_gate.clone().acquire_many_owned(permits);
+    let acquire = tx_gate.acquire_many_owned_ref(permits);
     match tokio::time::timeout(tx_wait_timeout, acquire).await {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(_)) => Err(error_response(

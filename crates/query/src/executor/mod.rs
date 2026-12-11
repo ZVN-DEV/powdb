@@ -18,7 +18,8 @@ use crate::ast::*;
 use crate::canonicalize::{canonicalize_fast, FastLiteral};
 use crate::plan::*;
 use crate::plan_cache::{
-    substitute_plan_clone, CacheLookup, PlanCache, PointIndexFast, ReadonlyCacheLookup,
+    substitute_plan_clone, CacheLookup, CachedLiteralInsert, PlanCache, PointIndexFast,
+    ReadonlyCacheLookup,
 };
 use crate::planner;
 use crate::result::{QueryError, QueryResult};
@@ -33,7 +34,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::{error, info, warn, Level};
+use tracing::{debug, error, info, warn, Level};
 
 use self::compiled::*;
 use self::eval::*;
@@ -303,6 +304,77 @@ pub fn is_read_only_statement(stmt: &Statement) -> bool {
         Statement::Begin | Statement::Commit | Statement::Rollback => false,
         Statement::Explain(inner) => is_read_only_statement(inner),
     }
+}
+
+struct ResolvedLiteralInsert {
+    slot: usize,
+    col_indices: [u16; 32],
+    n_fields: usize,
+    req_indices: [u16; 32],
+    n_req: usize,
+}
+
+/// Resolve a cached single-row literal insert template against `catalog`,
+/// caching `(structure_generation, table_slot, col_indices, req_indices)` on
+/// the template so repeated inserts pay zero schema/hash lookups. Returns
+/// `None` when the table has defaults/auto columns, >32 fields/required cols,
+/// or a missing table/column (falling back to the generic plan path).
+fn try_resolve_cached_literal_insert(
+    catalog: &Catalog,
+    ins: &mut CachedLiteralInsert,
+) -> Option<ResolvedLiteralInsert> {
+    if ins.fields.len() > 32 {
+        return None;
+    }
+    let gen = catalog.structure_generation();
+    let needs_refresh = match ins.resolved {
+        Some((cached_gen, _, _, _)) => cached_gen != gen,
+        None => true,
+    };
+    if needs_refresh {
+        let slot = catalog.table_slot(&ins.table)?;
+        let defaults = catalog.column_defaults(&ins.table).unwrap_or(&[]);
+        if defaults.iter().any(Option::is_some) {
+            return None;
+        }
+        let auto = catalog.auto_columns(&ins.table).unwrap_or(&[]);
+        if auto.iter().any(|&a| a) {
+            return None;
+        }
+        let schema = catalog.table_by_slot(slot).schema();
+        if schema.columns.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        let mut col_indices = Vec::with_capacity(ins.fields.len());
+        for field in &ins.fields {
+            col_indices.push(schema.column_index(field)?);
+        }
+        let req_indices: Vec<usize> = schema
+            .columns
+            .iter()
+            .filter_map(|col| col.required.then_some(col.position as usize))
+            .collect();
+        if req_indices.len() > 32 {
+            return None;
+        }
+        ins.resolved = Some((gen, slot, col_indices, req_indices));
+    }
+    let (_, slot, col_indices, req_indices) = ins.resolved.as_ref()?;
+    let mut col_buf = [0u16; 32];
+    for (dst, &src) in col_buf.iter_mut().zip(col_indices.iter()) {
+        *dst = src as u16;
+    }
+    let mut req_buf = [0u16; 32];
+    for (dst, &src) in req_buf.iter_mut().zip(req_indices.iter()) {
+        *dst = src as u16;
+    }
+    Some(ResolvedLiteralInsert {
+        slot: *slot,
+        col_indices: col_buf,
+        n_fields: col_indices.len(),
+        req_indices: req_buf,
+        n_req: req_indices.len(),
+    })
 }
 
 /// Mirror of [`is_read_only_statement`] on a cached [`PlanNode`] so read-only
@@ -856,6 +928,12 @@ pub struct Engine {
     forced_generic_sites: std::sync::Mutex<Vec<&'static str>>,
 }
 
+/// Maximum query text size eligible for plan caching. Queries larger than this
+/// (such as multi-hundred/thousand-row bulk inserts) are unlikely to repeat
+/// with the exact same literal count and would pay double lexing plus multi-MB
+/// plan clones on every miss.
+const MAX_CACHEABLE_QUERY_BYTES: usize = 16 * 1024;
+
 impl Engine {
     /// Open or create a PowDB engine rooted at `data_dir`.
     ///
@@ -1044,7 +1122,7 @@ impl Engine {
     /// `tests/cross_type_index_parity.rs` fails the build if a second call to
     /// the planner appears anywhere under `src/executor/`.
     fn plan_and_lower(&self, stmt: Statement) -> Result<LoweredPlan, QueryError> {
-        Ok(self.plan_and_lower_cacheable(stmt)?.1)
+        Ok(self.plan_and_lower_cacheable_opt(stmt, false)?.1)
     }
 
     /// [`Engine::plan_and_lower`] for the callers that also need the raw plan,
@@ -1055,18 +1133,41 @@ impl Engine {
         &self,
         stmt: Statement,
     ) -> Result<(PlanNode, LoweredPlan), QueryError> {
+        let (raw, lowered) = self.plan_and_lower_cacheable_opt(stmt, true)?;
+        Ok((raw.expect("retain_raw=true returns raw plan"), lowered))
+    }
+
+    fn plan_and_lower_cacheable_opt(
+        &self,
+        stmt: Statement,
+        retain_raw: bool,
+    ) -> Result<(Option<PlanNode>, LoweredPlan), QueryError> {
         let plan =
             crate::planner::plan_statement(stmt).map_err(|e| QueryError::Parse(e.to_string()))?;
-        let lowered = self.lower(&plan)?;
-        Ok((plan, lowered))
+        if retain_raw {
+            let lowered = self.lower(&plan)?;
+            Ok((Some(plan), lowered))
+        } else {
+            let lowered = LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())?;
+            Ok((None, lowered))
+        }
     }
 
     /// [`Engine::plan_and_lower_cacheable`] from PowQL text. The only call to
     /// `planner::plan` under `src/executor/`, for the same reason.
-    fn plan_text_and_lower(&self, input: &str) -> Result<(PlanNode, LoweredPlan), QueryError> {
+    fn plan_text_and_lower(
+        &self,
+        input: &str,
+        retain_raw: bool,
+    ) -> Result<(Option<PlanNode>, LoweredPlan), QueryError> {
         let plan = planner::plan(input).map_err(|e| QueryError::Parse(e.to_string()))?;
-        let lowered = self.lower(&plan)?;
-        Ok((plan, lowered))
+        if retain_raw {
+            let lowered = self.lower(&plan)?;
+            Ok((Some(plan), lowered))
+        } else {
+            let lowered = LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())?;
+            Ok((None, lowered))
+        }
     }
 
     /// Lower a plan that came from somewhere other than the planner: the plan
@@ -1075,6 +1176,10 @@ impl Engine {
     /// already is a no-op.
     fn lower(&self, plan: &PlanNode) -> Result<LoweredPlan, QueryError> {
         LoweredPlan::of(&self.catalog, plan, self.query_memory_limit())
+    }
+
+    fn lower_owned(&self, plan: PlanNode) -> Result<LoweredPlan, QueryError> {
+        LoweredPlan::from_owned(&self.catalog, plan, self.query_memory_limit())
     }
 
     /// Test-only: the EXPLAIN text of `query`'s plan after `passes` rounds of
@@ -1090,7 +1195,7 @@ impl Engine {
     /// Only available with the `testing` feature.
     #[cfg(feature = "testing")]
     pub fn lowered_plan_text(&self, query: &str, passes: usize) -> Result<String, QueryError> {
-        let (_, mut plan) = self.plan_text_and_lower(query)?;
+        let (_, mut plan) = self.plan_text_and_lower(query, false)?;
         for _ in 1..passes.max(1) {
             plan = self.lower(plan.node())?;
         }
@@ -1582,126 +1687,317 @@ impl Engine {
         // at the statement boundary so even point operations with no long loop
         // honor cancellation before they can mutate state.
         crate::cancel::check()?;
-        // Hot path: tracing disabled. Zero syscalls, zero formatting.
-        if !tracing::enabled!(Level::INFO) {
-            // D9: try the plan cache first. Fast ASCII canonicalisation avoids
-            // heap allocations on cache hits; generation-valid point lookups
-            // execute directly without plan cloning or lowering.
-            if let Ok(form) = canonicalize_fast(input) {
-                let hash = form.hash;
-                let struct_gen = self.catalog.structure_generation();
-                let is_forced = self.is_generic_path_forced();
-                let mut hit_plan: Option<(PlanNode, bool)> = None;
-                {
-                    let cache = self.plan_cache.get_mut().map_err(|e| {
-                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
-                    })?;
-                    match cache.lookup_ref(hash, form.canonical_bytes(), struct_gen) {
-                        CacheLookup::PointFast(fast, template) => {
-                            if !is_forced && !self.view_registry.is_dirty(&fast.table_name) {
-                                if let Some(lit) = form.single_literal() {
-                                    if let Some(res) = try_execute_point_index_fast(
-                                        &self.catalog,
-                                        &self.transaction_aborted,
-                                        self.poisoned,
-                                        fast,
-                                        lit,
-                                    )? {
-                                        return Ok(res);
+        // Always consult the plan cache for normal-sized queries, even when
+        // INFO tracing is active (the default in powdb-server). Per-query
+        // timing and success logs are gated on DEBUG so INFO logging never
+        // disables plan caching or acquires log locks under the write lock.
+        let debug_trace = tracing::enabled!(Level::DEBUG);
+        let total_start = debug_trace.then(Instant::now);
+
+        let result = 'run: {
+            if input.len() <= MAX_CACHEABLE_QUERY_BYTES {
+                // D9: try the plan cache first. Fast ASCII canonicalisation
+                // avoids heap allocations on cache hits; generation-valid point
+                // lookups and single-row literal inserts execute directly
+                // without plan cloning or lowering.
+                if let Ok(form) = canonicalize_fast(input) {
+                    enum CachedHit {
+                        Plan(PlanNode, bool),
+                        FastInsert(ResolvedLiteralInsert),
+                    }
+
+                    let hash = form.hash;
+                    let struct_gen = self.catalog.structure_generation();
+                    let is_forced = self.is_generic_path_forced();
+                    let mut hit: Option<CachedHit> = None;
+                    {
+                        let cache = self.plan_cache.get_mut().map_err(|e| {
+                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                        })?;
+                        match cache.lookup_for_write(
+                            hash,
+                            form.canonical_bytes(),
+                            struct_gen,
+                            form.literal_count(),
+                        ) {
+                            CacheLookup::PointFast(fast, template) => {
+                                if !is_forced && !self.view_registry.is_dirty(&fast.table_name) {
+                                    if let Some(lit) = form.single_literal() {
+                                        if let Some(res) = try_execute_point_index_fast(
+                                            &self.catalog,
+                                            &self.transaction_aborted,
+                                            self.poisoned,
+                                            fast,
+                                            lit,
+                                        )? {
+                                            break 'run Ok(res);
+                                        }
                                     }
                                 }
+                                let lits = form.to_literals_vec();
+                                hit = Some(CachedHit::Plan(
+                                    substitute_plan_clone(template, &lits),
+                                    false,
+                                ));
                             }
-                            let lits = form.to_literals_vec();
-                            hit_plan = Some((substitute_plan_clone(template, &lits), false));
+                            CacheLookup::LiteralInsert(ins, template) => {
+                                let resolved = if is_forced {
+                                    None
+                                } else {
+                                    try_resolve_cached_literal_insert(&self.catalog, ins)
+                                };
+                                hit = Some(match resolved {
+                                    Some(resolved) => CachedHit::FastInsert(resolved),
+                                    None => {
+                                        let lits = form.to_literals_vec();
+                                        CachedHit::Plan(
+                                            substitute_plan_clone(template, &lits),
+                                            false,
+                                        )
+                                    }
+                                });
+                            }
+                            CacheLookup::Plan {
+                                template,
+                                needs_fast_refresh,
+                            } => {
+                                let lits = form.to_literals_vec();
+                                hit = Some(CachedHit::Plan(
+                                    substitute_plan_clone(template, &lits),
+                                    needs_fast_refresh,
+                                ));
+                            }
+                            CacheLookup::Miss => {}
                         }
-                        CacheLookup::Plan {
-                            template,
-                            needs_fast_refresh,
-                        } => {
-                            let lits = form.to_literals_vec();
-                            hit_plan =
-                                Some((substitute_plan_clone(template, &lits), needs_fast_refresh));
+                    }
+                    match hit {
+                        Some(CachedHit::FastInsert(resolved)) => {
+                            break 'run self.execute_cached_literal_insert(
+                                resolved.slot,
+                                &resolved.col_indices[..resolved.n_fields],
+                                &resolved.req_indices[..resolved.n_req],
+                                form.to_literals_vec(),
+                            );
                         }
-                        CacheLookup::Miss => {}
+                        Some(CachedHit::Plan(plan, needs_fast_refresh)) => {
+                            if needs_fast_refresh {
+                                let refreshed = build_point_index_fast(
+                                    &self.catalog,
+                                    &plan,
+                                    form.literal_count(),
+                                );
+                                self.plan_cache
+                                    .get_mut()
+                                    .map_err(|e| {
+                                        QueryError::Execution(format!(
+                                            "plan cache lock poisoned: {e}"
+                                        ))
+                                    })?
+                                    .update_point_fast(
+                                        hash,
+                                        form.canonical_bytes(),
+                                        refreshed,
+                                        struct_gen,
+                                    );
+                            }
+                            let lowered = self.lower_owned(plan)?;
+                            break 'run self.execute_lowered(&lowered);
+                        }
+                        None => {}
                     }
+                    // Miss: plan, insert, execute.
+                    let (raw, plan) = self.plan_text_and_lower(input, true).inspect_err(|err| {
+                        if debug_trace {
+                            error!(query = %input, error = %err, "query plan failed");
+                        }
+                    })?;
+                    let raw = raw.expect("retain_raw=true returns the raw plan");
+                    let lit_count = form.literal_count();
+                    let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
+                    self.plan_cache
+                        .get_mut()
+                        .map_err(|e| {
+                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                        })?
+                        .insert_with_fast(
+                            hash,
+                            form.into_canonical_vec(),
+                            raw,
+                            lit_count,
+                            point_fast,
+                            struct_gen,
+                        );
+                    break 'run self.execute_lowered(&plan);
                 }
-                if let Some((plan, needs_fast_refresh)) = hit_plan {
-                    if needs_fast_refresh {
-                        let refreshed =
-                            build_point_index_fast(&self.catalog, &plan, form.literal_count());
-                        self.plan_cache
-                            .get_mut()
-                            .map_err(|e| {
-                                QueryError::Execution(format!("plan cache lock poisoned: {e}"))
-                            })?
-                            .update_point_fast(hash, form.canonical_bytes(), refreshed, struct_gen);
-                    }
-                    let lowered = self.lower(&plan)?;
-                    return self.execute_lowered(&lowered);
+            }
+            // Oversized query or lex error: plan from source so the caller
+            // gets a consistent error shape.
+            let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
+                if debug_trace {
+                    error!(query = %input, error = %err, "query plan failed");
                 }
-                // Miss — plan, insert, execute.
-                let (raw, plan) = self.plan_text_and_lower(input)?;
-                let lit_count = form.literal_count();
-                let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
-                self.plan_cache
-                    .get_mut()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .insert_with_fast(
-                        hash,
-                        form.into_canonical_vec(),
-                        raw,
-                        lit_count,
-                        point_fast,
-                        struct_gen,
+            })?;
+            self.execute_lowered(&plan)
+        };
+
+        if let Some(start) = total_start {
+            let total_us = start.elapsed().as_micros();
+            match &result {
+                Ok(r) => {
+                    debug!(
+                        query = %input,
+                        total_us = total_us,
+                        rows = r.row_count(),
+                        "query ok"
                     );
-                return self.execute_lowered(&plan);
-            }
-            // Lex error — fall through to the planner so the caller gets a
-            // consistent error shape.
-            let (_, plan) = self.plan_text_and_lower(input)?;
-            let result = self.execute_lowered(&plan);
-            return result;
-        }
-
-        // Instrumented path — only taken under explicit tracing subscribers.
-        let total_start = Instant::now();
-        let plan_start = Instant::now();
-        // `plan_us` now covers planning AND lowering. They are one step from
-        // the caller's point of view (lowering is not optional, an unlowered
-        // plan answers differently), and keeping them one call is what keeps
-        // the planner reachable from a single place.
-        let (_, plan) = self.plan_text_and_lower(input).inspect_err(|err| {
-            error!(query = %input, error = %err, "query plan failed");
-        })?;
-        let plan_us = plan_start.elapsed().as_micros();
-
-        let exec_start = Instant::now();
-        let result = self.execute_lowered(&plan);
-        let exec_us = exec_start.elapsed().as_micros();
-
-        let total_us = total_start.elapsed().as_micros();
-        match &result {
-            Ok(r) => {
-                info!(
-                    query = %input,
-                    plan_us = plan_us,
-                    exec_us = exec_us,
-                    total_us = total_us,
-                    rows = r.row_count(),
-                    "query ok"
-                );
-            }
-            Err(e) => {
-                error!(
-                    query = %input,
-                    plan_us = plan_us,
-                    exec_us = exec_us,
-                    error = %e,
-                    "query failed"
-                );
+                }
+                Err(e) => {
+                    error!(
+                        query = %input,
+                        total_us = total_us,
+                        error = %e,
+                        "query failed"
+                    );
+                }
             }
         }
         result
+    }
+
+    fn execute_cached_literal_insert(
+        &mut self,
+        slot: usize,
+        col_indices: &[u16],
+        req_indices: &[u16],
+        literals: Vec<Literal>,
+    ) -> Result<QueryResult, QueryError> {
+        // The same statement-boundary checks the generic path makes in
+        // `execute_lowered` (`ensure_plan_allowed`): a poisoned engine or an
+        // aborted explicit transaction refuses the insert before anything else
+        // is looked at, so the error matches what `dispatch_mut` would return.
+        self.ensure_read_allowed()?;
+        let mut values = std::mem::take(&mut self.insert_values_scratch);
+        // Build and validate the row first. Nothing has been written yet, so a
+        // type or missing-column error needs no statement rollback (which
+        // reopens the catalog) and leaves no trace.
+        let build_res: Result<(), QueryError> = {
+            let schema = self.catalog.table_by_slot(slot).schema();
+            values.clear();
+            values.resize(schema.columns.len(), Value::Empty);
+            let mut err: Option<QueryError> = None;
+            for (&idx_u16, lit) in col_indices.iter().zip(literals) {
+                let idx = usize::from(idx_u16);
+                let raw = match lit {
+                    Literal::Int(v) => Value::Int(v),
+                    Literal::Float(v) => Value::Float(v),
+                    Literal::String(s) => Value::Str(s),
+                    Literal::Bool(b) => Value::Bool(b),
+                };
+                match coerce_value(raw, &schema.columns[idx]) {
+                    Ok(coerced) => values[idx] = coerced,
+                    Err(msg) => {
+                        err = Some(msg.into());
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = err {
+                Err(e)
+            } else {
+                let mut missing_err = None;
+                for &pos_u16 in req_indices {
+                    let pos = usize::from(pos_u16);
+                    if matches!(values[pos], Value::Empty) {
+                        missing_err = Some(QueryError::Execution(format!(
+                            "column '{}' is required but no value was provided",
+                            schema.columns[pos].name
+                        )));
+                        break;
+                    }
+                }
+                match missing_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        };
+        if let Err(e) = build_res {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
+        if let Err(e) = mem_budget::charge(
+            mem_budget::estimate_row_size(&values),
+            self.query_memory_limit,
+        ) {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
+        // Open the statement boundary exactly as `begin_plan_mutation` does
+        // for a `PlanNode::Insert`: a statement transaction (with its WAL
+        // BEGIN), then the conservative view-dirty flag, both BEFORE the row
+        // changes. Without it a failure after the heap write (for example the
+        // view-registry persist) left the row applied with its autocommit tx
+        // id pending, so the next statement committed an insert the client
+        // had been told failed. With it, `run_statement` sees an implicit
+        // transaction and rolls the row back on any error from here on.
+        let begun = self.begin_mutation_statement().and_then(|()| {
+            self.view_registry
+                .mark_dependents_dirty(&self.catalog.table_by_slot(slot).schema().table_name)
+                .map_err(QueryError::from_storage_io)
+        });
+        if let Err(e) = begun {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
+        let insert_res = self
+            .catalog
+            .insert_by_slot(slot, &values)
+            .map_err(QueryError::from_storage_io);
+        values.clear();
+        self.insert_values_scratch = values;
+        insert_res?;
+        Ok(QueryResult::Modified(1))
+    }
+
+    /// Execute an already-parsed PowQL [`Statement`], avoiding a second parse
+    /// and plan-cache lock when the caller (e.g. `powdb-server`) already parsed
+    /// the query text for routing and permission checks.
+    pub fn execute_statement(&mut self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.run_statement(|engine| engine.execute_statement_inner(stmt))
+    }
+
+    fn execute_statement_inner(&mut self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        if self.read_only {
+            return to_readonly_terminal(self.execute_statement_readonly(stmt));
+        }
+        let _budget = self.enter_memory_budget();
+        crate::cancel::check()?;
+        let plan = self.plan_and_lower(stmt)?;
+        self.execute_lowered(&plan)
+    }
+
+    /// Read-only counterpart to [`Engine::execute_statement`]. Executes an
+    /// already-parsed read-only [`Statement`] under `&self` with zero re-parse
+    /// and zero plan-cache mutex contention across concurrent readers.
+    pub fn execute_statement_readonly(&self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.run_read_statement(|engine| engine.execute_statement_readonly_inner(stmt))
+    }
+
+    fn execute_statement_readonly_inner(&self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.ensure_read_allowed()?;
+        let _budget = self.enter_memory_budget();
+        crate::cancel::check()?;
+        if !is_read_only_statement(&stmt) {
+            return Err(QueryError::ReadonlyNeedsWrite);
+        }
+        let plan = self.plan_and_lower(stmt)?;
+        self.execute_plan_readonly(&plan)
     }
 
     /// Parse + plan + execute a SQL query through the SQL frontend.
@@ -1722,7 +2018,7 @@ impl Engine {
         let parsed = crate::sql::parse_sql_with_canonical(input)
             .map_err(|e| QueryError::Parse(e.to_string()))?;
 
-        if !tracing::enabled!(Level::INFO) {
+        if parsed.canonical_powql.len() <= MAX_CACHEABLE_QUERY_BYTES {
             if let Ok(form) = canonicalize_fast(&parsed.canonical_powql) {
                 let hash = if crate::sql::statement_has_aggregate(&parsed.statement) {
                     sql_raw_cache_hash(form.hash)
@@ -1754,6 +2050,12 @@ impl Engine {
                             let lits = form.to_literals_vec();
                             hit_plan = Some((substitute_plan_clone(template, &lits), false));
                         }
+                        // `lookup_ref` never returns `LiteralInsert`; substitute
+                        // like any other hit if that ever changes.
+                        CacheLookup::LiteralInsert(_, template) => {
+                            let lits = form.to_literals_vec();
+                            hit_plan = Some((substitute_plan_clone(template, &lits), false));
+                        }
                         CacheLookup::Plan {
                             template,
                             needs_fast_refresh,
@@ -1776,7 +2078,7 @@ impl Engine {
                             })?
                             .update_point_fast(hash, form.canonical_bytes(), refreshed, struct_gen);
                     }
-                    let lowered = self.lower(&plan)?;
+                    let lowered = self.lower_owned(plan)?;
                     return self.execute_lowered(&lowered);
                 }
 
@@ -3622,6 +3924,15 @@ impl Engine {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    /// True when short single-row DML statements can execute inline without
+    /// triggering an automatic WAL checkpoint, dirty-page flush, or
+    /// materialized-view dirty-marker disk write.
+    pub fn can_inline_point_dml(&self) -> bool {
+        !self.catalog.has_active_transaction()
+            && !self.catalog.is_near_checkpoint(1 << 20)
+            && self.view_registry.list_views().is_empty()
     }
 
     pub fn catalog_mut(&mut self) -> &mut Catalog {

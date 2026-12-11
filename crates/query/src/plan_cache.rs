@@ -30,6 +30,18 @@ use crate::plan::PlanNode;
 use powdb_storage::types::TypeId;
 use rustc_hash::FxHashMap;
 
+/// Cached metadata for a single-row, all-literal `PlanNode::Insert { returning: false }`
+/// stored inside [`PlanCache`]. Lets `Engine::execute_powql_inner` execute
+/// repeated inserts directly from canonicalized literals without cloning the
+/// cached `PlanNode::Insert` or re-resolving table/column slots.
+pub(crate) struct CachedLiteralInsert {
+    pub(crate) table: String,
+    pub(crate) fields: Vec<String>,
+    /// Cached `(structure_generation, table_slot, col_indices, required_positions)`
+    /// validated in O(1) via `Catalog::structure_generation()`.
+    pub(crate) resolved: Option<(u64, usize, Vec<usize>, Vec<usize>)>,
+}
+
 /// Generation-guarded direct execution metadata for single-literal point
 /// lookups (`IndexScan` or plain-field `Project(IndexScan)`).
 ///
@@ -54,12 +66,17 @@ struct CacheEntry {
     plan: PlanNode,
     point_fast: Option<PointIndexFast>,
     checked_generation: u64,
+    literal_insert: Option<CachedLiteralInsert>,
 }
 
 /// Result of a zero-clone plan-cache lookup on `&mut PlanCache`.
 pub(crate) enum CacheLookup<'a> {
     /// Cache hit with generation-valid point-index fast-path metadata.
     PointFast(&'a PointIndexFast, &'a PlanNode),
+    /// Cache hit on a single-row, all-literal `Insert` whose literal count
+    /// matches the query (only from [`PlanCache::lookup_for_write`]). The
+    /// caller executes it from the literals without cloning the template.
+    LiteralInsert(&'a mut CachedLiteralInsert, &'a PlanNode),
     /// Cache hit without active fast-path metadata (caller substitutes into a clone).
     Plan {
         template: &'a PlanNode,
@@ -186,6 +203,23 @@ impl PlanCache {
             // would matter once we have hundreds of distinct query shapes.
             self.cache.clear();
         }
+        let literal_insert = match &plan {
+            PlanNode::Insert {
+                table,
+                rows,
+                returning: false,
+            } if rows.len() == 1
+                && rows[0].len() == source_literal_count
+                && rows[0].iter().all(|a| matches!(a.value, Expr::Literal(_))) =>
+            {
+                Some(CachedLiteralInsert {
+                    table: table.clone(),
+                    fields: rows[0].iter().map(|a| a.field.clone()).collect(),
+                    resolved: None,
+                })
+            }
+            _ => None,
+        };
         self.cache.insert(
             hash,
             CacheEntry {
@@ -193,6 +227,7 @@ impl PlanCache {
                 plan,
                 point_fast,
                 checked_generation,
+                literal_insert,
             },
         );
     }
@@ -206,7 +241,32 @@ impl PlanCache {
         canonical: &[u8],
         structure_generation: u64,
     ) -> CacheLookup<'_> {
-        match self.cache.get(&hash) {
+        self.lookup_entry(hash, canonical, structure_generation, None)
+    }
+
+    /// [`Self::lookup_ref`] for the write-capable PowQL path: additionally
+    /// returns [`CacheLookup::LiteralInsert`] for a single-row literal
+    /// `Insert` whose field count matches `literal_count`, so repeated inserts
+    /// skip cloning `PlanNode::Insert` and re-resolving table/column slots.
+    #[inline]
+    pub(crate) fn lookup_for_write(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        structure_generation: u64,
+        literal_count: usize,
+    ) -> CacheLookup<'_> {
+        self.lookup_entry(hash, canonical, structure_generation, Some(literal_count))
+    }
+
+    fn lookup_entry(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        structure_generation: u64,
+        literal_insert_count: Option<usize>,
+    ) -> CacheLookup<'_> {
+        match self.cache.get_mut(&hash) {
             Some(entry) if entry.canonical.as_slice() != canonical => {
                 self.hash_collisions += 1;
                 self.misses += 1;
@@ -214,10 +274,31 @@ impl PlanCache {
             }
             Some(entry) => {
                 self.hits += 1;
-                if let Some(ref fast) = entry.point_fast {
-                    if fast.structure_generation == structure_generation {
-                        return CacheLookup::PointFast(fast, &entry.plan);
-                    }
+                let point_fast_valid = entry
+                    .point_fast
+                    .as_ref()
+                    .is_some_and(|fast| fast.structure_generation == structure_generation);
+                if point_fast_valid {
+                    let entry: &CacheEntry = entry;
+                    let fast = entry.point_fast.as_ref().expect("point_fast checked above");
+                    return CacheLookup::PointFast(fast, &entry.plan);
+                }
+                let literal_insert_valid = literal_insert_count.is_some_and(|n| {
+                    entry
+                        .literal_insert
+                        .as_ref()
+                        .is_some_and(|ins| ins.fields.len() == n)
+                });
+                if literal_insert_valid {
+                    let CacheEntry {
+                        literal_insert,
+                        plan,
+                        ..
+                    } = entry;
+                    let ins = literal_insert
+                        .as_mut()
+                        .expect("literal_insert checked above");
+                    return CacheLookup::LiteralInsert(ins, plan);
                 }
                 CacheLookup::Plan {
                     template: &entry.plan,

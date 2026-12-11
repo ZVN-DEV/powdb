@@ -118,6 +118,7 @@ async fn poisoned_engine_lock_reaches_wire_as_internal_safe_guidance() {
     let (message, _, _) = execute_wire_query(
         QueryContext {
             engine,
+            engine_read_only: false,
             tx_gate: gate,
             tx_permit: &mut tx_permit,
             principal: None,
@@ -325,6 +326,7 @@ async fn a_link_error_reaches_the_wire_with_its_real_message() {
     let (message, _, _) = execute_wire_query(
         QueryContext {
             engine,
+            engine_read_only: false,
             tx_gate: gate,
             tx_permit: &mut tx_permit,
             principal: None,

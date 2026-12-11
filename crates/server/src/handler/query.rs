@@ -7,23 +7,231 @@ use powdb_query::executor::{is_read_only_statement, Engine, WalDurabilityTicket}
 use powdb_query::parser;
 use powdb_query::result::{QueryError, QueryResult};
 use powdb_query::sql;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
 
 use super::auth::{check_statement_permitted, Principal};
 use super::classify::{error_response, query_error_response};
 use super::transaction::{
     acquire_autocommit_permit, acquire_begin_permit, parsed_transaction_control,
-    rollback_connection_transaction, statement_admission, upgrade_to_exclusive, AdmissionMode,
-    TransactionControl, TxGate, TxGateHold,
+    rollback_connection_transaction, statement_admission, transaction_control,
+    upgrade_to_exclusive, AdmissionMode, TransactionControl, TxGate, TxGateHold,
 };
 use super::wire::{
     is_query_cancellation_response, is_success_response, query_result_to_message,
     read_message_cancel_safe, ConnectionTermination, DecodedWireMessage, FrameReadError,
     FrameStream, WireResultMode,
 };
+use super::write_batcher::is_batchable_dml;
+
+fn has_buffered_next_frame<R: AsyncRead>(stream: &FrameStream<'_, R>) -> bool {
+    !stream.pending.is_empty()
+        || crate::protocol::frame_payload_len(stream.buffered)
+            .is_some_and(|n| stream.buffered.len() - 6 >= n as usize)
+        || crate::protocol::frame_payload_len(stream.reader.buffer())
+            .is_some_and(|n| stream.reader.buffer().len() - 6 >= n as usize)
+}
+
+/// If `stmt` is a simple single-table equality point lookup (`.col = <lit>`)
+/// with no joins, ordering, grouping, aggregation, distinct, or computed
+/// projections, return `(table_name, column_name)`.
+fn unique_point_lookup_target(stmt: &powdb_query::ast::Statement) -> Option<(&str, &str)> {
+    use powdb_query::ast::{BinOp, Expr, Statement};
+    let Statement::Query(q) = stmt else {
+        return None;
+    };
+    if !q.joins.is_empty()
+        || q.order.is_some()
+        || q.limit.is_some()
+        || q.offset.is_some()
+        || q.aggregation.is_some()
+        || q.distinct
+        || q.group_by.is_some()
+    {
+        return None;
+    }
+    if let Some(proj) = q.projection.as_ref() {
+        if !proj.iter().all(|f| matches!(f.expr, Expr::Field(_))) {
+            return None;
+        }
+    }
+    let Some(Expr::BinaryOp(lhs, BinOp::Eq, rhs)) = q.filter.as_ref() else {
+        return None;
+    };
+    let col = match (lhs.as_ref(), rhs.as_ref()) {
+        (Expr::Field(col), Expr::Literal(_)) | (Expr::Literal(_), Expr::Field(col)) => col.as_str(),
+        _ => return None,
+    };
+    Some((q.source.as_str(), col))
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InlineReadOutcome {
+    Done(
+        Message,
+        Option<PendingDurability>,
+        Option<ConnectionTermination>,
+    ),
+    EscalateDirtyView,
+    Fallback(Box<powdb_query::ast::Statement>, OwnedSemaphorePermit),
+}
+
+/// Acquire a reader permit for an inline point lookup without pre-allocating
+/// semaphore permits to queued tasks while `WriteBatcher` holds `TxGate`.
+///
+/// When `WriteBatcher` releases `TxGate`, waking dozens of readers via a fair
+/// semaphore hands out permits to every sleeping task at once, forcing the
+/// next write wave to wait for every woken task to be scheduled and finish.
+/// Waiting on `reader_wave_ready` while `WriteBatcher` holds the gate means
+/// inline readers only hold a permit during their ~2 us active execution on a
+/// worker thread, so the next write wave drains at most the few active cores.
+#[allow(clippy::result_large_err)]
+async fn acquire_inline_reader_permit(
+    tx_gate: &TxGate,
+    tx_wait_timeout: Duration,
+    metrics: &Arc<Metrics>,
+) -> Result<OwnedSemaphorePermit, Message> {
+    use std::sync::atomic::Ordering;
+
+    let mut deadline: Option<Instant> = None;
+    loop {
+        if tx_gate.reader_bypass.load(Ordering::Relaxed) {
+            if let Ok(permit) = tx_gate.open_tx_readers.clone().try_acquire_owned() {
+                if tx_gate.reader_bypass.load(Ordering::Acquire) {
+                    return Ok(permit);
+                }
+            }
+        }
+        if let Ok(permit) = tx_gate.try_acquire_many_owned(1) {
+            return Ok(permit);
+        }
+        let notified = tx_gate.write_batcher.reader_wave_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !tx_gate.write_batcher.is_gate_busy() {
+            let remaining = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => tx_wait_timeout,
+            };
+            return acquire_autocommit_permit(tx_gate, AdmissionMode::Reader, remaining, metrics)
+                .await;
+        }
+        let dl = *deadline.get_or_insert_with(|| Instant::now() + tx_wait_timeout);
+        let remaining = dl.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+            metrics.inc_tx_gate_timeout();
+            return Err(error_response(
+                format!(
+                    "transaction gate timeout after {}ms waiting for concurrent transaction to complete",
+                    tx_wait_timeout.as_millis()
+                ),
+                ErrorClass::Timeout,
+            ));
+        }
+    }
+}
+
+/// Execute a bounded unique-index equality lookup inline on the Tokio worker
+/// when `engine.try_read()` succeeds immediately without blocking, avoiding
+/// `spawn_blocking` thread-pool wakeups, timer-wheel registrations, and
+/// speculative socket reads for O(log N) single-row lookups.
+#[allow(clippy::too_many_arguments)]
+async fn try_execute_inline_unique_read(
+    engine: &Arc<RwLock<Engine>>,
+    engine_read_only: bool,
+    tx_gate: &TxGate,
+    stmt: powdb_query::ast::Statement,
+    result_mode: WireResultMode,
+    query_timeout: Duration,
+    query_deadline: Instant,
+    tx_wait_timeout: Duration,
+    metrics: &Arc<Metrics>,
+    start: Instant,
+) -> InlineReadOutcome {
+    let permit = match acquire_inline_reader_permit(tx_gate, tx_wait_timeout, metrics).await {
+        Ok(permit) => permit,
+        Err(response) => return InlineReadOutcome::Done(response, None, None),
+    };
+    let timeout_ms = query_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+    if Instant::now() >= query_deadline {
+        drop(permit);
+        metrics.record_query(start.elapsed(), QueryOutcome::Timeout);
+        return InlineReadOutcome::Done(
+            query_error_response(&QueryError::Timeout { timeout_ms }),
+            None,
+            None,
+        );
+    }
+
+    let eng = match engine.try_read() {
+        Ok(eng) => eng,
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return InlineReadOutcome::Fallback(Box::new(stmt), permit);
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            drop(permit);
+            metrics.record_query(start.elapsed(), QueryOutcome::Error);
+            return InlineReadOutcome::Done(
+                query_error_response(&QueryError::EnginePoisoned),
+                None,
+                None,
+            );
+        }
+    };
+
+    let can_run_inline = unique_point_lookup_target(&stmt).is_some_and(|(table, col)| {
+        eng.catalog().is_index_unique(table, col) == Some(true)
+            && !eng.catalog().table_has_overflow(table)
+    });
+    if !can_run_inline {
+        drop(eng);
+        return InlineReadOutcome::Fallback(Box::new(stmt), permit);
+    }
+
+    let _in_flight = metrics.in_flight_guard();
+    let res = eng.execute_statement_readonly(stmt);
+    drop(eng);
+    drop(permit);
+
+    match res {
+        Ok(qr) => match query_result_to_message(qr, result_mode) {
+            Ok(msg) => {
+                metrics.record_query(start.elapsed(), QueryOutcome::Ok);
+                InlineReadOutcome::Done(msg, None, None)
+            }
+            Err(e) => {
+                metrics.record_query(start.elapsed(), QueryOutcome::Error);
+                InlineReadOutcome::Done(
+                    error_response(e.to_string(), ErrorClass::LimitExceeded),
+                    None,
+                    None,
+                )
+            }
+        },
+        Err(QueryError::ReadonlyNeedsWrite) => {
+            if engine_read_only {
+                metrics.record_query(start.elapsed(), QueryOutcome::Error);
+                InlineReadOutcome::Done(readonly_terminal_message(), None, None)
+            } else {
+                InlineReadOutcome::EscalateDirtyView
+            }
+        }
+        Err(e) => {
+            let outcome = if matches!(e, QueryError::MemoryLimitExceeded { .. }) {
+                QueryOutcome::MemoryLimit
+            } else if matches!(e, QueryError::Timeout { .. }) {
+                QueryOutcome::Timeout
+            } else {
+                QueryOutcome::Error
+            };
+            metrics.record_query(start.elapsed(), outcome);
+            InlineReadOutcome::Done(query_error_response(&e), None, None)
+        }
+    }
+}
 
 /// Maximum query text length accepted from the wire (1 MB).
 pub(super) const MAX_QUERY_LENGTH: usize = 1024 * 1024;
@@ -92,6 +300,112 @@ fn execute_write_deferred(
         Err(_) => return (Err(QueryError::EnginePoisoned), None),
     };
     eng.run_with_deferred_durability(f)
+}
+
+struct ParsedPowql {
+    query: String,
+    can_try_read: bool,
+    is_rollback: bool,
+    stmt: Mutex<Option<powdb_query::ast::Statement>>,
+}
+
+struct ParsedPowqlParams {
+    query: String,
+    bound: Vec<powdb_query::ast::ParamValue>,
+    can_try_read: bool,
+    is_rollback: bool,
+    stmt: Mutex<Option<powdb_query::ast::Statement>>,
+}
+
+fn dispatch_powql_owned(
+    engine: &Arc<RwLock<Engine>>,
+    query: &str,
+    can_try_read: bool,
+    is_rollback: bool,
+    stmt_slot: &Mutex<Option<powdb_query::ast::Statement>>,
+    allow_readonly_escalation: bool,
+) -> DispatchOutcome {
+    let stmt = stmt_slot.lock().ok().and_then(|mut slot| slot.take());
+    if can_try_read {
+        let res = {
+            let eng = match engine.read() {
+                Ok(eng) => eng,
+                Err(_) => return (Err(QueryError::EnginePoisoned), None),
+            };
+            match stmt {
+                Some(stmt) => eng.execute_statement_readonly(stmt),
+                None => eng.execute_powql_readonly(query),
+            }
+        };
+        match res {
+            Ok(r) => return (Ok(r), None),
+            Err(QueryError::ReadonlyNeedsWrite) => {
+                if !allow_readonly_escalation {
+                    return (Err(QueryError::ReadonlyNeedsWrite), None);
+                }
+            }
+            Err(e) => return (Err(e), None),
+        }
+        return execute_write_deferred(engine, |eng| eng.execute_powql(query));
+    }
+
+    if is_rollback {
+        let mut eng = match engine.write() {
+            Ok(eng) => eng,
+            Err(_) => return (Err(QueryError::EnginePoisoned), None),
+        };
+        return (execute_rollback_preserving_sync_if_needed(&mut eng), None);
+    }
+    match stmt {
+        Some(stmt) => execute_write_deferred(engine, |eng| eng.execute_statement(stmt)),
+        None => execute_write_deferred(engine, |eng| eng.execute_powql(query)),
+    }
+}
+
+fn dispatch_powql_with_params_owned(
+    engine: &Arc<RwLock<Engine>>,
+    query: &str,
+    bound: &[powdb_query::ast::ParamValue],
+    can_try_read: bool,
+    is_rollback: bool,
+    stmt_slot: &Mutex<Option<powdb_query::ast::Statement>>,
+    allow_readonly_escalation: bool,
+) -> DispatchOutcome {
+    let stmt = stmt_slot.lock().ok().and_then(|mut slot| slot.take());
+    if can_try_read {
+        let res = {
+            let eng = match engine.read() {
+                Ok(eng) => eng,
+                Err(_) => return (Err(QueryError::EnginePoisoned), None),
+            };
+            match stmt {
+                Some(stmt) => eng.execute_statement_readonly(stmt),
+                None => eng.execute_powql_readonly_with_params(query, bound),
+            }
+        };
+        match res {
+            Ok(r) => return (Ok(r), None),
+            Err(QueryError::ReadonlyNeedsWrite) => {
+                if !allow_readonly_escalation {
+                    return (Err(QueryError::ReadonlyNeedsWrite), None);
+                }
+            }
+            Err(e) => return (Err(e), None),
+        }
+        return execute_write_deferred(engine, |eng| eng.execute_powql_with_params(query, bound));
+    }
+
+    if is_rollback {
+        let mut eng = match engine.write() {
+            Ok(eng) => eng,
+            Err(_) => return (Err(QueryError::EnginePoisoned), None),
+        };
+        return (execute_rollback_preserving_sync_if_needed(&mut eng), None);
+    }
+    match stmt {
+        Some(stmt) => execute_write_deferred(engine, |eng| eng.execute_statement(stmt)),
+        None => execute_write_deferred(engine, |eng| eng.execute_powql_with_params(query, bound)),
+    }
 }
 
 pub(super) fn dispatch_query(
@@ -300,6 +614,7 @@ pub(super) fn dispatch_query_with_params(
 /// `$N` placeholders at the token level via the query crate's
 /// `parse_with_params` path. A string parameter can never change the query's
 /// shape — it is substituted as a literal token, not interpolated text.
+#[cfg(test)]
 fn dispatch_query_with_bound_params_parsed(
     engine: &Arc<RwLock<Engine>>,
     query: &str,
@@ -437,6 +752,7 @@ where
 /// is done with them.
 pub(super) struct QueryContext<'a, R> {
     pub(super) engine: Arc<RwLock<Engine>>,
+    pub(super) engine_read_only: bool,
     pub(super) tx_gate: TxGate,
     pub(super) tx_permit: &'a mut Option<TxGateHold>,
     pub(super) principal: Option<Principal>,
@@ -511,6 +827,7 @@ where
 {
     let QueryContext {
         engine,
+        engine_read_only: read_only,
         tx_gate,
         tx_permit,
         principal,
@@ -527,10 +844,6 @@ where
         query_deadline,
     } = frame;
 
-    // A read-only (snapshot-serving) engine never takes writer admission and
-    // never runs a mutating statement. The flag is fixed for the engine's
-    // lifetime; reading it costs one uncontended shared lock per frame.
-    let read_only = engine.read().map(|eng| eng.is_read_only()).unwrap_or(false);
     if read_only {
         // Transaction control and any write statement require a writer that does
         // not exist in this mode: return the terminal error without touching the
@@ -605,7 +918,7 @@ where
                 None
             };
             let dispatch_commit = dispatch.clone();
-            let (response, ticket, mut termination, _) = run_blocking_query(
+            let (response, ticket, mut termination, _) = run_blocking_query_releasing(
                 BlockingQuery {
                     engine: engine.clone(),
                     principal: principal.clone(),
@@ -615,6 +928,8 @@ where
                     metrics,
                     stream: stream.reborrow(),
                 },
+                standalone_permit,
+                false,
                 Arc::clone(&parsed_query),
                 move |engine, parsed_query, principal| {
                     dispatch_commit(engine, parsed_query, principal, true)
@@ -631,7 +946,6 @@ where
                 rollback_connection_transaction(engine, principal, tx_permit).await;
                 termination = Some(ConnectionTermination::Closed);
             }
-            drop(standalone_permit);
             (response, ticket, termination)
         }
         None if tx_permit.is_some() => {
@@ -720,7 +1034,7 @@ where
             let retry_principal = principal.clone();
             let allow_readonly_escalation = admission == AdmissionMode::Writer;
             let dispatch_first = dispatch.clone();
-            let mut out = run_blocking_query(
+            let mut out = run_blocking_query_releasing(
                 BlockingQuery {
                     engine,
                     principal,
@@ -730,13 +1044,14 @@ where
                     metrics,
                     stream: stream.reborrow(),
                 },
+                Some(permit),
+                false,
                 parsed_query,
                 move |engine, parsed_query, principal| {
                     dispatch_first(engine, parsed_query, principal, allow_readonly_escalation)
                 },
             )
             .await;
-            drop(permit);
             if read_only && out.3 {
                 // A read reached ReadonlyNeedsWrite (e.g. a stale materialized
                 // view). There is no writer to escalate to in read-only mode:
@@ -758,7 +1073,7 @@ where
                     Err(response) => return (response, None, None),
                 };
                 let dispatch_retry = dispatch.clone();
-                out = run_blocking_query(
+                out = run_blocking_query_releasing(
                     BlockingQuery {
                         engine: retry_engine,
                         principal: retry_principal,
@@ -768,13 +1083,14 @@ where
                         metrics,
                         stream: stream.reborrow(),
                     },
+                    Some(writer_permit),
+                    false,
                     retry_parsed_query,
                     move |engine, parsed_query, principal| {
                         dispatch_retry(engine, parsed_query, principal, true)
                     },
                 )
                 .await;
-                drop(writer_permit);
             }
             (out.0, out.1, out.2)
         }
@@ -800,27 +1116,238 @@ where
     // enforcement. The engine still canonicalizes/parses as needed for plan
     // cache execution, but the server no longer repeats the same parse in
     // three separate routing helpers before reaching it.
-    let stmt_result = parser::parse(&query).map_err(|e| e.to_string());
-    match &stmt_result {
-        Err(message) => {
+    let stmt = match parser::parse(&query) {
+        Err(err) => {
+            let message = err.to_string();
             if let Some(response) = mark_owned_transaction_aborted(&ctx) {
                 return response;
             }
-            return parse_failure_response(message, ctx.metrics, start);
+            return parse_failure_response(&message, ctx.metrics, start);
         }
         Ok(stmt) => {
-            if let Err(denied) = check_statement_permitted(ctx.principal.as_ref(), stmt) {
+            if let Err(denied) = check_statement_permitted(ctx.principal.as_ref(), &stmt) {
                 return permission_denied_response(&denied, ctx.metrics, start);
+            }
+            stmt
+        }
+    };
+    let tx_control = transaction_control(&stmt);
+    let autocommit_admission = statement_admission(&stmt);
+    if ctx.tx_permit.is_none()
+        && tx_control.is_none()
+        && autocommit_admission == AdmissionMode::Reader
+        && unique_point_lookup_target(&stmt).is_some()
+    {
+        match try_execute_inline_unique_read(
+            &ctx.engine,
+            ctx.engine_read_only,
+            &ctx.tx_gate,
+            stmt,
+            ctx.result_mode,
+            ctx.query_timeout,
+            query_deadline,
+            ctx.tx_wait_timeout,
+            ctx.metrics,
+            start,
+        )
+        .await
+        {
+            InlineReadOutcome::Done(msg, ticket, term) => return (msg, ticket, term),
+            InlineReadOutcome::EscalateDirtyView => {
+                let writer_permit = match acquire_autocommit_permit(
+                    &ctx.tx_gate,
+                    AdmissionMode::Writer,
+                    ctx.tx_wait_timeout,
+                    ctx.metrics,
+                )
+                .await
+                {
+                    Ok(permit) => permit,
+                    Err(response) => return (response, None, None),
+                };
+                let out = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: ctx.stream,
+                    },
+                    Some(writer_permit),
+                    false,
+                    query,
+                    |engine, query, _principal| {
+                        execute_write_deferred(&engine, |eng| eng.execute_powql(&query))
+                    },
+                )
+                .await;
+                return (out.0, out.1, out.2);
+            }
+            InlineReadOutcome::Fallback(fallback_stmt, permit) => {
+                let parsed_query = Arc::new(ParsedPowql {
+                    query,
+                    can_try_read: true,
+                    is_rollback: false,
+                    stmt: Mutex::new(Some(*fallback_stmt)),
+                });
+                let retry_engine = Arc::clone(&ctx.engine);
+                let retry_parsed_query = Arc::clone(&parsed_query);
+                let retry_principal = ctx.principal.clone();
+                let mut stream = ctx.stream;
+                let mut out = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: stream.reborrow(),
+                    },
+                    Some(permit),
+                    false,
+                    parsed_query,
+                    |engine, parsed_query: Arc<ParsedPowql>, _principal| {
+                        dispatch_powql_owned(
+                            &engine,
+                            &parsed_query.query,
+                            parsed_query.can_try_read,
+                            parsed_query.is_rollback,
+                            &parsed_query.stmt,
+                            false,
+                        )
+                    },
+                )
+                .await;
+                if ctx.engine_read_only && out.3 {
+                    out.0 = readonly_terminal_message();
+                    out.3 = false;
+                }
+                if out.3 {
+                    let writer_permit = match acquire_autocommit_permit(
+                        &ctx.tx_gate,
+                        AdmissionMode::Writer,
+                        ctx.tx_wait_timeout,
+                        ctx.metrics,
+                    )
+                    .await
+                    {
+                        Ok(permit) => permit,
+                        Err(response) => return (response, None, None),
+                    };
+                    out = run_blocking_query_releasing(
+                        BlockingQuery {
+                            engine: retry_engine,
+                            principal: retry_principal,
+                            result_mode: ctx.result_mode,
+                            query_timeout: ctx.query_timeout,
+                            query_deadline,
+                            metrics: ctx.metrics,
+                            stream: stream.reborrow(),
+                        },
+                        Some(writer_permit),
+                        false,
+                        retry_parsed_query,
+                        |engine, parsed_query: Arc<ParsedPowql>, _principal| {
+                            dispatch_powql_owned(
+                                &engine,
+                                &parsed_query.query,
+                                parsed_query.can_try_read,
+                                parsed_query.is_rollback,
+                                &parsed_query.stmt,
+                                true,
+                            )
+                        },
+                    )
+                    .await;
+                }
+                return (out.0, out.1, out.2);
             }
         }
     }
-    let parsed_query = Arc::new((query, stmt_result));
-    let tx_control = parsed_transaction_control(&parsed_query.1);
-    let autocommit_admission = parsed_query
-        .1
-        .as_ref()
-        .map(statement_admission)
-        .unwrap_or(AdmissionMode::Writer);
+    if ctx.tx_permit.is_none()
+        && !ctx.engine_read_only
+        && tx_control.is_none()
+        && is_batchable_dml(&stmt)
+    {
+        let defer_single_ticket = has_buffered_next_frame(&ctx.stream);
+        if !ctx.tx_gate.write_batcher.is_active() {
+            if let Ok(permit) = ctx
+                .tx_gate
+                .try_acquire_many_owned(ctx.tx_gate.permit_count())
+            {
+                let mut stream = ctx.stream;
+                let (stmt, permit) = if !defer_single_ticket {
+                    match ctx
+                        .tx_gate
+                        .write_batcher
+                        .try_execute_direct_inline(
+                            &ctx.engine,
+                            stmt,
+                            permit,
+                            ctx.result_mode,
+                            ctx.query_timeout,
+                            query_deadline,
+                            ctx.metrics,
+                            start,
+                            stream.reborrow(),
+                        )
+                        .await
+                    {
+                        Ok(done) => return done,
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    (stmt, permit)
+                };
+                let (resp, ticket, termination, _) = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream,
+                    },
+                    Some(permit),
+                    !defer_single_ticket,
+                    stmt,
+                    |engine, stmt, _principal| {
+                        execute_write_deferred(&engine, |eng| eng.execute_statement(stmt))
+                    },
+                )
+                .await;
+                return (resp, ticket, termination);
+            }
+        }
+        return ctx
+            .tx_gate
+            .write_batcher
+            .execute_batched(
+                ctx.engine,
+                &ctx.tx_gate,
+                stmt,
+                defer_single_ticket,
+                ctx.result_mode,
+                ctx.query_timeout,
+                query_deadline,
+                ctx.tx_wait_timeout,
+                ctx.metrics,
+                ctx.stream,
+            )
+            .await;
+    }
+    let can_try_read = autocommit_admission == AdmissionMode::Reader;
+    let is_rollback = tx_control == Some(TransactionControl::Rollback);
+    let parsed_query = Arc::new(ParsedPowql {
+        query,
+        can_try_read,
+        is_rollback,
+        stmt: Mutex::new(Some(stmt)),
+    });
     run_wire_query_state_machine(
         ctx,
         ParsedFrame {
@@ -829,15 +1356,13 @@ where
             autocommit_admission,
             query_deadline,
         },
-        |engine,
-         parsed_query: Arc<(String, Result<powdb_query::ast::Statement, String>)>,
-         principal: Option<Principal>,
-         allow| {
-            dispatch_query_parsed(
+        |engine, parsed_query: Arc<ParsedPowql>, _principal: Option<Principal>, allow| {
+            dispatch_powql_owned(
                 &engine,
-                &parsed_query.0,
-                &parsed_query.1,
-                principal.as_ref(),
+                &parsed_query.query,
+                parsed_query.can_try_read,
+                parsed_query.is_rollback,
+                &parsed_query.stmt,
                 allow,
             )
         },
@@ -918,27 +1443,244 @@ where
     let start = Instant::now();
     let query_deadline = start + ctx.query_timeout;
     let bound: Vec<powdb_query::ast::ParamValue> = params.iter().map(wire_param_to_value).collect();
-    let stmt_result = parser::parse_with_params(&query, &bound).map_err(|e| e.to_string());
-    match &stmt_result {
-        Err(message) => {
+    let stmt = match parser::parse_with_params(&query, &bound) {
+        Err(err) => {
+            let message = err.to_string();
             if let Some(response) = mark_owned_transaction_aborted(&ctx) {
                 return response;
             }
-            return parse_failure_response(message, ctx.metrics, start);
+            return parse_failure_response(&message, ctx.metrics, start);
         }
         Ok(stmt) => {
-            if let Err(denied) = check_statement_permitted(ctx.principal.as_ref(), stmt) {
+            if let Err(denied) = check_statement_permitted(ctx.principal.as_ref(), &stmt) {
                 return permission_denied_response(&denied, ctx.metrics, start);
+            }
+            stmt
+        }
+    };
+    let tx_control = transaction_control(&stmt);
+    let autocommit_admission = statement_admission(&stmt);
+    if ctx.tx_permit.is_none()
+        && tx_control.is_none()
+        && autocommit_admission == AdmissionMode::Reader
+        && unique_point_lookup_target(&stmt).is_some()
+    {
+        match try_execute_inline_unique_read(
+            &ctx.engine,
+            ctx.engine_read_only,
+            &ctx.tx_gate,
+            stmt,
+            ctx.result_mode,
+            ctx.query_timeout,
+            query_deadline,
+            ctx.tx_wait_timeout,
+            ctx.metrics,
+            start,
+        )
+        .await
+        {
+            InlineReadOutcome::Done(msg, ticket, term) => return (msg, ticket, term),
+            InlineReadOutcome::EscalateDirtyView => {
+                let writer_permit = match acquire_autocommit_permit(
+                    &ctx.tx_gate,
+                    AdmissionMode::Writer,
+                    ctx.tx_wait_timeout,
+                    ctx.metrics,
+                )
+                .await
+                {
+                    Ok(permit) => permit,
+                    Err(response) => return (response, None, None),
+                };
+                let out = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: ctx.stream,
+                    },
+                    Some(writer_permit),
+                    false,
+                    (query, bound),
+                    |engine, (query, bound), _principal| {
+                        execute_write_deferred(&engine, |eng| {
+                            eng.execute_powql_with_params(&query, &bound)
+                        })
+                    },
+                )
+                .await;
+                return (out.0, out.1, out.2);
+            }
+            InlineReadOutcome::Fallback(fallback_stmt, permit) => {
+                let parsed_query = Arc::new(ParsedPowqlParams {
+                    query,
+                    bound,
+                    can_try_read: true,
+                    is_rollback: false,
+                    stmt: Mutex::new(Some(*fallback_stmt)),
+                });
+                let retry_engine = Arc::clone(&ctx.engine);
+                let retry_parsed_query = Arc::clone(&parsed_query);
+                let retry_principal = ctx.principal.clone();
+                let mut stream = ctx.stream;
+                let mut out = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: stream.reborrow(),
+                    },
+                    Some(permit),
+                    false,
+                    parsed_query,
+                    |engine, parsed_query: Arc<ParsedPowqlParams>, _principal| {
+                        dispatch_powql_with_params_owned(
+                            &engine,
+                            &parsed_query.query,
+                            &parsed_query.bound,
+                            parsed_query.can_try_read,
+                            parsed_query.is_rollback,
+                            &parsed_query.stmt,
+                            false,
+                        )
+                    },
+                )
+                .await;
+                if ctx.engine_read_only && out.3 {
+                    out.0 = readonly_terminal_message();
+                    out.3 = false;
+                }
+                if out.3 {
+                    let writer_permit = match acquire_autocommit_permit(
+                        &ctx.tx_gate,
+                        AdmissionMode::Writer,
+                        ctx.tx_wait_timeout,
+                        ctx.metrics,
+                    )
+                    .await
+                    {
+                        Ok(permit) => permit,
+                        Err(response) => return (response, None, None),
+                    };
+                    out = run_blocking_query_releasing(
+                        BlockingQuery {
+                            engine: retry_engine,
+                            principal: retry_principal,
+                            result_mode: ctx.result_mode,
+                            query_timeout: ctx.query_timeout,
+                            query_deadline,
+                            metrics: ctx.metrics,
+                            stream: stream.reborrow(),
+                        },
+                        Some(writer_permit),
+                        false,
+                        retry_parsed_query,
+                        |engine, parsed_query: Arc<ParsedPowqlParams>, _principal| {
+                            dispatch_powql_with_params_owned(
+                                &engine,
+                                &parsed_query.query,
+                                &parsed_query.bound,
+                                parsed_query.can_try_read,
+                                parsed_query.is_rollback,
+                                &parsed_query.stmt,
+                                true,
+                            )
+                        },
+                    )
+                    .await;
+                }
+                return (out.0, out.1, out.2);
             }
         }
     }
-    let parsed_query = Arc::new((query, bound, stmt_result));
-    let tx_control = parsed_transaction_control(&parsed_query.2);
-    let autocommit_admission = parsed_query
-        .2
-        .as_ref()
-        .map(statement_admission)
-        .unwrap_or(AdmissionMode::Writer);
+    if ctx.tx_permit.is_none()
+        && !ctx.engine_read_only
+        && tx_control.is_none()
+        && is_batchable_dml(&stmt)
+    {
+        let defer_single_ticket = has_buffered_next_frame(&ctx.stream);
+        if !ctx.tx_gate.write_batcher.is_active() {
+            if let Ok(permit) = ctx
+                .tx_gate
+                .try_acquire_many_owned(ctx.tx_gate.permit_count())
+            {
+                let mut stream = ctx.stream;
+                let (stmt, permit) = if !defer_single_ticket {
+                    match ctx
+                        .tx_gate
+                        .write_batcher
+                        .try_execute_direct_inline(
+                            &ctx.engine,
+                            stmt,
+                            permit,
+                            ctx.result_mode,
+                            ctx.query_timeout,
+                            query_deadline,
+                            ctx.metrics,
+                            start,
+                            stream.reborrow(),
+                        )
+                        .await
+                    {
+                        Ok(done) => return done,
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    (stmt, permit)
+                };
+                let (resp, ticket, termination, _) = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream,
+                    },
+                    Some(permit),
+                    !defer_single_ticket,
+                    stmt,
+                    |engine, stmt, _principal| {
+                        execute_write_deferred(&engine, |eng| eng.execute_statement(stmt))
+                    },
+                )
+                .await;
+                return (resp, ticket, termination);
+            }
+        }
+        return ctx
+            .tx_gate
+            .write_batcher
+            .execute_batched(
+                ctx.engine,
+                &ctx.tx_gate,
+                stmt,
+                defer_single_ticket,
+                ctx.result_mode,
+                ctx.query_timeout,
+                query_deadline,
+                ctx.tx_wait_timeout,
+                ctx.metrics,
+                ctx.stream,
+            )
+            .await;
+    }
+    let can_try_read = autocommit_admission == AdmissionMode::Reader;
+    let is_rollback = tx_control == Some(TransactionControl::Rollback);
+    let parsed_query = Arc::new(ParsedPowqlParams {
+        query,
+        bound,
+        can_try_read,
+        is_rollback,
+        stmt: Mutex::new(Some(stmt)),
+    });
     run_wire_query_state_machine(
         ctx,
         ParsedFrame {
@@ -947,20 +1689,14 @@ where
             autocommit_admission,
             query_deadline,
         },
-        |engine,
-         parsed_query: Arc<(
-            String,
-            Vec<powdb_query::ast::ParamValue>,
-            Result<powdb_query::ast::Statement, String>,
-        )>,
-         principal: Option<Principal>,
-         allow| {
-            dispatch_query_with_bound_params_parsed(
+        |engine, parsed_query: Arc<ParsedPowqlParams>, _principal: Option<Principal>, allow| {
+            dispatch_powql_with_params_owned(
                 &engine,
-                &parsed_query.0,
-                &parsed_query.1,
-                &parsed_query.2,
-                principal.as_ref(),
+                &parsed_query.query,
+                &parsed_query.bound,
+                parsed_query.can_try_read,
+                parsed_query.is_rollback,
+                &parsed_query.stmt,
                 allow,
             )
         },
@@ -979,10 +1715,30 @@ pub(super) struct DeferredQueryMetric {
 }
 
 /// Durability ticket + the deferred metric of the statement that produced it.
-type PendingDurability = (WalDurabilityTicket, DeferredQueryMetric);
+pub(super) type PendingDurability = (WalDurabilityTicket, DeferredQueryMetric);
 
 pub(super) async fn run_blocking_query<T, F, R>(
     ctx: BlockingQuery<'_, R>,
+    input: T,
+    f: F,
+) -> (
+    Message,
+    Option<PendingDurability>,
+    Option<ConnectionTermination>,
+    bool,
+)
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<RwLock<Engine>>, T, Option<Principal>) -> DispatchOutcome + Send + 'static,
+    R: AsyncRead + Unpin,
+{
+    run_blocking_query_releasing(ctx, None, false, input, f).await
+}
+
+async fn run_blocking_query_releasing<T, F, R>(
+    ctx: BlockingQuery<'_, R>,
+    release_permit: Option<OwnedSemaphorePermit>,
+    settle_ticket_inline: bool,
     input: T,
     f: F,
 ) -> (
@@ -1023,7 +1779,16 @@ where
     let cancel_task = Arc::clone(&cancel);
     let mut handle = tokio::task::spawn_blocking(move || {
         let _cancel_guard = powdb_query::cancel::install(cancel_task);
-        f(engine, input, principal)
+        let (mut result, mut ticket) = f(engine, input, principal);
+        drop(release_permit);
+        if settle_ticket_inline {
+            if let Some(t) = ticket.take() {
+                if t.wait().is_err() && result.is_ok() {
+                    result = Err(QueryError::CommitOutcomeUnknown);
+                }
+            }
+        }
+        (result, ticket)
     });
     let mut exceeded_timeout = false;
     let mut termination = None;
@@ -1037,6 +1802,7 @@ where
     tokio::pin!(timeout);
     let join_result = loop {
         tokio::select! {
+            biased;
             result = &mut handle => break result,
             _ = &mut timeout => {
                 exceeded_timeout = true;

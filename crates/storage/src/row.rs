@@ -158,14 +158,6 @@ fn row_body(data: &[u8]) -> &[u8] {
     }
 }
 
-fn prepend_row_prefix(out: &mut Vec<u8>) {
-    let body_len = out.len();
-    out.resize(body_len + ROW_PREFIX_SIZE, 0);
-    out.copy_within(0..body_len, ROW_PREFIX_SIZE);
-    out[0..4].copy_from_slice(ROW_MAGIC);
-    out[4..6].copy_from_slice(&ROW_FORMAT_VERSION.to_le_bytes());
-}
-
 /// Encode a row of values into the compact binary format.
 ///
 /// Layout: `["PROW": 4 bytes] [version: u16] [body]`. The body keeps the
@@ -301,17 +293,18 @@ pub fn encode_row_into_with_layout(
         "variable data too large: {var_data_size} bytes exceeds 64KB limit"
     );
 
-    // One resize → zeroed buffer. This subsumes: placeholder zeros for
-    // null fixed columns, zero-init of the offset table, and the end
-    // sentinel (implicitly zero if no var cols).
+    // One resize → zeroed buffer including the 6-byte PROW v1 prefix. Writing
+    // the prefix directly at offset 0 avoids a trailing `copy_within` memmove.
     out.clear();
-    out.resize(total_size, 0);
+    out.resize(ROW_PREFIX_SIZE + total_size, 0);
+    out[0..4].copy_from_slice(ROW_MAGIC);
+    out[4..6].copy_from_slice(&ROW_FORMAT_VERSION.to_le_bytes());
 
     // Length prefix.
-    out[0..2].copy_from_slice(&(total_size as u16).to_le_bytes());
+    out[ROW_PREFIX_SIZE..ROW_PREFIX_SIZE + 2].copy_from_slice(&(total_size as u16).to_le_bytes());
 
     // Bitmap — bulk copy from the stack/heap scratch buffer.
-    let bitmap_start = 2;
+    let bitmap_start = ROW_PREFIX_SIZE + 2;
     out[bitmap_start..bitmap_start + bitmap_size].copy_from_slice(bitmap_slice);
 
     let fixed_start = bitmap_start + bitmap_size;
@@ -381,8 +374,7 @@ pub fn encode_row_into_with_layout(
     let end_pos = offsets_start + off_slot * 2;
     out[end_pos..end_pos + 2].copy_from_slice(&var_cursor.to_le_bytes());
 
-    debug_assert_eq!(out.len(), total_size);
-    prepend_row_prefix(out);
+    debug_assert_eq!(out.len(), ROW_PREFIX_SIZE + total_size);
 }
 
 /// Fallible version of [`encode_row_into_with_layout`] — returns an error
@@ -472,13 +464,13 @@ pub fn try_encode_row_into_with_layout(
         ));
     }
 
-    // Delegate to the infallible version now that bounds are verified.
-    // The data is already validated above, so the infallible path won't
-    // encounter any truncation.
+    // Write prefix + body directly into `out` without a trailing memmove.
     out.clear();
-    out.resize(total_size, 0);
-    out[0..2].copy_from_slice(&(total_size as u16).to_le_bytes());
-    let bitmap_start = 2;
+    out.resize(ROW_PREFIX_SIZE + total_size, 0);
+    out[0..4].copy_from_slice(ROW_MAGIC);
+    out[4..6].copy_from_slice(&ROW_FORMAT_VERSION.to_le_bytes());
+    out[ROW_PREFIX_SIZE..ROW_PREFIX_SIZE + 2].copy_from_slice(&(total_size as u16).to_le_bytes());
+    let bitmap_start = ROW_PREFIX_SIZE + 2;
     out[bitmap_start..bitmap_start + bitmap_size].copy_from_slice(bitmap_slice);
 
     let fixed_start = bitmap_start + bitmap_size;
@@ -543,8 +535,7 @@ pub fn try_encode_row_into_with_layout(
     let end_pos = offsets_start + off_slot * 2;
     out[end_pos..end_pos + 2].copy_from_slice(&var_cursor.to_le_bytes());
 
-    debug_assert_eq!(out.len(), total_size);
-    prepend_row_prefix(out);
+    debug_assert_eq!(out.len(), ROW_PREFIX_SIZE + total_size);
     Ok(())
 }
 
@@ -854,6 +845,102 @@ pub fn patch_var_column_in_place(
     bytes[base..base + 2].copy_from_slice(&(new_body_len as u16).to_le_bytes());
 
     Some(new_row_len as u16)
+}
+
+/// Patch a single variable-length column from an encoded v0/v1 row into `out`,
+/// supporting both shrink and grow without decoding or re-encoding any other
+/// column. Returns `None` if the row is v2 (spilled) or the patched row would
+/// exceed [`crate::page::MAX_ROW_DATA_SIZE`] (or u16 body/var-data limits),
+/// signaling the caller to fall back to the full reassembling encode path.
+#[inline]
+pub fn patch_var_column_into(
+    old_bytes: &[u8],
+    layout: &RowLayout,
+    col_idx: usize,
+    new_value: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if row_is_v2(old_bytes) {
+        return None;
+    }
+    let base = row_body_offset(old_bytes).ok()?;
+    let var_idx = layout.var_index[col_idx]?;
+    let n_var = layout.n_var;
+
+    let offset_table_start = base + 2 + layout.bitmap_size + layout.fixed_region_size;
+    let var_data_start = offset_table_start + (n_var + 1) * 2;
+    if var_data_start > old_bytes.len() {
+        return None;
+    }
+
+    let off_pos = offset_table_start + var_idx * 2;
+    let next_off_pos = offset_table_start + (var_idx + 1) * 2;
+    let end_off_pos = offset_table_start + n_var * 2;
+    let old_var_offset =
+        u16::from_le_bytes(old_bytes[off_pos..off_pos + 2].try_into().ok()?) as usize;
+    let old_var_next =
+        u16::from_le_bytes(old_bytes[next_off_pos..next_off_pos + 2].try_into().ok()?) as usize;
+    let old_var_total =
+        u16::from_le_bytes(old_bytes[end_off_pos..end_off_pos + 2].try_into().ok()?) as usize;
+    if old_var_offset > old_var_next || var_data_start + old_var_next > old_bytes.len() {
+        return None;
+    }
+
+    let old_var_len = old_var_next - old_var_offset;
+    let new_var_len = new_value.map(|v| v.len()).unwrap_or(0);
+    let new_var_total = old_var_total
+        .checked_sub(old_var_len)?
+        .checked_add(new_var_len)?;
+    let new_row_len = old_bytes
+        .len()
+        .checked_sub(old_var_len)?
+        .checked_add(new_var_len)?;
+    let new_body_len = new_row_len.checked_sub(base)?;
+
+    if new_row_len > crate::page::MAX_ROW_DATA_SIZE
+        || new_body_len > u16::MAX as usize
+        || new_var_total > u16::MAX as usize
+    {
+        return None;
+    }
+
+    out.clear();
+    out.reserve(new_row_len);
+
+    // 1. Copy everything up through the unchanged offset-table prefix (0..=var_idx).
+    let unchanged_off_end = next_off_pos;
+    out.extend_from_slice(&old_bytes[..unchanged_off_end]);
+
+    // 2. Patch the 2-byte body length prefix and null bitmap bit in place.
+    out[base..base + 2].copy_from_slice(&(new_body_len as u16).to_le_bytes());
+    let bitmap_byte = base + 2 + col_idx / 8;
+    let bit_mask = 1u8 << (col_idx % 8);
+    if new_value.is_none() {
+        out[bitmap_byte] |= bit_mask;
+    } else {
+        out[bitmap_byte] &= !bit_mask;
+    }
+
+    // 3. Emit adjusted offsets for var_idx+1..=n_var.
+    let delta_isize = new_var_len as isize - old_var_len as isize;
+    for vi in (var_idx + 1)..=n_var {
+        let pos = offset_table_start + vi * 2;
+        let old_off = u16::from_le_bytes(old_bytes[pos..pos + 2].try_into().ok()?) as isize;
+        let new_off = (old_off + delta_isize) as u16;
+        out.extend_from_slice(&new_off.to_le_bytes());
+    }
+
+    // 4. Emit var data before col_idx, new payload, and var data after col_idx.
+    let old_var_abs_start = var_data_start + old_var_offset;
+    let old_var_abs_end = var_data_start + old_var_next;
+    out.extend_from_slice(&old_bytes[var_data_start..old_var_abs_start]);
+    if let Some(v) = new_value {
+        out.extend_from_slice(v);
+    }
+    out.extend_from_slice(&old_bytes[old_var_abs_end..]);
+
+    debug_assert_eq!(out.len(), new_row_len);
+    Some(())
 }
 
 /// Decode a row from its compact binary format back into Values.
@@ -2183,5 +2270,98 @@ mod tests {
         assert_eq!(decoded[1], Value::Int(99));
         assert_eq!(decoded[2], Value::Bytes(b));
         assert_eq!(decoded[3], Value::Empty);
+    }
+
+    #[test]
+    fn patch_var_column_into_matches_full_reencode() {
+        let schema = Schema {
+            table_name: "Post".into(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    type_id: TypeId::Int,
+                    required: true,
+                    position: 0,
+                },
+                ColumnDef {
+                    name: "user_id".into(),
+                    type_id: TypeId::Str,
+                    required: true,
+                    position: 1,
+                },
+                ColumnDef {
+                    name: "status".into(),
+                    type_id: TypeId::Str,
+                    required: false,
+                    position: 2,
+                },
+                ColumnDef {
+                    name: "score".into(),
+                    type_id: TypeId::Int,
+                    required: false,
+                    position: 3,
+                },
+                ColumnDef {
+                    name: "title".into(),
+                    type_id: TypeId::Str,
+                    required: false,
+                    position: 4,
+                },
+            ],
+        };
+        let layout = RowLayout::new(&schema);
+        let base_row = vec![
+            Value::Int(42),
+            Value::Str("u001".into()),
+            Value::Str("draft".into()),
+            Value::Int(77),
+            Value::Str("hello world".into()),
+        ];
+        let mut encoded = Vec::new();
+        encode_row_into_with_layout(&schema, &layout, &base_row, &mut encoded);
+
+        let cases: &[(usize, Value, Option<&[u8]>)] = &[
+            (2, Value::Str("flagged".into()), Some(b"flagged")), // grow middle var
+            (2, Value::Str("ok".into()), Some(b"ok")),           // shrink middle var
+            (2, Value::Str("12345".into()), Some(b"12345")),     // same-size middle var
+            (2, Value::Empty, None),                             // non-null -> null
+            (1, Value::Str("user_long_id".into()), Some(b"user_long_id")), // grow first var
+            (
+                4,
+                Value::Str("much longer trailing title!".into()),
+                Some(b"much longer trailing title!"),
+            ), // grow last var
+        ];
+
+        let mut patched = Vec::new();
+        let mut expected = Vec::new();
+        for (col_idx, new_val, new_bytes) in cases {
+            assert!(
+                patch_var_column_into(&encoded, &layout, *col_idx, *new_bytes, &mut patched)
+                    .is_some()
+            );
+            let mut want_row = base_row.clone();
+            want_row[*col_idx] = new_val.clone();
+            encode_row_into_with_layout(&schema, &layout, &want_row, &mut expected);
+            assert_eq!(
+                patched, expected,
+                "patch_var_column_into mismatch for col {col_idx} -> {new_val:?}"
+            );
+        }
+
+        // Also test null -> non-null growth.
+        let mut null_row = base_row.clone();
+        null_row[2] = Value::Empty;
+        encode_row_into_with_layout(&schema, &layout, &null_row, &mut encoded);
+        assert!(
+            patch_var_column_into(&encoded, &layout, 2, Some(b"flagged"), &mut patched).is_some()
+        );
+        let mut want_row = base_row.clone();
+        want_row[2] = Value::Str("flagged".into());
+        encode_row_into_with_layout(&schema, &layout, &want_row, &mut expected);
+        assert_eq!(
+            patched, expected,
+            "null -> non-null patch must match full encode"
+        );
     }
 }
