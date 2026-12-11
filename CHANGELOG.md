@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Reduced WAL and bulk-write overhead at default durability (`WalSyncMode::Full`) without changing the on-disk, WAL, or wire formats:
+  - Explicit transactions now flush and `fdatasync` once at `commit` rather than syncing `BEGIN` and each mid-transaction statement, while tracking pending WAL size incrementally instead of calling `fstat` per commit.
+  - WAL record appends buffer through a 64 KiB `BufWriter`, stream CRC32 directly from record fields, and reuse encoding scratch buffers instead of allocating per row.
+  - Bulk multi-row inserts, filter updates, and filter deletes batch non-unique secondary index maintenance (`delete_many_sorted` and `insert_many_sorted`), skip duplicate uniqueness preflights, reuse column-resolution and value buffers, skip unmatched heap pages during bulk scans, and avoid full row re-encoding on single-column variable-length updates.
+  - Single-row literal `insert` statements now resolve directly through the plan cache on repeated shapes.
+- Improved concurrent TCP server throughput and mixed read/write latency:
+  - Fixed `INFO`-level query logging bypassing the plan cache, eliminated double parsing on the server query path, enabled `TCP_NODELAY`, and added zero-copy frame decoding and single-buffer wire encoding (`Message::encode_into`).
+  - Added `WriteBatcher` group commit for contended autocommit DML statements, coalescing concurrent writes under one write lock and performing the shared `fdatasync` after releasing the engine lock and transaction gate so readers proceed without waiting on disk flush.
+  - Added an inline unique-index point-lookup path and lazy socket timeouts so uncontended server reads avoid `spawn_blocking` and timer-wheel allocations.
+
 ## [0.30.0] - 2026-12-11
 
 This minor release makes `like` escapes work, makes overflow integrity checks
