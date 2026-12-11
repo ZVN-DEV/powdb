@@ -730,7 +730,7 @@ struct ConjunctionCandidate {
     total_work: u64,
     /// Kind tie-breaker when `total_work` is equal:
     /// 0 = unique eq, 1 = non-unique eq, 2 = range, 3 = IN-list.
-    kind_rank: u8,
+    path_rank: u8,
 }
 
 /// Only positive membership conjuncts matching `alias` (or bare columns when
@@ -871,11 +871,11 @@ fn lower_filtered_scan(
         for (i, conjunct) in conjuncts.iter().enumerate() {
             if let Some(scan) = try_extract_eq_index_key_with_alias(table, alias, conjunct) {
                 if let Some(scan) = coerce_candidate_keys(catalog, scan) {
-                    if let Some(kind_rank) = eq_candidate_kind(catalog, &scan) {
+                    if let Some(path_rank) = eq_candidate_kind(catalog, &scan) {
                         let has_residual = conjuncts.len() > 1;
-                        if kind_rank == 0 {
+                        if path_rank == 0 {
                             // Unique equality guarantees <= 1 row and wins any
-                            // tie on `kind_rank`; short-circuit without walking
+                            // tie on `path_rank`; short-circuit without walking
                             // other candidates' B-trees.
                             let total_work =
                                 estimate_candidate_work(1, 1, has_residual, false, sort_limit);
@@ -884,7 +884,7 @@ fn lower_filtered_scan(
                                 plan: scan,
                                 consumed: vec![i],
                                 total_work,
-                                kind_rank: 0,
+                                path_rank: 0,
                             });
                             break;
                         }
@@ -909,7 +909,7 @@ fn lower_filtered_scan(
                             plan: scan,
                             consumed: vec![i],
                             total_work,
-                            kind_rank,
+                            path_rank,
                         });
                     }
                 }
@@ -917,7 +917,7 @@ fn lower_filtered_scan(
         }
     }
 
-    let has_unique_winner = candidates.first().is_some_and(|c| c.kind_rank == 0);
+    let has_unique_winner = candidates.first().is_some_and(|c| c.path_rank == 0);
 
     if allow_eq_and_range && !has_unique_winner {
         // 2. Range candidates: merge first lower and first upper bound per
@@ -987,7 +987,7 @@ fn lower_filtered_scan(
                 plan: scan,
                 consumed,
                 total_work,
-                kind_rank: 2,
+                path_rank: 2,
             });
         }
     }
@@ -1006,7 +1006,7 @@ fn lower_filtered_scan(
                     plan: scan,
                     consumed: vec![i],
                     total_work,
-                    kind_rank: 3,
+                    path_rank: 3,
                 });
             }
         }
@@ -1017,7 +1017,7 @@ fn lower_filtered_scan(
     let winner = candidates
         .into_iter()
         .enumerate()
-        .min_by_key(|(build_order, c)| (c.total_work, c.kind_rank, *build_order))?
+        .min_by_key(|(build_order, c)| (c.total_work, c.path_rank, *build_order))?
         .1;
 
     let wrapped_scan = match alias {
@@ -1723,6 +1723,148 @@ fn explain_scalar_link_cardinality(
     }
 }
 
+/// Parent cardinality classification used by `EXPLAIN` to describe which
+/// access path `assemble_nested_arrays` selects for a nested child block.
+#[derive(Clone, Copy)]
+enum NestedParentRows {
+    /// Bounded upper-bound estimate of parent keys (from an index scan or LIMIT).
+    Bounded(u64),
+    /// Unfiltered full scan of the parent table.
+    FullScan,
+    /// Filtered or compound parent whose runtime key count determines whether
+    /// child index probes beat a full child scan.
+    FilteredUnknown,
+}
+
+fn estimate_parent_rows_for_explain(catalog: &Catalog, plan: &PlanNode) -> NestedParentRows {
+    match plan {
+        PlanNode::IndexScan { table, column, key } => {
+            if catalog.has_index(table, column) {
+                let unique = catalog.is_index_unique(table, column) == Some(true);
+                let est = column_eq_est_bounded(catalog, table, column, key, unique);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            if catalog.has_index(table, column) {
+                let unique = catalog.is_index_unique(table, column) == Some(true);
+                let mut total = 0u64;
+                for key in keys {
+                    let est = column_eq_est_bounded(catalog, table, column, key, unique);
+                    if est == UNKNOWN_EST {
+                        return NestedParentRows::FilteredUnknown;
+                    }
+                    total = total.saturating_add(est);
+                }
+                return NestedParentRows::Bounded(total);
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::RangeScan { table, column, .. } => {
+            if catalog.has_index(table, column) {
+                let est = range_candidate_est_bounded(catalog, plan);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::ExprIndexScan { table, path, key } => {
+            if let Some(meta) = resolve_expression_index(catalog, table, path) {
+                let est = expr_eq_est_bounded(catalog, table, meta.index_id, meta.unique, key);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::Limit { input, count } => {
+            let lim = match count {
+                Expr::Literal(crate::ast::Literal::Int(v)) if *v >= 0 => Some(*v as u64),
+                _ => None,
+            };
+            match (estimate_parent_rows_for_explain(catalog, input), lim) {
+                (NestedParentRows::Bounded(est), Some(n)) => NestedParentRows::Bounded(est.min(n)),
+                (_, Some(n)) => NestedParentRows::Bounded(n),
+                (other, None) => other,
+            }
+        }
+        PlanNode::Filter { input, .. } => match estimate_parent_rows_for_explain(catalog, input) {
+            NestedParentRows::Bounded(est) => NestedParentRows::Bounded(est),
+            NestedParentRows::FullScan | NestedParentRows::FilteredUnknown => {
+                NestedParentRows::FilteredUnknown
+            }
+        },
+        PlanNode::Alias { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Offset { input, .. }
+        | PlanNode::Distinct { input }
+        | PlanNode::Project { input, .. } => estimate_parent_rows_for_explain(catalog, input),
+        PlanNode::SeqScan { .. } | PlanNode::AliasScan { .. } => NestedParentRows::FullScan,
+        _ => NestedParentRows::FilteredUnknown,
+    }
+}
+
+/// Format the child access path (`IndexProbe` vs `SeqScan`) using the same
+/// index-presence and 4x selectivity rule as `Engine::child_index_probe_pays_off`.
+fn format_nested_child_access(
+    catalog: &Catalog,
+    table: &str,
+    column: &str,
+    parent_rows: NestedParentRows,
+) -> (String, NestedParentRows) {
+    if !catalog.has_index(table, column) {
+        return (
+            format!("SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        );
+    }
+    let Some(stats) = catalog.index_stats(table, column) else {
+        return (
+            format!("SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        );
+    };
+    if stats.distinct_keys == 0 {
+        return (
+            format!("IndexProbe({table}.{column})"),
+            NestedParentRows::Bounded(0),
+        );
+    }
+    let avg_bucket = stats.total_entries.div_ceil(stats.distinct_keys);
+    match parent_rows {
+        NestedParentRows::Bounded(n_keys) => {
+            let est_fetch = n_keys.saturating_mul(avg_bucket);
+            if est_fetch.saturating_mul(4) <= stats.total_entries {
+                (
+                    format!("IndexProbe({table}.{column})"),
+                    NestedParentRows::Bounded(est_fetch),
+                )
+            } else {
+                (
+                    format!("SeqScan({table}, index={table}.{column} too broad)"),
+                    NestedParentRows::Bounded(est_fetch),
+                )
+            }
+        }
+        NestedParentRows::FullScan => (
+            format!("SeqScan({table}, index={table}.{column} skipped for full parent scan)"),
+            NestedParentRows::FullScan,
+        ),
+        NestedParentRows::FilteredUnknown => (
+            format!("IndexProbe({table}.{column}) if selective else SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        ),
+    }
+}
+
 /// Format a `PlanNode` tree as a human-readable, indented text
 /// representation. Used by the `EXPLAIN` command.
 /// Append one nested projection's EXPLAIN line (and, recursively, its
@@ -1735,6 +1877,7 @@ fn format_nested_projection(
     catalog: &Catalog,
     owner: Option<&str>,
     nested: &NestedProjection,
+    parent_rows: NestedParentRows,
     depth: usize,
     out: &mut String,
 ) {
@@ -1747,19 +1890,39 @@ fn format_nested_projection(
     // of a to-one link is refused at execution, so printing "to-many link" for
     // one was EXPLAIN contradicting the run it was explaining.
     if let Some(via) = &nested.via_link {
+        let cardinality = explain_link_cardinality(catalog, owner, &via.link_name);
+        let (access_suffix, child_parent_rows) = if cardinality == "to-many" {
+            if let Some(link) = owner.and_then(|o| catalog.link(o, &via.link_name)) {
+                let (access, next_rows) = format_nested_child_access(
+                    catalog,
+                    &link.target_type,
+                    &link.target_key,
+                    parent_rows,
+                );
+                (format!(" access={access}"), next_rows)
+            } else {
+                (String::new(), NestedParentRows::FilteredUnknown)
+            }
+        } else {
+            (String::new(), NestedParentRows::FilteredUnknown)
+        };
         let _ = writeln!(
             out,
             "{indent}nested {}: {} link {}.{} (child table + correlation \
-             resolved from catalog at execution)",
-            nested.name,
-            explain_link_cardinality(catalog, owner, &via.link_name),
-            via.outer_alias,
-            via.link_name
+             resolved from catalog at execution){}",
+            nested.name, cardinality, via.outer_alias, via.link_name, access_suffix
         );
         let child_owner = explain_link_target(catalog, owner, &via.link_name);
         for field in &nested.fields {
             if let NestedField::Nested(inner) = field {
-                format_nested_projection(catalog, child_owner, inner, depth + 1, out);
+                format_nested_projection(
+                    catalog,
+                    child_owner,
+                    inner,
+                    child_parent_rows,
+                    depth + 1,
+                    out,
+                );
             }
         }
         return;
@@ -1769,6 +1932,8 @@ fn format_nested_projection(
     } else {
         format!("{}.{}", nested.parent_alias, nested.parent_key)
     };
+    let (access, child_parent_rows) =
+        format_nested_child_access(catalog, &nested.table, &nested.child_key, parent_rows);
     let _ = write!(
         out,
         "{indent}nested {}: {} as {} on {}.{} = {}",
@@ -1797,12 +1962,19 @@ fn format_nested_projection(
     if let Some(offset) = &nested.offset {
         let _ = write!(out, " offset {}", bound(offset));
     }
-    out.push('\n');
+    let _ = writeln!(out, " access={access}");
     // A resolved level names its own child table, and that is what its deeper
     // levels resolve their link names against.
     for field in &nested.fields {
         if let NestedField::Nested(inner) = field {
-            format_nested_projection(catalog, Some(&nested.table), inner, depth + 1, out);
+            format_nested_projection(
+                catalog,
+                Some(&nested.table),
+                inner,
+                child_parent_rows,
+                depth + 1,
+                out,
+            );
         }
     }
 }
@@ -1961,10 +2133,18 @@ pub(crate) fn format_plan_tree(catalog: &Catalog, plan: &PlanNode, depth: usize)
             // the parent scan's table, so EXPLAIN has to use the same one or it
             // is describing a different query.
             let owner = scan_source_table(input);
+            let parent_rows = estimate_parent_rows_for_explain(catalog, input);
             for f in fields {
                 match f {
                     NestedProjectField::Nested(nested) => {
-                        format_nested_projection(catalog, owner, nested, depth + 1, &mut out);
+                        format_nested_projection(
+                            catalog,
+                            owner,
+                            nested,
+                            parent_rows,
+                            depth + 1,
+                            &mut out,
+                        );
                     }
                     NestedProjectField::Link(link) => {
                         // The hop TARGETS are still resolved at execution (the

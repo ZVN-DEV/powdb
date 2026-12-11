@@ -385,3 +385,91 @@ fn selective_range_beats_hot_equality_regardless_of_predicate_order_with_bounded
         "sort+limit ordered range must stop after 5 rows, got {work_sl:?}"
     );
 }
+
+#[test]
+fn explain_shows_nested_child_access_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path()).unwrap();
+
+    engine
+        .execute_powql("type Parent { required unique id: int, user_id: str, title: str }")
+        .unwrap();
+    engine
+        .execute_powql("type Child { required unique id: int, parent_id: int, body: str }")
+        .unwrap();
+    engine
+        .execute_powql("type Grand { required unique id: int, child_id: int, label: str }")
+        .unwrap();
+    engine
+        .execute_powql("alter Parent add index .user_id")
+        .unwrap();
+
+    // Seed 20 parents across 20 users and 40 children so selective parent (1/20)
+    // beats the 4x index-probe threshold while full parent scan skips the index.
+    for i in 0..20 {
+        engine
+            .execute_powql(&format!(
+                r#"insert Parent {{ id := {i}, user_id := "u{i}", title := "t{i}" }}"#
+            ))
+            .unwrap();
+        for j in 0..2 {
+            let cid = i * 2 + j;
+            engine
+                .execute_powql(&format!(
+                    r#"insert Child {{ id := {cid}, parent_id := {i}, body := "b{cid}" }}"#
+                ))
+                .unwrap();
+            engine
+                .execute_powql(&format!(
+                    r#"insert Grand {{ id := {cid}, child_id := {cid}, label := "g{cid}" }}"#
+                ))
+                .unwrap();
+        }
+    }
+
+    let selective_q = r#"Parent as p filter p.user_id = "u3" { p.id, kids: Child as c filter c.parent_id = p.id { c.id, grands: Grand as g filter g.child_id = c.id { g.label } } }"#;
+    let unindexed_plan = explain_text(&mut engine, selective_q);
+    assert!(
+        unindexed_plan.contains("access=SeqScan(Child)"),
+        "unindexed child must explain as SeqScan, got:\n{unindexed_plan}"
+    );
+    assert!(
+        unindexed_plan.contains("access=SeqScan(Grand)"),
+        "unindexed grandchild must explain as SeqScan, got:\n{unindexed_plan}"
+    );
+
+    engine
+        .execute_powql("alter Child add index .parent_id")
+        .unwrap();
+    engine
+        .execute_powql("alter Grand add index .child_id")
+        .unwrap();
+
+    let indexed_plan = explain_text(&mut engine, selective_q);
+    assert!(
+        indexed_plan.contains("access=IndexProbe(Child.parent_id)"),
+        "indexed selective nested child must explain as IndexProbe, got:\n{indexed_plan}"
+    );
+    assert!(
+        indexed_plan.contains("access=IndexProbe(Grand.child_id)"),
+        "indexed selective grandchild must explain as IndexProbe, got:\n{indexed_plan}"
+    );
+
+    // Unfiltered full parent scan skips child index probes.
+    let full_parent_q = "Parent as p { p.id, kids: Child as c filter c.parent_id = p.id { c.id } }";
+    let full_plan = explain_text(&mut engine, full_parent_q);
+    assert!(
+        full_plan
+            .contains("access=SeqScan(Child, index=Child.parent_id skipped for full parent scan)"),
+        "unfiltered parent must explain skipped child index, got:\n{full_plan}"
+    );
+
+    // Unindexed parent filter has runtime-dependent child access.
+    let filtered_unknown_q = r#"Parent as p filter p.title = "t3" { p.id, kids: Child as c filter c.parent_id = p.id { c.id } }"#;
+    let filtered_plan = explain_text(&mut engine, filtered_unknown_q);
+    assert!(
+        filtered_plan
+            .contains("access=IndexProbe(Child.parent_id) if selective else SeqScan(Child)"),
+        "filtered unindexed parent must explain runtime selectivity check, got:\n{filtered_plan}"
+    );
+}
