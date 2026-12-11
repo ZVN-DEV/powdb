@@ -513,3 +513,138 @@ async fn small_pipelined_frames_are_still_read_ahead() {
     );
     drop(dir);
 }
+
+#[tokio::test]
+async fn timeout_lazy_handles_ready_delayed_and_expired_futures() {
+    use crate::handler::wire::timeout_lazy;
+
+    assert_eq!(
+        timeout_lazy(Duration::ZERO, std::future::ready(42usize)).await,
+        Ok(42),
+        "immediately-ready future succeeds even on zero budget"
+    );
+    assert_eq!(
+        timeout_lazy(Duration::ZERO, std::future::pending::<usize>()).await,
+        Err(()),
+        "pending future fails immediately on zero budget"
+    );
+    assert_eq!(
+        timeout_lazy(Duration::from_secs(1), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            7usize
+        })
+        .await,
+        Ok(7),
+        "delayed future completing within budget succeeds"
+    );
+    assert_eq!(
+        timeout_lazy(Duration::from_millis(10), std::future::pending::<usize>()).await,
+        Err(()),
+        "pending future expires when budget elapses"
+    );
+}
+
+#[test]
+fn encode_into_matches_encode_across_reused_buffer() {
+    let mut buf = Vec::new();
+    let messages = [
+        Message::ResultRowsNative {
+            columns: vec!["id".into(), "name".into(), "score".into()],
+            rows: vec![vec![
+                Value::Int(42),
+                Value::Str("alice".into()),
+                Value::Float(9.5),
+            ]],
+        },
+        Message::ResultOk { affected: 1 },
+        Message::ErrorWithClass {
+            message: "constraint violation".into(),
+            class: ErrorClass::ConstraintViolation,
+        },
+        Message::Pong,
+    ];
+    for msg in &messages {
+        msg.encode_into(&mut buf);
+        assert_eq!(buf, msg.encode());
+    }
+}
+
+#[tokio::test]
+async fn inline_unique_point_lookup_returns_rows_and_honors_zero_timeout() {
+    let (dir, engine) = one_row_engine();
+    {
+        let mut eng = engine.write().unwrap();
+        eng.execute_powql("type Item { required unique id: int, required name: str }")
+            .unwrap();
+        eng.execute_powql(r#"insert Item { id := 7, name := "seven" }"#)
+            .unwrap();
+    }
+    let tx_gate = crate::handler::new_tx_gate();
+    let metrics = Arc::new(Metrics::new());
+    let mut tx_permit = None;
+    let mut buffered = Vec::new();
+    let mut pending = InFlightReadAhead::default();
+    let mut reader = tokio::io::BufReader::new(tokio::io::empty());
+
+    let (msg, ticket, term) = crate::handler::query::execute_wire_query(
+        crate::handler::query::QueryContext {
+            engine: Arc::clone(&engine),
+            engine_read_only: false,
+            tx_gate: tx_gate.clone(),
+            tx_permit: &mut tx_permit,
+            principal: None,
+            result_mode: WireResultMode::Native,
+            query_timeout: Duration::from_secs(5),
+            tx_wait_timeout: Duration::from_secs(5),
+            metrics: &metrics,
+            stream: FrameStream {
+                reader: &mut reader,
+                buffered: &mut buffered,
+                pending: &mut pending,
+            },
+        },
+        "Item filter .id = 7".to_string(),
+    )
+    .await;
+    assert!(ticket.is_none());
+    assert!(term.is_none());
+    match msg {
+        Message::ResultRowsNative { columns, rows } => {
+            assert_eq!(columns, vec!["id", "name"]);
+            assert_eq!(rows, vec![vec![Value::Int(7), Value::Str("seven".into())]]);
+        }
+        other => panic!("expected native rows, got {other:?}"),
+    }
+
+    let (msg, _, _) = crate::handler::query::execute_wire_query(
+        crate::handler::query::QueryContext {
+            engine: Arc::clone(&engine),
+            engine_read_only: false,
+            tx_gate,
+            tx_permit: &mut tx_permit,
+            principal: None,
+            result_mode: WireResultMode::Native,
+            query_timeout: Duration::ZERO,
+            tx_wait_timeout: Duration::from_secs(5),
+            metrics: &metrics,
+            stream: FrameStream {
+                reader: &mut reader,
+                buffered: &mut buffered,
+                pending: &mut pending,
+            },
+        },
+        "Item filter .id = 7".to_string(),
+    )
+    .await;
+    assert!(
+        matches!(
+            msg,
+            Message::ErrorWithClass {
+                class: ErrorClass::Timeout,
+                ..
+            }
+        ),
+        "zero query timeout must still time out on inline unique lookup, got {msg:?}"
+    );
+    drop(dir);
+}

@@ -124,6 +124,27 @@ enum KeyKind {
     Composite,
 }
 
+/// Outcome of the leaf-local neighbor check for composite distinct-key
+/// maintenance during `BTree::insert`.
+enum CompositeInsertCheck {
+    NotApplicable,
+    Pending,
+    AlreadyPresent,
+    DefinitelyAbsent,
+    CheckNextLeaf(usize, Value),
+    NeedTreeProbe(Value),
+}
+
+/// Outcome of the leaf-local neighbor check for composite distinct-key
+/// maintenance during `BTree::delete`.
+enum DeletePrefixOutcome {
+    NotApplicable,
+    StillPresent,
+    Gone,
+    CheckNextLeaf(usize),
+    NeedTreeProbe,
+}
+
 /// Value prefix of a composite key: its bytes minus the trailing 8-byte rid.
 /// Non-Bytes or too-short keys yield an empty slice (they never appear in a
 /// well-formed composite tree, but the fallback keeps counting total-safe).
@@ -279,6 +300,68 @@ impl BTree {
         self.distinct_keys = distinct;
     }
 
+    /// Walk `next_leaf` from `start_leaf` until the first non-empty leaf and
+    /// return the composite value prefix of its first key, or `None` if no
+    /// non-empty leaf follows.
+    fn first_non_empty_leaf_prefix(&self, start_leaf: Option<usize>) -> Option<&[u8]> {
+        let mut current = start_leaf;
+        while let Some(id) = current {
+            let Node::Leaf {
+                keys, next_leaf, ..
+            } = &self.nodes[id]
+            else {
+                return None;
+            };
+            if let Some(first) = keys.first() {
+                return Some(composite_prefix_bytes(first));
+            }
+            current = *next_leaf;
+        }
+        None
+    }
+
+    /// Whether any physical key OTHER than `composite` shares its value prefix.
+    /// Used only on the rare left-boundary (`pos == 0`) fallback after a
+    /// composite insert so the common path avoids a second tree descent.
+    fn composite_prefix_has_other(&self, composite: &Value) -> bool {
+        let Value::Bytes(bytes) = composite else {
+            return false;
+        };
+        if bytes.len() < 8 {
+            return false;
+        }
+        let target_prefix = &bytes[..bytes.len() - 8];
+        let mut start_bytes = Vec::with_capacity(bytes.len());
+        start_bytes.extend_from_slice(target_prefix);
+        start_bytes.extend_from_slice(&0u64.to_be_bytes());
+        let start = Value::Bytes(start_bytes);
+
+        let mut node_id = self.root;
+        while let Node::Internal { keys, children } = &self.nodes[node_id] {
+            node_id = children[keys.partition_point(|separator| separator < &start)];
+        }
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            let Node::Leaf {
+                keys, next_leaf, ..
+            } = &self.nodes[id]
+            else {
+                return false;
+            };
+            let pos = keys.partition_point(|k| k < &start);
+            for k in &keys[pos..] {
+                if composite_prefix_bytes(k) != target_prefix {
+                    return false;
+                }
+                if k != composite {
+                    return true;
+                }
+            }
+            current = *next_leaf;
+        }
+        false
+    }
+
     /// Whether any physical key shares the value prefix of `composite`
     /// (composite bytes minus the trailing 8-byte rid). O(tree height): drives
     /// the Composite-mode distinct maintenance (a new prefix on insert, the
@@ -407,18 +490,18 @@ impl BTree {
         // disk write to the next `save_if_dirty` — typically at
         // `Catalog::checkpoint` or on `Drop`.
         self.dirty = true;
-        // Statistics maintenance. In Composite mode the value prefix must be
-        // probed before the recursion mutates the tree; new-vs-replace comes
-        // from the recursion itself (the replace branch reports it), which
-        // saves a second descent on the insert hot path.
-        let prefix_present = match self.key_kind {
-            KeyKind::Raw => false,
-            KeyKind::Composite => self.composite_prefix_present(&key),
-        };
+        // Statistics maintenance. In Composite mode we check immediate leaf
+        // neighbors inside `insert_recursive` so ~99% of inserts avoid a second
+        // descent and allocation; only boundary cases fall back to probing the
+        // next leaf or tree.
         let mut replaced = false;
+        let mut composite_check = match self.key_kind {
+            KeyKind::Raw => CompositeInsertCheck::NotApplicable,
+            KeyKind::Composite => CompositeInsertCheck::Pending,
+        };
         let root = self.root;
         if let Some((mid_key, new_node_id)) =
-            self.insert_recursive(root, key, rid, true, &mut replaced)
+            self.insert_recursive(root, key, rid, true, &mut replaced, &mut composite_check)
         {
             // Root was split — create new root
             let new_root = Node::Internal {
@@ -434,10 +517,22 @@ impl BTree {
         }
         // Raw mode: a non-replacing insert is a new distinct key. Composite
         // mode: a replace implies the (value, rid) pair existed, so the prefix
-        // was present; distinct only advances when the prefix was absent.
+        // was present; distinct only advances when no other entry shares the
+        // prefix.
         let distinct_added = match self.key_kind {
             KeyKind::Raw => !replaced,
-            KeyKind::Composite => !prefix_present,
+            KeyKind::Composite => match composite_check {
+                CompositeInsertCheck::AlreadyPresent => false,
+                CompositeInsertCheck::DefinitelyAbsent => true,
+                CompositeInsertCheck::CheckNextLeaf(next_id, key_copy) => {
+                    self.first_non_empty_leaf_prefix(Some(next_id))
+                        != Some(composite_prefix_bytes(&key_copy))
+                }
+                CompositeInsertCheck::NeedTreeProbe(key_copy) => {
+                    !self.composite_prefix_has_other(&key_copy)
+                }
+                CompositeInsertCheck::NotApplicable | CompositeInsertCheck::Pending => false,
+            },
         };
         if distinct_added {
             self.distinct_keys += 1;
@@ -480,12 +575,14 @@ impl BTree {
             for (stored_key, stored_rid) in pairs {
                 let root = self.root;
                 let mut rebuilt_replaced = false;
+                let mut unused_check = CompositeInsertCheck::NotApplicable;
                 if let Some((mid_key, new_node_id)) = self.insert_recursive(
                     root,
                     stored_key,
                     stored_rid,
                     false,
                     &mut rebuilt_replaced,
+                    &mut unused_check,
                 ) {
                     let new_root_id = self.nodes.len();
                     self.nodes.push(Node::Internal {
@@ -509,10 +606,16 @@ impl BTree {
         // rightmost candidate leaf and would miss copies held in a lower leaf.
         let key_was_present = self.raw_key_present(&key);
         let mut duplicate_replaced = false;
+        let mut unused_check = CompositeInsertCheck::NotApplicable;
         let root = self.root;
-        if let Some((mid_key, new_node_id)) =
-            self.insert_recursive(root, key, rid, false, &mut duplicate_replaced)
-        {
+        if let Some((mid_key, new_node_id)) = self.insert_recursive(
+            root,
+            key,
+            rid,
+            false,
+            &mut duplicate_replaced,
+            &mut unused_check,
+        ) {
             let new_root = Node::Internal {
                 keys: vec![mid_key],
                 children: vec![self.root, new_node_id],
@@ -696,6 +799,7 @@ impl BTree {
         rid: RowId,
         replace_duplicate: bool,
         replaced: &mut bool,
+        composite_check: &mut CompositeInsertCheck,
     ) -> Option<(Value, usize)> {
         // Mission C Phase 6: in-place insert.
         //
@@ -716,12 +820,12 @@ impl BTree {
         //      short borrow, drops the borrow, recurses, then re-borrows to
         //      insert the promoted key. No node-level clone anywhere.
         match &mut self.nodes[node_id] {
-            Node::Leaf { keys, values, .. } => {
-                let mut pos = if replace_duplicate {
-                    keys.partition_point(|k| k < &key)
-                } else {
-                    keys.partition_point(|k| k < &key)
-                };
+            Node::Leaf {
+                keys,
+                values,
+                next_leaf,
+            } => {
+                let mut pos = keys.partition_point(|k| k < &key);
 
                 if !replace_duplicate {
                     while pos < keys.len()
@@ -737,7 +841,31 @@ impl BTree {
                 if replace_duplicate && pos < keys.len() && keys[pos] == key {
                     values[pos] = rid;
                     *replaced = true;
+                    if matches!(composite_check, CompositeInsertCheck::Pending) {
+                        *composite_check = CompositeInsertCheck::AlreadyPresent;
+                    }
                     return None;
+                }
+
+                if matches!(composite_check, CompositeInsertCheck::Pending) {
+                    let target_prefix = composite_prefix_bytes(&key);
+                    let left_same =
+                        pos > 0 && composite_prefix_bytes(&keys[pos - 1]) == target_prefix;
+                    let right_same =
+                        pos < keys.len() && composite_prefix_bytes(&keys[pos]) == target_prefix;
+                    *composite_check = if left_same || right_same {
+                        CompositeInsertCheck::AlreadyPresent
+                    } else if pos > 0 && pos < keys.len() {
+                        CompositeInsertCheck::DefinitelyAbsent
+                    } else if pos > 0 && pos == keys.len() {
+                        match *next_leaf {
+                            None => CompositeInsertCheck::DefinitelyAbsent,
+                            Some(nid) => CompositeInsertCheck::CheckNextLeaf(nid, key.clone()),
+                        }
+                    } else {
+                        // pos == 0: check previous leaf via fallback probe.
+                        CompositeInsertCheck::NeedTreeProbe(key.clone())
+                    };
                 }
 
                 keys.insert(pos, key);
@@ -756,11 +884,8 @@ impl BTree {
                 let right_keys = keys.split_off(mid);
                 let right_values = values.split_off(mid);
                 let mid_key = right_keys[0].clone();
+                let captured_next_leaf = *next_leaf;
                 // The borrow on self.nodes[node_id] ends here.
-                let captured_next_leaf = match &self.nodes[node_id] {
-                    Node::Leaf { next_leaf, .. } => *next_leaf,
-                    _ => unreachable!(),
-                };
 
                 let right_id = self.nodes.len();
                 self.nodes.push(Node::Leaf {
@@ -782,8 +907,14 @@ impl BTree {
                 let child_id = children[pos];
                 // Borrow on self.nodes[node_id] ends here.
 
-                let (mid_key, new_child_id) =
-                    self.insert_recursive(child_id, key, rid, replace_duplicate, replaced)?;
+                let (mid_key, new_child_id) = self.insert_recursive(
+                    child_id,
+                    key,
+                    rid,
+                    replace_duplicate,
+                    replaced,
+                    composite_check,
+                )?;
 
                 // Re-borrow to insert the promoted key; possibly split this
                 // internal node. All work that needs the borrow happens
@@ -1549,6 +1680,14 @@ impl BTree {
                 next_leaf,
             } = &mut self.nodes[nid]
             {
+                // Skip leaves whose highest key is strictly below the next
+                // delete target.
+                if let Some(Value::Int(last)) = keys.last() {
+                    if *last < sorted_keys[key_cursor] {
+                        current = *next_leaf;
+                        continue;
+                    }
+                }
                 let mut write = 0usize;
                 for read in 0..keys.len() {
                     // Pull the int key out of the Value wrapper. Non-int
@@ -1604,23 +1743,518 @@ impl BTree {
         total_removed
     }
 
+    /// Batch-delete a sorted ascending slice of keys (either `KeyKind::Raw`
+    /// unique non-int keys or `KeyKind::Composite` non-unique keys) in a single
+    /// linear leaf-chain pass, maintaining exact `total_entries` and
+    /// `distinct_keys` without per-key `Vec::remove` memmoves or extra descents.
+    pub fn delete_many_sorted(&mut self, sorted_keys: &[Value]) -> usize {
+        if sorted_keys.is_empty() {
+            return 0;
+        }
+        self.dirty = true;
+
+        let mut node_id = self.root;
+        while let Node::Internal { children, .. } = &self.nodes[node_id] {
+            node_id = children[0];
+        }
+
+        let is_composite = self.key_kind == KeyKind::Composite;
+        let mut total_removed = 0usize;
+        let mut distinct_removed = 0u64;
+        let mut key_cursor = 0usize;
+        let mut current = Some(node_id);
+
+        // Composite distinct-key tracking across leaf boundaries.
+        let mut last_surviving_prefix: Option<Vec<u8>> = None;
+        let mut pending_deleted_prefix: Option<Vec<u8>> = None;
+
+        while let Some(nid) = current {
+            if key_cursor >= sorted_keys.len() {
+                break;
+            }
+
+            let next_leaf = if let Node::Leaf {
+                keys,
+                values,
+                next_leaf,
+            } = &mut self.nodes[nid]
+            {
+                if keys.is_empty() {
+                    *next_leaf
+                } else if keys
+                    .last()
+                    .is_some_and(|last| last < &sorted_keys[key_cursor])
+                {
+                    if is_composite {
+                        if let Some(pending) = pending_deleted_prefix.take() {
+                            if composite_prefix_bytes(&keys[0]) != pending.as_slice() {
+                                distinct_removed += 1;
+                            }
+                        }
+                        let last_pfx = composite_prefix_bytes(keys.last().unwrap());
+                        if last_pfx == composite_prefix_bytes(&sorted_keys[key_cursor]) {
+                            last_surviving_prefix = Some(last_pfx.to_vec());
+                        } else {
+                            last_surviving_prefix = None;
+                        }
+                    }
+                    *next_leaf
+                } else {
+                    let mut write = 0usize;
+                    let mut prev_surviving_in_leaf: Option<usize> = None;
+
+                    for read in 0..keys.len() {
+                        while key_cursor < sorted_keys.len() && sorted_keys[key_cursor] < keys[read]
+                        {
+                            key_cursor += 1;
+                        }
+                        if key_cursor < sorted_keys.len() && sorted_keys[key_cursor] == keys[read] {
+                            if is_composite {
+                                let del_prefix = composite_prefix_bytes(&keys[read]);
+                                let already_survived = match prev_surviving_in_leaf {
+                                    Some(idx) => composite_prefix_bytes(&keys[idx]) == del_prefix,
+                                    None => last_surviving_prefix.as_deref() == Some(del_prefix),
+                                };
+                                if !already_survived
+                                    && pending_deleted_prefix.as_deref() != Some(del_prefix)
+                                {
+                                    if pending_deleted_prefix.is_some() {
+                                        distinct_removed += 1;
+                                    }
+                                    pending_deleted_prefix = Some(del_prefix.to_vec());
+                                }
+                            }
+                            key_cursor += 1;
+                            total_removed += 1;
+                            continue;
+                        }
+
+                        if is_composite {
+                            if let Some(pending) = pending_deleted_prefix.take() {
+                                if composite_prefix_bytes(&keys[read]) != pending.as_slice() {
+                                    distinct_removed += 1;
+                                }
+                            }
+                        }
+                        if read != write {
+                            keys.swap(read, write);
+                            values.swap(read, write);
+                        }
+                        prev_surviving_in_leaf = Some(write);
+                        write += 1;
+                    }
+                    keys.truncate(write);
+                    values.truncate(write);
+
+                    if is_composite && write > 0 {
+                        let last_pfx = composite_prefix_bytes(&keys[write - 1]);
+                        if key_cursor < sorted_keys.len()
+                            && last_pfx == composite_prefix_bytes(&sorted_keys[key_cursor])
+                        {
+                            last_surviving_prefix = Some(last_pfx.to_vec());
+                        } else {
+                            last_surviving_prefix = None;
+                        }
+                    }
+                    *next_leaf
+                }
+            } else {
+                break;
+            };
+
+            current = next_leaf;
+        }
+
+        if is_composite {
+            if let Some(pending) = pending_deleted_prefix.as_deref() {
+                if self.first_non_empty_leaf_prefix(current) != Some(pending) {
+                    distinct_removed += 1;
+                }
+            }
+            self.total_entries = self.total_entries.saturating_sub(total_removed as u64);
+            self.distinct_keys = self.distinct_keys.saturating_sub(distinct_removed);
+        } else {
+            self.total_entries = self.total_entries.saturating_sub(total_removed as u64);
+            self.distinct_keys = self.distinct_keys.saturating_sub(total_removed as u64);
+        }
+        total_removed
+    }
+
+    /// Return a clone of the first key in the first non-empty leaf reachable
+    /// from `start_leaf`, if any.
+    fn first_non_empty_leaf_key(&self, mut start_leaf: Option<usize>) -> Option<Value> {
+        while let Some(id) = start_leaf {
+            match &self.nodes[id] {
+                Node::Leaf {
+                    keys, next_leaf, ..
+                } => {
+                    if let Some(first) = keys.first() {
+                        return Some(first.clone());
+                    }
+                    start_leaf = *next_leaf;
+                }
+                Node::Internal { .. } => return None,
+            }
+        }
+        None
+    }
+
+    /// Bulk-insert `entries` (any order) in a single sorted leaf-chain merge
+    /// followed by a compact bottom-up rebuild of the internal levels. Avoids
+    /// O(K) random descents and per-key `Vec::insert` leaf shifts while
+    /// maintaining exact `total_entries`, `distinct_keys`, and B+tree
+    /// invariants across both `KeyKind::Raw` and `KeyKind::Composite`.
+    pub fn insert_many_sorted(&mut self, mut entries: Vec<(Value, RowId)>) {
+        if entries.is_empty() {
+            return;
+        }
+        if entries.len() < 32 {
+            for (k, rid) in entries {
+                self.insert(k, rid);
+            }
+            return;
+        }
+        self.dirty = true;
+
+        // Stable sort so duplicate keys preserve last-write-wins semantics.
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut deduped_len = 0usize;
+        for i in 0..entries.len() {
+            if i + 1 < entries.len() && entries[i].0 == entries[i + 1].0 {
+                continue;
+            }
+            if deduped_len != i {
+                entries.swap(deduped_len, i);
+            }
+            deduped_len += 1;
+        }
+        entries.truncate(deduped_len);
+
+        let mut leftmost = self.root;
+        while let Node::Internal { children, .. } = &self.nodes[leftmost] {
+            leftmost = children[0];
+        }
+
+        let is_composite = self.key_kind == KeyKind::Composite;
+        let mut added_entries = 0u64;
+        let mut added_distinct = 0u64;
+        let mut prev_leaf_last_prefix: Option<Vec<u8>> = None;
+        let mut entries_iter = entries.into_iter().peekable();
+        let mut current = Some(leftmost);
+
+        while let Some(nid) = current {
+            if entries_iter.peek().is_none() {
+                break;
+            }
+            let old_next_leaf = match &self.nodes[nid] {
+                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Internal { .. } => break,
+            };
+            let upper_key = self.first_non_empty_leaf_key(old_next_leaf);
+            let has_entries = match (&upper_key, entries_iter.peek()) {
+                (Some(ub), Some((k, _))) => k < ub,
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+
+            if !has_entries {
+                if is_composite {
+                    if let Node::Leaf { keys, .. } = &self.nodes[nid] {
+                        if let Some(last) = keys.last() {
+                            prev_leaf_last_prefix = Some(composite_prefix_bytes(last).to_vec());
+                        }
+                    }
+                }
+                current = old_next_leaf;
+                continue;
+            }
+
+            let (old_keys, old_values) = match &mut self.nodes[nid] {
+                Node::Leaf { keys, values, .. } => (std::mem::take(keys), std::mem::take(values)),
+                Node::Internal { .. } => break,
+            };
+            let mut merged_keys = Vec::with_capacity(old_keys.len() + 16);
+            let mut merged_values = Vec::with_capacity(old_values.len() + 16);
+            let mut old_iter = old_keys.into_iter().zip(old_values).peekable();
+
+            loop {
+                let next_in_bounds = entries_iter
+                    .peek()
+                    .is_some_and(|(k, _)| upper_key.as_ref().is_none_or(|ub| k < ub));
+                match (old_iter.peek(), next_in_bounds) {
+                    (Some((ok, _)), true) => {
+                        let new_k = &entries_iter.peek().expect("checked in bounds").0;
+                        match ok.cmp(new_k) {
+                            std::cmp::Ordering::Less => {
+                                let (k, v) = old_iter.next().expect("checked peek");
+                                merged_keys.push(k);
+                                merged_values.push(v);
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let _ = old_iter.next();
+                                let (k, v) = entries_iter.next().expect("checked peek");
+                                merged_keys.push(k);
+                                merged_values.push(v);
+                            }
+                            std::cmp::Ordering::Greater => {
+                                let (new_k, new_v) = entries_iter.next().expect("checked peek");
+                                added_entries += 1;
+                                if is_composite {
+                                    let pfx = composite_prefix_bytes(&new_k);
+                                    let matches_prev = match merged_keys.last() {
+                                        Some(prev) => composite_prefix_bytes(prev) == pfx,
+                                        None => prev_leaf_last_prefix.as_deref() == Some(pfx),
+                                    };
+                                    let matches_next_old = match old_iter.peek() {
+                                        Some((next_ok, _)) => {
+                                            composite_prefix_bytes(next_ok) == pfx
+                                        }
+                                        None => upper_key
+                                            .as_ref()
+                                            .is_some_and(|ub| composite_prefix_bytes(ub) == pfx),
+                                    };
+                                    if !matches_prev && !matches_next_old {
+                                        added_distinct += 1;
+                                    }
+                                } else {
+                                    added_distinct += 1;
+                                }
+                                merged_keys.push(new_k);
+                                merged_values.push(new_v);
+                            }
+                        }
+                    }
+                    (Some(_), false) => {
+                        for (k, v) in old_iter {
+                            merged_keys.push(k);
+                            merged_values.push(v);
+                        }
+                        break;
+                    }
+                    (None, true) => {
+                        while entries_iter
+                            .peek()
+                            .is_some_and(|(k, _)| upper_key.as_ref().is_none_or(|ub| k < ub))
+                        {
+                            let (new_k, new_v) = entries_iter.next().expect("checked peek");
+                            added_entries += 1;
+                            if is_composite {
+                                let pfx = composite_prefix_bytes(&new_k);
+                                let matches_prev = match merged_keys.last() {
+                                    Some(prev) => composite_prefix_bytes(prev) == pfx,
+                                    None => prev_leaf_last_prefix.as_deref() == Some(pfx),
+                                };
+                                let matches_next_old = upper_key
+                                    .as_ref()
+                                    .is_some_and(|ub| composite_prefix_bytes(ub) == pfx);
+                                if !matches_prev && !matches_next_old {
+                                    added_distinct += 1;
+                                }
+                            } else {
+                                added_distinct += 1;
+                            }
+                            merged_keys.push(new_k);
+                            merged_values.push(new_v);
+                        }
+                        break;
+                    }
+                    (None, false) => break,
+                }
+            }
+
+            if is_composite {
+                if let Some(last) = merged_keys.last() {
+                    prev_leaf_last_prefix = Some(composite_prefix_bytes(last).to_vec());
+                }
+            }
+
+            if merged_keys.len() <= ORDER {
+                self.nodes[nid] = Node::Leaf {
+                    keys: merged_keys,
+                    values: merged_values,
+                    next_leaf: old_next_leaf,
+                };
+            } else {
+                // Split evenly into chunks of at most ORDER (targeting ~75% fill
+                // so nearby future inserts do not immediately re-split).
+                let total = merged_keys.len();
+                let target = (ORDER * 3) / 4;
+                let chunks = total.div_ceil(target).max(2);
+                let chunk_size = total.div_ceil(chunks);
+                debug_assert!(chunk_size <= ORDER);
+
+                let mut key_iter = merged_keys.into_iter();
+                let mut val_iter = merged_values.into_iter();
+                let first_keys: Vec<Value> = key_iter.by_ref().take(chunk_size).collect();
+                let first_vals: Vec<RowId> = val_iter.by_ref().take(chunk_size).collect();
+
+                let mut tail_ids = Vec::with_capacity(chunks - 1);
+                for _ in 1..chunks {
+                    let ck: Vec<Value> = key_iter.by_ref().take(chunk_size).collect();
+                    let cv: Vec<RowId> = val_iter.by_ref().take(chunk_size).collect();
+                    if ck.is_empty() {
+                        break;
+                    }
+                    let id = self.nodes.len();
+                    self.nodes.push(Node::Leaf {
+                        keys: ck,
+                        values: cv,
+                        next_leaf: None,
+                    });
+                    tail_ids.push(id);
+                }
+
+                let first_next = tail_ids.first().copied().or(old_next_leaf);
+                self.nodes[nid] = Node::Leaf {
+                    keys: first_keys,
+                    values: first_vals,
+                    next_leaf: first_next,
+                };
+                for idx in 0..tail_ids.len() {
+                    let next = tail_ids.get(idx + 1).copied().or(old_next_leaf);
+                    if let Node::Leaf { next_leaf, .. } = &mut self.nodes[tail_ids[idx]] {
+                        *next_leaf = next;
+                    }
+                }
+            }
+
+            current = old_next_leaf;
+        }
+
+        self.total_entries += added_entries;
+        self.distinct_keys += added_distinct;
+        self.rebuild_internal_from_leaf_chain(leftmost);
+    }
+
+    /// Compact the leaf chain starting at `leftmost` into contiguous leaf slots
+    /// and rebuild balanced internal levels bottom-up with exact separators.
+    fn rebuild_internal_from_leaf_chain(&mut self, leftmost: usize) {
+        let mut new_nodes: Vec<Node> = Vec::with_capacity(self.nodes.len());
+        let mut cur = Some(leftmost);
+        while let Some(id) = cur {
+            let next = match &self.nodes[id] {
+                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Internal { .. } => break,
+            };
+            let node = std::mem::replace(
+                &mut self.nodes[id],
+                Node::Leaf {
+                    keys: Vec::new(),
+                    values: Vec::new(),
+                    next_leaf: None,
+                },
+            );
+            if let Node::Leaf { keys, values, .. } = node {
+                if !keys.is_empty() {
+                    new_nodes.push(Node::Leaf {
+                        keys,
+                        values,
+                        next_leaf: None,
+                    });
+                }
+            }
+            cur = next;
+        }
+
+        if new_nodes.is_empty() {
+            new_nodes.push(Node::Leaf {
+                keys: Vec::new(),
+                values: Vec::new(),
+                next_leaf: None,
+            });
+            self.nodes = new_nodes;
+            self.root = 0;
+            return;
+        }
+
+        let n_leaves = new_nodes.len();
+        let mut level: Vec<(Value, usize)> = Vec::with_capacity(n_leaves);
+        for (i, node) in new_nodes.iter_mut().enumerate() {
+            if let Node::Leaf {
+                keys, next_leaf, ..
+            } = node
+            {
+                *next_leaf = if i + 1 < n_leaves { Some(i + 1) } else { None };
+                level.push((keys[0].clone(), i));
+            }
+        }
+
+        while level.len() > 1 {
+            let max_children = ORDER + 1;
+            let groups = level.len().div_ceil(max_children);
+            let per_group = level.len().div_ceil(groups);
+            debug_assert!(per_group <= max_children);
+
+            let mut next_level: Vec<(Value, usize)> = Vec::with_capacity(groups);
+            let mut iter = level.into_iter();
+            for _ in 0..groups {
+                let mut group: Vec<(Value, usize)> = iter.by_ref().take(per_group).collect();
+                if group.is_empty() {
+                    break;
+                }
+                let first_key = group[0].0.clone();
+                let mut keys = Vec::with_capacity(group.len().saturating_sub(1));
+                let mut children = Vec::with_capacity(group.len());
+                for (idx, (k, child_id)) in group.drain(..).enumerate() {
+                    if idx > 0 {
+                        keys.push(k);
+                    }
+                    children.push(child_id);
+                }
+                let internal_id = new_nodes.len();
+                new_nodes.push(Node::Internal { keys, children });
+                next_level.push((first_key, internal_id));
+            }
+            level = next_level;
+        }
+
+        self.root = level[0].1;
+        self.nodes = new_nodes;
+    }
+
     /// Delete a key from the tree. Returns true if the key was found and removed.
     pub fn delete(&mut self, key: &Value) -> bool {
         // Mark dirty; see `delete_int` for the optimistic marking rationale.
         self.dirty = true;
         // Deletion does not rebalance: leaves may become underfull but the tree
         // stays valid; lookups and range scans are unaffected.
+        let is_composite = self.key_kind == KeyKind::Composite;
         let mut node_id = self.root;
+        let mut delete_outcome = DeletePrefixOutcome::NotApplicable;
         let removed = loop {
             let is_leaf = matches!(self.nodes[node_id], Node::Leaf { .. });
             if is_leaf {
                 let mut hit = false;
-                if let Node::Leaf { keys, values, .. } = &mut self.nodes[node_id] {
+                if let Node::Leaf {
+                    keys,
+                    values,
+                    next_leaf,
+                } = &mut self.nodes[node_id]
+                {
                     // Mission D1: binary search the leaf for an exact match.
                     if let Ok(pos) = keys.binary_search(key) {
                         keys.remove(pos);
                         values.remove(pos);
                         hit = true;
+                        if is_composite {
+                            let target_prefix = composite_prefix_bytes(key);
+                            let left_same =
+                                pos > 0 && composite_prefix_bytes(&keys[pos - 1]) == target_prefix;
+                            let right_same = pos < keys.len()
+                                && composite_prefix_bytes(&keys[pos]) == target_prefix;
+                            delete_outcome = if left_same || right_same {
+                                DeletePrefixOutcome::StillPresent
+                            } else if pos > 0 && pos < keys.len() {
+                                DeletePrefixOutcome::Gone
+                            } else if pos > 0 && pos == keys.len() {
+                                match *next_leaf {
+                                    None => DeletePrefixOutcome::Gone,
+                                    Some(nid) => DeletePrefixOutcome::CheckNextLeaf(nid),
+                                }
+                            } else {
+                                DeletePrefixOutcome::NeedTreeProbe
+                            };
+                        }
                     }
                 }
                 break hit;
@@ -1640,7 +2274,17 @@ impl BTree {
             // key. Composite: only when no other rid shares the value prefix.
             let distinct_gone = match self.key_kind {
                 KeyKind::Raw => true,
-                KeyKind::Composite => !self.composite_prefix_present(key),
+                KeyKind::Composite => match delete_outcome {
+                    DeletePrefixOutcome::StillPresent => false,
+                    DeletePrefixOutcome::Gone => true,
+                    DeletePrefixOutcome::CheckNextLeaf(nid) => {
+                        self.first_non_empty_leaf_prefix(Some(nid))
+                            != Some(composite_prefix_bytes(key))
+                    }
+                    DeletePrefixOutcome::NeedTreeProbe | DeletePrefixOutcome::NotApplicable => {
+                        !self.composite_prefix_present(key)
+                    }
+                },
             };
             if distinct_gone {
                 self.distinct_keys = self.distinct_keys.saturating_sub(1);
@@ -2163,7 +2807,7 @@ impl BTree {
         }
     }
 
-    fn make_composite_key(col_val: &Value, rid: RowId) -> Value {
+    pub(crate) fn make_composite_key(col_val: &Value, rid: RowId) -> Value {
         let mut buf = Vec::with_capacity(32);
         Self::encode_composite_value(&mut buf, col_val);
         // Append RowId as big-endian u64 so it sorts correctly.
@@ -2191,23 +2835,22 @@ impl BTree {
         Value::Bytes(buf)
     }
 
+    /// Insert into a non-unique secondary index by reference (avoids cloning
+    /// `Str`/`Bytes` values before encoding the composite key).
+    pub fn insert_non_unique_ref(&mut self, col_val: &Value, rid: RowId) {
+        self.key_kind = KeyKind::Composite;
+        if self.format_version < BTREE_VERSION {
+            self.format_version = BTREE_VERSION;
+        }
+        let composite = Self::make_composite_key(col_val, rid);
+        self.insert(composite, rid);
+    }
+
     /// Insert into a non-unique secondary index. The key stored in the
     /// tree is `make_composite_key(col_val, rid)`, which is unique even
     /// when many rows share the same `col_val`.
     pub fn insert_non_unique(&mut self, col_val: Value, rid: RowId) {
-        // A composite tree counts distinct keys by value prefix; declare the mode
-        // so `insert` maintains the counters correctly.
-        self.key_kind = KeyKind::Composite;
-        // Composite Str keys use the v3 NUL-escaped encoding; a tree reaching
-        // this path is a non-unique column index and must persist as v3 so it is
-        // not treated as an old-format index (and rebuilt) on the next open.
-        if self.format_version < BTREE_VERSION {
-            self.format_version = BTREE_VERSION;
-        }
-        let composite = Self::make_composite_key(&col_val, rid);
-        // The composite key is always unique, so the normal insert path
-        // will never hit the "duplicate key — update in place" branch.
-        self.insert(composite, rid);
+        self.insert_non_unique_ref(&col_val, rid);
     }
 
     /// Int-specialized variant of `insert_non_unique`. Still builds a
@@ -4572,6 +5215,181 @@ mod tests {
     }
 
     #[test]
+    fn stats_composite_insert_delete_leaf_neighbor_matches_recount() {
+        let mut bt = temp_btree_v2("comp_neighbor");
+        bt.key_kind = KeyKind::Composite;
+        let mut inserted: Vec<(Value, RowId)> = Vec::new();
+        // Mix ascending, reverse, and high-duplicate keys spanning multiple
+        // leaves so inserts/deletes hit pos == 0, interior, pos == len, and
+        // emptied leaves.
+        for i in (0..1_200u32).rev() {
+            let key = Value::Str(format!("u{:04}", i % 180));
+            let rid = stat_rid(i / 30, (i % 30) as u16);
+            bt.insert_non_unique_ref(&key, rid);
+            inserted.push((key, rid));
+        }
+        // Add a single hot key with 350 entries (spans >1 leaf on its own).
+        for j in 0..350u32 {
+            let key = Value::Str("hot_key".into());
+            let rid = stat_rid(100 + j / 30, (j % 30) as u16);
+            bt.insert_non_unique_ref(&key, rid);
+            inserted.push((key, rid));
+        }
+
+        let live_stats = bt.stats();
+        bt.recount();
+        assert_eq!(
+            live_stats,
+            bt.stats(),
+            "stats after inserts must match recount"
+        );
+
+        // Delete half the keys, including whole leaves and partial groups.
+        for (idx, (k, rid)) in inserted.iter().enumerate() {
+            if idx % 2 == 0 || (200..500).contains(&idx) {
+                assert!(bt.delete_non_unique(k, *rid));
+            }
+        }
+        let after_del = bt.stats();
+        bt.recount();
+        assert_eq!(
+            after_del,
+            bt.stats(),
+            "stats after deletes must match recount"
+        );
+
+        // Re-insert into a tree containing emptied leaves.
+        for (idx, (k, rid)) in inserted.iter().enumerate() {
+            if idx % 4 == 0 {
+                bt.insert_non_unique_ref(k, *rid);
+            }
+        }
+        let after_reinsert = bt.stats();
+        bt.recount();
+        assert_eq!(
+            after_reinsert,
+            bt.stats(),
+            "stats after reinserts must match recount"
+        );
+        cleanup(&bt);
+    }
+
+    #[test]
+    fn test_delete_many_sorted_composite_matches_per_key_and_recount() {
+        let mut bt_batch = temp_btree_v2("del_many_comp_a");
+        bt_batch.key_kind = KeyKind::Composite;
+        let mut bt_single = temp_btree_v2("del_many_comp_b");
+        bt_single.key_kind = KeyKind::Composite;
+
+        let mut all: Vec<(Value, RowId)> = Vec::new();
+        // Mix: singletons (1 entry), pairs (2 entries), groups of 5, and a
+        // 300-entry multi-leaf group.
+        for i in 0..400u32 {
+            let v = Value::Str(format!("solo_{i:04}"));
+            let rid = stat_rid(1, i as u16);
+            all.push((v, rid));
+        }
+        for i in 0..200u32 {
+            for r in 0..2u16 {
+                let v = Value::Str(format!("pair_{i:04}"));
+                let rid = stat_rid(2 + r as u32, i as u16);
+                all.push((v, rid));
+            }
+        }
+        for i in 0..150u32 {
+            for r in 0..5u16 {
+                let v = Value::Str(format!("grp_{i:04}"));
+                let rid = stat_rid(10 + r as u32, i as u16);
+                all.push((v, rid));
+            }
+        }
+        for r in 0..320u32 {
+            let v = Value::Str("mega_group".into());
+            let rid = stat_rid(50 + r / 64, (r % 64) as u16);
+            all.push((v, rid));
+        }
+
+        for (v, rid) in &all {
+            bt_batch.insert_non_unique_ref(v, *rid);
+            bt_single.insert_non_unique_ref(v, *rid);
+        }
+
+        // Delete: all of some singletons, 1 of some pairs, both of other pairs,
+        // whole leaf runs in mega_group, and a few non-existent keys.
+        let mut to_delete: Vec<Value> = Vec::new();
+        for (idx, (v, rid)) in all.iter().enumerate() {
+            let delete_it = match v {
+                Value::Str(s) if s.starts_with("solo_") => idx % 3 == 0,
+                Value::Str(s) if s.starts_with("pair_") => {
+                    let n: u32 = s[5..].parse().unwrap();
+                    n.is_multiple_of(3) || (n % 3 == 1 && rid.page_id == 2)
+                }
+                Value::Str(s) if s.starts_with("grp_") => rid.page_id != 12,
+                Value::Str(s) if s == "mega_group" => rid.page_id != 52,
+                _ => false,
+            };
+            if delete_it {
+                assert!(bt_single.delete_non_unique(v, *rid));
+                to_delete.push(BTree::make_composite_key(v, *rid));
+            }
+        }
+        // Include a missing key and a duplicate key to test robustness.
+        to_delete.push(BTree::make_composite_key(
+            &Value::Str("missing_key".into()),
+            stat_rid(999, 1),
+        ));
+        if let Some(first) = to_delete.first().cloned() {
+            to_delete.push(first);
+        }
+        to_delete.sort_unstable();
+
+        let removed = bt_batch.delete_many_sorted(&to_delete);
+        assert_eq!(
+            removed as u64,
+            all.len() as u64 - bt_single.stats().total_entries
+        );
+        assert_eq!(
+            bt_batch.stats(),
+            bt_single.stats(),
+            "batch delete stats must match per-key delete"
+        );
+        let batch_stats = bt_batch.stats();
+        bt_batch.recount();
+        assert_eq!(
+            batch_stats,
+            bt_batch.stats(),
+            "batch delete stats must match recount"
+        );
+        assert_eq!(bt_batch.ordered_pairs(), bt_single.ordered_pairs());
+
+        cleanup(&bt_batch);
+        cleanup(&bt_single);
+    }
+
+    #[test]
+    fn test_delete_many_sorted_raw_unique_str() {
+        let mut bt = temp_btree("del_many_raw_str");
+        for i in 0..800u32 {
+            bt.insert(Value::Str(format!("k{i:04}")), stat_rid(1, i as u16));
+        }
+        let mut victims: Vec<Value> = (0..800u32)
+            .filter(|i| i % 4 == 0)
+            .map(|i| Value::Str(format!("k{i:04}")))
+            .collect();
+        victims.push(Value::Str("k9999".into()));
+        victims.sort_unstable();
+
+        let removed = bt.delete_many_sorted(&victims);
+        assert_eq!(removed, 200);
+        assert_eq!(bt.stats().total_entries, 600);
+        assert_eq!(bt.stats().distinct_keys, 600);
+        let s = bt.stats();
+        bt.recount();
+        assert_eq!(s, bt.stats());
+        cleanup(&bt);
+    }
+
+    #[test]
     fn bounded_estimation_never_walks_whole_skewed_tree() {
         // Miri interprets every insert: two 20,000-entry trees alone ran the
         // `btree-stats` miri shard past its 20 minute limit. 2,000 rows still
@@ -4848,6 +5666,115 @@ mod tests {
         );
         assert_eq!(err, Err("cancelled"));
         assert!(visited < all_live.len());
+        cleanup(&bt);
+    }
+
+    #[test]
+    fn test_non_unique_insert_many_sorted_after_deletes_and_reopen() {
+        let mut bt_batch = temp_btree_v2("ins_many_comp_batch");
+        bt_batch.format_version = BTREE_VERSION;
+        bt_batch.key_kind = KeyKind::Composite;
+        let mut bt_single = temp_btree_v2("ins_many_comp_single");
+        bt_single.format_version = BTREE_VERSION;
+        bt_single.key_kind = KeyKind::Composite;
+
+        // Seed 1,200 composite keys across ~5 leaves, then delete an entire
+        // middle range to create empty/underfull leaves and stale separators.
+        let mut del_keys = Vec::new();
+        for i in 0..1_200u32 {
+            let group = i % 150;
+            let val = Value::Str(format!("g{group:04}"));
+            let rid = stat_rid(1 + i / 200, (i % 200) as u16);
+            bt_batch.insert_non_unique_ref(&val, rid);
+            bt_single.insert_non_unique_ref(&val, rid);
+            if (30..90).contains(&group) {
+                del_keys.push(BTree::make_composite_key(&val, rid));
+            }
+        }
+        del_keys.sort_unstable();
+        bt_batch.delete_many_sorted(&del_keys);
+        for k in &del_keys {
+            bt_single.delete(k);
+        }
+
+        // Now bulk-insert 2,000 mixed keys: some sharing existing prefixes,
+        // some filling deleted prefix gaps, some brand-new prefixes, plus a
+        // few exact overwrites and intra-batch duplicates.
+        let mut entries = Vec::with_capacity(2_010);
+        for i in 0..2_000u32 {
+            let group = (i * 37) % 300;
+            let val = Value::Str(format!("g{group:04}"));
+            let rid = stat_rid(20 + i / 200, (i % 200) as u16);
+            let ck = BTree::make_composite_key(&val, rid);
+            entries.push((ck.clone(), rid));
+            bt_single.insert(ck, rid);
+        }
+        // Overwrite an existing entry and add an intra-batch duplicate.
+        let dup_val = Value::Str("g0005".into());
+        let dup_rid = stat_rid(1, 5);
+        let dup_ck = BTree::make_composite_key(&dup_val, dup_rid);
+        entries.push((dup_ck.clone(), dup_rid));
+        bt_single.insert(dup_ck, dup_rid);
+
+        bt_batch.insert_many_sorted(entries);
+
+        assert_eq!(
+            bt_batch.stats(),
+            bt_single.stats(),
+            "batch insert stats must match per-key insert"
+        );
+        let batch_stats = bt_batch.stats();
+        bt_batch.recount();
+        assert_eq!(
+            batch_stats,
+            bt_batch.stats(),
+            "batch insert stats must match recount"
+        );
+        assert_eq!(bt_batch.ordered_pairs(), bt_single.ordered_pairs());
+
+        // Verify point lookups and save/load round-trip on the rebuilt tree.
+        for g in [0u32, 5, 45, 149, 250, 299] {
+            let v = Value::Str(format!("g{g:04}"));
+            assert_eq!(bt_batch.lookup_prefix(&v), bt_single.lookup_prefix(&v));
+        }
+        bt_batch.save().unwrap();
+        let mut reloaded = BTree::load(bt_batch.file_path()).unwrap();
+        reloaded.mark_composite();
+        assert_eq!(reloaded.ordered_pairs(), bt_single.ordered_pairs());
+        assert_eq!(reloaded.stats(), bt_single.stats());
+
+        cleanup(&bt_batch);
+        cleanup(&bt_single);
+    }
+
+    #[test]
+    fn test_insert_many_sorted_raw_from_empty_and_merge() {
+        let mut bt = temp_btree("ins_many_raw");
+        let first: Vec<(Value, RowId)> = (0..600i64)
+            .rev()
+            .map(|i| (Value::Int(i * 2), stat_rid(1, i as u16)))
+            .collect();
+        bt.insert_many_sorted(first);
+        assert_eq!(bt.stats().total_entries, 600);
+        assert_eq!(bt.stats().distinct_keys, 600);
+
+        let mut second: Vec<(Value, RowId)> = (0..600i64)
+            .map(|i| (Value::Int(i * 2 + 1), stat_rid(2, i as u16)))
+            .collect();
+        // Include overwrites of existing keys.
+        second.push((Value::Int(10), stat_rid(9, 9)));
+        second.push((Value::Int(10), stat_rid(9, 10)));
+        bt.insert_many_sorted(second);
+
+        assert_eq!(bt.stats().total_entries, 1200);
+        assert_eq!(bt.stats().distinct_keys, 1200);
+        assert_eq!(bt.lookup_int(10), Some(stat_rid(9, 10)));
+        for i in 0..1200i64 {
+            assert!(bt.lookup_int(i).is_some(), "missing key {i}");
+        }
+        let s = bt.stats();
+        bt.recount();
+        assert_eq!(s, bt.stats());
         cleanup(&bt);
     }
 

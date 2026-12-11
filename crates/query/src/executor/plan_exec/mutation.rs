@@ -163,8 +163,21 @@ impl Engine {
                 .map_err(|e| e.to_string());
             match result {
                 Ok((mut count, fallback_rids)) => {
-                    // Handle rows where in-place patch failed (new > old).
-                    for rid in fallback_rids {
+                    // Handle rows where in-place shrink failed (new > old) via
+                    // the zero-decode batch raw-byte patcher first; fall back
+                    // to full row decode only for v2 or oversized rows.
+                    let (grown_count, remaining_rids) =
+                        match self.catalog.patch_var_cols_growing_logged(
+                            table,
+                            &fallback_rids,
+                            col_idx,
+                            new_bytes_ref,
+                        ) {
+                            Ok(res) => res,
+                            Err(e) => return Some(Err(QueryError::from_storage_io(e))),
+                        };
+                    count += grown_count;
+                    for rid in remaining_rids {
                         let mut row = match self.catalog.get(table, rid) {
                             Ok(Some(r)) => r,
                             Ok(None) => continue,

@@ -772,11 +772,99 @@ impl Engine {
                 rows,
                 returning,
             } => {
+                // Single-row non-returning fast path (common in autocommit and
+                // server `execute_statement` writes): reuses the engine's row
+                // scratch buffer and skips allocating `cached_col_indices`,
+                // `required_positions`, and the outer `Vec<Vec<Value>>`.
+                if rows.len() == 1 && !*returning {
+                    let slot = self
+                        .catalog
+                        .table_slot(table)
+                        .ok_or_else(|| QueryError::TableNotFound(table.to_string()))?;
+                    let mut values = std::mem::take(&mut self.insert_values_scratch);
+                    let mut has_auto = false;
+                    let build_res: Result<(), QueryError> = (|| {
+                        let schema = self.catalog.table_by_slot(slot).schema();
+                        let defaults = self.catalog.column_defaults(table).unwrap_or(&[]);
+                        let auto = self.catalog.auto_columns(table).unwrap_or(&[]);
+                        let has_defaults = defaults.iter().any(Option::is_some);
+                        has_auto = auto.iter().any(|&a| a);
+                        values.clear();
+                        values.resize(schema.columns.len(), Value::Empty);
+                        for a in &rows[0] {
+                            let idx = schema.column_index(&a.field).ok_or_else(|| {
+                                QueryError::ColumnNotFound {
+                                    table: String::new(),
+                                    column: a.field.clone(),
+                                }
+                            })?;
+                            let raw = literal_to_value(&a.value)?;
+                            values[idx] = coerce_value(raw, &schema.columns[idx])?;
+                        }
+                        if has_defaults {
+                            for (i, slot_val) in values.iter_mut().enumerate() {
+                                if slot_val.is_empty() {
+                                    if let Some(Some(d)) = defaults.get(i) {
+                                        *slot_val = d.clone();
+                                    }
+                                }
+                            }
+                        }
+                        for col in &schema.columns {
+                            let pos = col.position as usize;
+                            let is_auto = auto.get(pos).copied().unwrap_or(false);
+                            if col.required && !is_auto && matches!(values[pos], Value::Empty) {
+                                return Err(QueryError::Execution(format!(
+                                    "column '{}' is required but no value was provided",
+                                    col.name
+                                )));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = build_res {
+                        values.clear();
+                        self.insert_values_scratch = values;
+                        return Err(e);
+                    }
+                    if has_auto {
+                        if let Err(e) = self
+                            .catalog
+                            .assign_auto_columns(table, &mut values)
+                            .map_err(QueryError::from_storage_io)
+                        {
+                            values.clear();
+                            self.insert_values_scratch = values;
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = crate::executor::mem_budget::charge(
+                        crate::executor::mem_budget::estimate_row_size(&values),
+                        self.query_memory_limit,
+                    ) {
+                        values.clear();
+                        self.insert_values_scratch = values;
+                        return Err(e);
+                    }
+                    let insert_res = self
+                        .catalog
+                        .insert_by_slot(slot, &values)
+                        .map_err(QueryError::from_storage_io);
+                    values.clear();
+                    self.insert_values_scratch = values;
+                    insert_res?;
+                    self.view_registry
+                        .mark_dependents_dirty(table)
+                        .map_err(QueryError::from_storage_io)?;
+                    return Ok(QueryResult::Modified(1));
+                }
+
                 // Build + validate EVERY row before inserting any, so a bad
                 // row (unknown/missing/uncoercible field) aborts the whole
                 // statement without a partial write. The WAL fsync happens
                 // once at statement end, so N rows = N appends + 1 fsync.
                 let mut returning_columns: Vec<String> = Vec::new();
+                let has_auto;
                 let all_values: Vec<Vec<Value>> = {
                     let schema = self
                         .catalog
@@ -787,38 +875,81 @@ impl Engine {
                     }
                     let defaults = self.catalog.column_defaults(table).unwrap_or(&[]);
                     let auto = self.catalog.auto_columns(table).unwrap_or(&[]);
+                    let has_defaults = defaults.iter().any(Option::is_some);
+                    has_auto = auto.iter().any(|&a| a);
+                    let required_positions: Vec<usize> = schema
+                        .columns
+                        .iter()
+                        .filter_map(|col| {
+                            let pos = col.position as usize;
+                            let is_auto = auto.get(pos).copied().unwrap_or(false);
+                            (col.required && !is_auto).then_some(pos)
+                        })
+                        .collect();
+                    // Cache column-index mapping from the first row so uniform
+                    // multi-row inserts avoid repeated O(n_cols) linear scans.
+                    let mut cached_col_indices: Vec<usize> = Vec::new();
+                    let n_cols = schema.columns.len();
                     let mut all = Vec::with_capacity(rows.len());
-                    for assignments in rows {
-                        let mut values = vec![Value::Empty; schema.columns.len()];
-                        for a in assignments {
-                            let idx = schema.column_index(&a.field).ok_or_else(|| {
-                                QueryError::ColumnNotFound {
-                                    table: String::new(),
-                                    column: a.field.clone(),
-                                }
-                            })?;
-                            let raw = literal_to_value(&a.value)?;
-                            values[idx] = coerce_value(raw, &schema.columns[idx])?;
+                    for (row_idx, assignments) in rows.iter().enumerate() {
+                        let mut values = vec![Value::Empty; n_cols];
+                        if row_idx == 0 {
+                            cached_col_indices.reserve(assignments.len());
+                            for a in assignments {
+                                let idx = schema.column_index(&a.field).ok_or_else(|| {
+                                    QueryError::ColumnNotFound {
+                                        table: String::new(),
+                                        column: a.field.clone(),
+                                    }
+                                })?;
+                                cached_col_indices.push(idx);
+                                let raw = literal_to_value(&a.value)?;
+                                values[idx] = coerce_value(raw, &schema.columns[idx])?;
+                            }
+                        } else if assignments.len() == cached_col_indices.len() {
+                            for (a, &cached_idx) in assignments.iter().zip(&cached_col_indices) {
+                                let idx = if schema.columns[cached_idx].name == a.field {
+                                    cached_idx
+                                } else {
+                                    schema.column_index(&a.field).ok_or_else(|| {
+                                        QueryError::ColumnNotFound {
+                                            table: String::new(),
+                                            column: a.field.clone(),
+                                        }
+                                    })?
+                                };
+                                let raw = literal_to_value(&a.value)?;
+                                values[idx] = coerce_value(raw, &schema.columns[idx])?;
+                            }
+                        } else {
+                            for a in assignments {
+                                let idx = schema.column_index(&a.field).ok_or_else(|| {
+                                    QueryError::ColumnNotFound {
+                                        table: String::new(),
+                                        column: a.field.clone(),
+                                    }
+                                })?;
+                                let raw = literal_to_value(&a.value)?;
+                                values[idx] = coerce_value(raw, &schema.columns[idx])?;
+                            }
                         }
                         // Fill any column left unset by this row from its
                         // declared default (applied before the required check,
                         // so a default satisfies a required column).
-                        for (i, slot) in values.iter_mut().enumerate() {
-                            if slot.is_empty() {
-                                if let Some(Some(d)) = defaults.get(i) {
-                                    *slot = d.clone();
+                        if has_defaults {
+                            for (i, slot) in values.iter_mut().enumerate() {
+                                if slot.is_empty() {
+                                    if let Some(Some(d)) = defaults.get(i) {
+                                        *slot = d.clone();
+                                    }
                                 }
                             }
                         }
-                        for col in &schema.columns {
-                            let pos = col.position as usize;
-                            // Auto columns are exempt from the required check —
-                            // they are filled from the sequence just below.
-                            let is_auto = auto.get(pos).copied().unwrap_or(false);
-                            if col.required && !is_auto && matches!(values[pos], Value::Empty) {
+                        for &pos in &required_positions {
+                            if matches!(values[pos], Value::Empty) {
                                 return Err(QueryError::Execution(format!(
                                     "column '{}' is required but no value was provided",
-                                    col.name
+                                    schema.columns[pos].name
                                 )));
                             }
                         }
@@ -831,10 +962,12 @@ impl Engine {
                 // the build loop) so the assigned ids land in `all_values` and
                 // flow back through `returning`.
                 let mut all_values = all_values;
-                for values in all_values.iter_mut() {
-                    self.catalog
-                        .assign_auto_columns(table, values)
-                        .map_err(QueryError::from_storage_io)?;
+                if has_auto {
+                    for values in all_values.iter_mut() {
+                        self.catalog
+                            .assign_auto_columns(table, values)
+                            .map_err(QueryError::from_storage_io)?;
+                    }
                 }
                 // Charge the materialized batch against the per-query memory
                 // budget before inserting — keeps multi-row insert consistent
@@ -843,9 +976,13 @@ impl Engine {
                 // string at 1 MB, but embedded callers have no such limit).
                 self.charge_rows(&all_values)?;
                 let n = all_values.len() as u64;
-                for values in &all_values {
+                if all_values.len() == 1 {
                     self.catalog
-                        .insert(table, values)
+                        .insert(table, &all_values[0])
+                        .map_err(QueryError::from_storage_io)?;
+                } else {
+                    self.catalog
+                        .insert_many(table, &all_values)
                         .map_err(QueryError::from_storage_io)?;
                 }
                 self.view_registry

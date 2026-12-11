@@ -7,6 +7,7 @@ mod query;
 mod sync;
 mod transaction;
 mod wire;
+mod write_batcher;
 
 use crate::metrics::{Metrics, QueryOutcome, SyncOperation};
 use crate::protocol::{
@@ -51,9 +52,22 @@ use self::transaction::{
 };
 use self::wire::{
     flush_before_close, is_success_response, native_value_body_len, read_message_cancel_safe,
-    write_msg, write_msg_within, ConnectionTermination, FrameReadError, FrameStream,
-    InFlightReadAhead, WireResultMode, MAX_WIRE_PAYLOAD_SIZE, WRITE_TIMEOUT,
+    timeout_lazy, write_msg, write_msg_buf_within, write_msg_within, ConnectionTermination,
+    FrameReadError, FrameStream, InFlightReadAhead, WireResultMode, MAX_WIRE_PAYLOAD_SIZE,
+    WRITE_TIMEOUT,
 };
+
+/// Whether the server has been told to shut down.
+///
+/// Cheap enough to call before every frame: `has_changed` is one atomic load,
+/// and the value is read only once a new version or a closed sender (`main`
+/// drops the sender right after sending `true`) is visible.
+fn shutdown_requested(shutdown_rx: &watch::Receiver<bool>) -> bool {
+    match shutdown_rx.has_changed() {
+        Ok(false) => false,
+        Ok(true) | Err(_) => *shutdown_rx.borrow(),
+    }
+}
 
 /// Whether an I/O failure is just the peer going away.
 fn is_peer_gone_io(e: &std::io::Error) -> bool {
@@ -389,9 +403,22 @@ async fn serve_connection<R, W>(
     // their original order here for normal pipelined processing afterwards.
     let mut wire_read_buffer = Vec::new();
     let mut pending_messages = InFlightReadAhead::default();
+    // Reusable per-connection buffers for query batches and wire replies so
+    // the common single-request round trip allocates zero framing scratch.
+    let mut responses: Vec<Message> = Vec::with_capacity(4);
+    let mut deferred_metrics: Vec<DeferredQueryMetric> = Vec::with_capacity(4);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(512);
     // A non-query frame decoded during read-ahead batching, carried over to
     // the next iteration of the main loop.
     let mut carry: Option<Message> = None;
+
+    // Fixed for the engine's lifetime; cached once per connection so the async
+    // worker never blocks on `engine.read()` per query frame while a writer
+    // holds the write lock. Filled on the first query frame, not here: a
+    // fresh connection whose first frames are PINGs must not wait behind a
+    // long write (a failed statement's rollback, a bulk insert) for a flag it
+    // does not need.
+    let mut engine_read_only_cache: Option<bool> = None;
 
     // Wall-clock deadline for the explicit transaction this connection holds
     // the gate for, if any. Derived from `tx_permit` by `sync_tx_deadline`.
@@ -426,6 +453,20 @@ async fn serve_connection<R, W>(
             }
         }
 
+        // Shutdown wins over a connection that always has a frame ready. The
+        // `select!` below polls the read first (`biased;`), so a client that
+        // keeps PINGs or pipelined queries flowing would never reach its
+        // shutdown arm, and frames served from `carry` or `pending_messages`
+        // skip the `select!` entirely. `has_changed` is one atomic load on the
+        // hot path; the value is only read once a change (or a closed sender,
+        // which is how `main` signals after sending `true`) is visible.
+        if shutdown_requested(shutdown_rx) {
+            info!(peer = %peer, "server shutting down, closing connection");
+            let err = error_response("server shutting down", ErrorClass::Internal);
+            write_msg_within(writer, &err, tx_deadline).await;
+            break;
+        }
+
         let msg = if let Some(m) = carry.take() {
             m
         } else if let Some(m) = pending_messages.pop_front() {
@@ -442,8 +483,10 @@ async fn serve_connection<R, W>(
                 None => idle_timeout,
             };
             tokio::select! {
-                // Read next message with idle timeout.
-                result = tokio::time::timeout(
+                biased;
+                // Read next message with lazy idle timeout: completes on first
+                // poll without timer-wheel overhead when bytes are already ready.
+                result = timeout_lazy(
                     read_wait,
                     read_message_cancel_safe(
                         reader,
@@ -563,11 +606,20 @@ async fn serve_connection<R, W>(
                 }
             }
 
-            let mut responses: Vec<Message> = Vec::new();
+            responses.clear();
+            if responses.capacity() > 16 {
+                responses.shrink_to(16);
+            }
+            deferred_metrics.clear();
+            if deferred_metrics.capacity() > 16 {
+                deferred_metrics.shrink_to(16);
+            }
             let mut response_bytes: usize = 0;
             let mut last_ticket: Option<WalDurabilityTicket> = None;
-            let mut deferred_metrics: Vec<DeferredQueryMetric> = Vec::new();
             let mut fatal: Option<ConnectionTermination> = None;
+            let engine_read_only = *engine_read_only_cache.get_or_insert_with(|| {
+                engine.read().map(|eng| eng.is_read_only()).unwrap_or(false)
+            });
             let mut current = msg;
             loop {
                 let (response, ticket, termination) = match current {
@@ -590,6 +642,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -627,6 +680,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_sql(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -669,6 +723,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_with_params(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -707,6 +762,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -744,6 +800,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_sql(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -786,6 +843,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_with_params(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -936,7 +994,7 @@ async fn serve_connection<R, W>(
             for r in &responses {
                 // Bounded by the transaction's remaining lifetime, not only by
                 // WRITE_TIMEOUT: this is the write side of the same budget.
-                if !write_msg_within(writer, r, tx_deadline).await {
+                if !write_msg_buf_within(writer, r, &mut write_buf, tx_deadline).await {
                     reap_after_stalled_write(
                         ReapContext {
                             engine: &engine,

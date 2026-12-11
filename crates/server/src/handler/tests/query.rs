@@ -63,6 +63,7 @@ async fn unparsable_frame_is_rejected_without_acquiring_any_permit() {
         execute_wire_query(
             QueryContext {
                 engine,
+                engine_read_only: false,
                 tx_gate: gate.clone(),
                 tx_permit: &mut tx_permit,
                 principal: None,
@@ -168,6 +169,7 @@ async fn dirty_view_upgrade_waits_for_held_reader_then_records_once() {
         execute_wire_query(
             QueryContext {
                 engine,
+                engine_read_only: false,
                 tx_gate: task_gate,
                 tx_permit: &mut tx_permit,
                 principal: None,

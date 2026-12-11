@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Reduced WAL and bulk-write overhead at default durability (`WalSyncMode::Full`) without changing the on-disk, WAL, or wire formats:
+  - Explicit transactions now flush and `fdatasync` once at `commit` rather than syncing `BEGIN` and each mid-transaction statement, while tracking pending WAL size incrementally instead of calling `fstat` per commit.
+  - WAL record appends buffer through a 64 KiB `BufWriter`, stream CRC32 directly from record fields, and reuse encoding scratch buffers instead of allocating per row.
+  - Bulk multi-row inserts, filter updates, and filter deletes batch non-unique secondary index maintenance (`delete_many_sorted` and `insert_many_sorted`), skip duplicate uniqueness preflights, reuse column-resolution and value buffers, skip unmatched heap pages during bulk scans, and avoid full row re-encoding on single-column variable-length updates.
+  - Single-row literal `insert` statements now resolve directly through the plan cache on repeated shapes.
+- Improved concurrent TCP server throughput and mixed read/write latency:
+  - Fixed `INFO`-level query logging bypassing the plan cache, eliminated double parsing on the server query path, enabled `TCP_NODELAY`, and added zero-copy frame decoding and single-buffer wire encoding (`Message::encode_into`).
+  - Added `WriteBatcher` group commit for autocommit DML statements, executing bounded point DML inline when unblocked and offloading shared `fdatasync` settlement to a dedicated WAL sync thread after releasing the engine lock and transaction gate so readers proceed without waiting on disk flush.
+  - Added an inline unique-index point-lookup path, lazy socket timeouts, and tighter Tokio global-queue polling so uncontended server reads avoid `spawn_blocking` and timer-wheel allocations without starving cross-thread writer wakeups.
 - Grouped and constant-group aggregates now stream directly from on-disk heap
   slots into per-group accounted accumulators on both mutable and concurrent
   read-only execution surfaces instead of materializing full input rows and
@@ -97,6 +106,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index skips is therefore no longer raised. This now also covers `IN`-lists
   on tables with overflow rows and aliased parents of nested projections,
   which previously scanned the whole table.
+- `powdb-server`: another connection can now read a committed autocommit
+  write while its WAL `fdatasync` is still running in nearly every case,
+  because group commit releases the engine before the shared fsync. In a
+  16-writer, 16-reader test, readers saw about 44% of writes before the
+  writer's acknowledgement before this change, and nearly all of them now.
+  The writer's acknowledgement still waits for the fsync. A write read that
+  way has already reached the OS, so only an OS crash or power loss in that
+  window can lose it, never a process crash.
+
+### Fixed
+
+- `powdb-server` graceful shutdown no longer waits out the full
+  `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
+  The connection loop now checks the shutdown signal before every frame, so
+  the connection is told `server shutting down` and closed at the next frame
+  boundary.
 
 ### Added
 

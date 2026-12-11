@@ -7,8 +7,10 @@ use crate::protocol::{frame_payload_len, ErrorClass, Message};
 use powdb_query::result::QueryResult;
 use powdb_storage::types::Value;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 /// Maximum payload accepted by the post-auth cancellation-safe frame reader.
 /// Keep this equal to the protocol reader's public wire limit.
@@ -71,21 +73,71 @@ pub(super) fn write_budget(tx_deadline: Option<Instant>) -> Duration {
     }
 }
 
+/// Maximum retained capacity of a connection's reusable wire-encode buffer.
+const MAX_RETAINED_WRITE_BUF: usize = 64 * 1024;
+
+/// Like `tokio::time::timeout`, but polls `fut` once before registering a
+/// timer entry in Tokio's global timer wheel. Socket writes that fit in the
+/// kernel send buffer and reads with data already buffered complete on the
+/// first poll with zero timer-wheel contention.
+pub(super) async fn timeout_lazy<F: Future>(budget: Duration, fut: F) -> Result<F::Output, ()> {
+    tokio::pin!(fut);
+    let first = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(val) => Poll::Ready(Some(val)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await;
+    if let Some(val) = first {
+        return Ok(val);
+    }
+    if budget.is_zero() {
+        return Err(());
+    }
+    tokio::time::timeout(budget, fut).await.map_err(|_| ())
+}
+
 /// [`write_msg`] bounded by an explicit budget.
 pub(super) async fn write_msg_with_budget<W: AsyncWrite + Unpin>(
     writer: &mut BufWriter<W>,
     msg: &Message,
     budget: Duration,
 ) -> bool {
-    let write_fut = async {
-        if msg.write_to(writer).await.is_err() {
+    let mut scratch = Vec::new();
+    write_msg_with_buf_and_budget(writer, msg, &mut scratch, budget).await
+}
+
+/// Encode `msg` into `write_buf` and flush it to `writer` within `budget`,
+/// reusing `write_buf`'s allocation across replies on the same connection.
+pub(super) async fn write_msg_with_buf_and_budget<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    msg: &Message,
+    write_buf: &mut Vec<u8>,
+    budget: Duration,
+) -> bool {
+    msg.encode_into(write_buf);
+    let ok = timeout_lazy(budget, async {
+        if writer.write_all(write_buf).await.is_err() {
             return false;
         }
         writer.flush().await.is_ok()
-    };
-    tokio::time::timeout(budget, write_fut)
-        .await
-        .unwrap_or_default()
+    })
+    .await
+    .unwrap_or(false);
+    if write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
+        write_buf.clear();
+        write_buf.shrink_to(MAX_RETAINED_WRITE_BUF);
+    }
+    ok
+}
+
+/// [`write_msg_within`] reusing a connection-owned encoding buffer.
+pub(super) async fn write_msg_buf_within<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    msg: &Message,
+    write_buf: &mut Vec<u8>,
+    tx_deadline: Option<Instant>,
+) -> bool {
+    write_msg_with_buf_and_budget(writer, msg, write_buf, write_budget(tx_deadline)).await
 }
 
 /// How long the connection may spend flushing what is left in its buffer on
@@ -326,8 +378,13 @@ where
                 });
             }
             if buffered.len() >= frame_len {
-                let frame: Vec<u8> = buffered.drain(..frame_len).collect();
-                return match Message::decode(&frame) {
+                let decoded = Message::decode(&buffered[..frame_len]);
+                if buffered.len() == frame_len {
+                    buffered.clear();
+                } else {
+                    buffered.drain(..frame_len);
+                }
+                return match decoded {
                     Ok(message) => Ok(Some(DecodedWireMessage {
                         message,
                         wire_len: frame_len,
@@ -337,7 +394,55 @@ where
             }
         }
 
-        let mut chunk = [0u8; 8192];
+        // Fast zero-copy path: when `buffered` is empty and `BufReader`
+        // already holds a complete in-budget frame, decode directly from the
+        // reader's internal buffer without copying through `buffered` or
+        // zero-initializing a stack scratch buffer.
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buffered.len() < 6 {
+                // Match the existing protocol behavior: EOF before a complete
+                // header is a clean connection close.
+                buffered.clear();
+                return Ok(None);
+            }
+            return Err(FrameReadError::Transport(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed in the middle of a wire frame",
+            )));
+        }
+
+        if buffered.is_empty() {
+            if let Some(declared_payload_len) = frame_payload_len(avail) {
+                let payload_len = declared_payload_len as usize;
+                if payload_len > MAX_WIRE_PAYLOAD_SIZE {
+                    return Err(FrameReadError::refused(
+                        format!(
+                            "payload too large: {payload_len} bytes (max {MAX_WIRE_PAYLOAD_SIZE})"
+                        ),
+                        ErrorClass::LimitExceeded,
+                    ));
+                }
+                let frame_len = 6usize.checked_add(payload_len).ok_or_else(|| {
+                    FrameReadError::refused(
+                        "wire frame length overflow".to_string(),
+                        ErrorClass::LimitExceeded,
+                    )
+                })?;
+                if frame_len <= max_frame_len && avail.len() >= frame_len {
+                    let decoded = Message::decode(&avail[..frame_len]);
+                    reader.consume(frame_len);
+                    return match decoded {
+                        Ok(message) => Ok(Some(DecodedWireMessage {
+                            message,
+                            wire_len: frame_len,
+                        })),
+                        Err(e) => Err(FrameReadError::refused(e.to_string(), e.class())),
+                    };
+                }
+            }
+        }
+
         // Read only the bytes needed for this frame stage. Besides preserving
         // cancellation safety, this prevents a large pipelined payload from
         // overshooting the in-flight byte budget in one buffered read.
@@ -354,21 +459,9 @@ where
                     )
                 })?,
         };
-        let read_limit = wanted.min(chunk.len());
-        let read = reader.read(&mut chunk[..read_limit]).await?;
-        if read == 0 {
-            if buffered.len() < 6 {
-                // Match the existing protocol behavior: EOF before a complete
-                // header is a clean connection close.
-                buffered.clear();
-                return Ok(None);
-            }
-            return Err(FrameReadError::Transport(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed in the middle of a wire frame",
-            )));
-        }
-        buffered.extend_from_slice(&chunk[..read]);
+        let take = avail.len().min(wanted);
+        buffered.extend_from_slice(&avail[..take]);
+        reader.consume(take);
     }
 }
 

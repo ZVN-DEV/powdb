@@ -1,4 +1,5 @@
 use super::*;
+use crate::row::encode_row_into;
 
 fn fail_next_catalog_persist_at(stage: u8) {
     CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(stage));

@@ -450,3 +450,57 @@ fn test_fastpath_update_by_filter_matches_generic() {
         _ => panic!("expected Int"),
     }
 }
+
+#[test]
+fn cached_literal_insert_handles_hits_unique_errors_and_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path()).unwrap();
+    engine
+        .execute_powql("type Post { required unique id: int, required tag: str, score: float }")
+        .unwrap();
+    engine.execute_powql("alter Post add index .tag").unwrap();
+
+    // First insert populates PlanCache; subsequent inserts take CachedLiteralInsert.
+    engine.execute_powql("begin").unwrap();
+    for i in 0..80i64 {
+        let q = format!(
+            r#"insert Post {{ id := {i}, tag := "t{}", score := {} }}"#,
+            i % 7,
+            i * 2
+        );
+        engine.execute_powql(&q).unwrap();
+    }
+    engine.execute_powql("commit").unwrap();
+
+    // Duplicate unique key on a cached-insert hit must fail cleanly.
+    let dup = engine.execute_powql(r#"insert Post { id := 5, tag := "dup", score := 1 }"#);
+    assert!(dup.is_err(), "duplicate unique key must error");
+
+    // Schema change invalidates cached slot/column resolution seamlessly.
+    engine
+        .execute_powql("alter Post add column extra: str")
+        .unwrap();
+    engine
+        .execute_powql(r#"insert Post { id := 100, tag := "after", score := 3 }"#)
+        .unwrap();
+
+    // Verify row count and coerced float score.
+    match engine
+        .execute_powql("Post filter .id = 100 { .id, .tag, .score, .extra }")
+        .unwrap()
+    {
+        QueryResult::Rows { rows, .. } => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0],
+                vec![
+                    Value::Int(100),
+                    Value::Str("after".into()),
+                    Value::Float(3.0),
+                    Value::Empty,
+                ]
+            );
+        }
+        other => panic!("expected rows, got {other:?}"),
+    }
+}

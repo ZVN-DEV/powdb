@@ -192,11 +192,11 @@ statement fsyncs the write-ahead log, so a single-row insert is
 fsync-bound -- on a real SSD that's roughly a few hundred autocommit
 inserts per second, comparable to SQLite in its default durable mode.
 The fix is the same on both engines: batch writes in a transaction.
-Wrapping inserts in `begin` / `commit` avoids a durability wait after every
-statement, but does not reduce the whole batch to one fsync: PowDB flushes
-and fsyncs every 64 WAL records and at commit. Each row is a record, so a
-5,000-row batch costs roughly 78 fsyncs instead of 5,000. This runs ~50x
-faster on the documented workload while staying fully durable. Bulk loads
+Wrapping inserts in `begin` / `commit` reduces the whole batch to one
+fsync: PowDB fsyncs the WAL at `commit` and not before, so a 5,000-row
+batch costs one fsync instead of 5,000. Records of a transaction that never
+commits are skipped on replay. This runs ~50x faster on the documented
+workload while staying fully durable. Bulk loads
 should always use a transaction -- see
 [Transactions](POWQL.md#transactions).
 
