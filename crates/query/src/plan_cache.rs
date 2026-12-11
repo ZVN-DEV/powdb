@@ -29,6 +29,32 @@ use crate::ast::{Assignment, Expr, Literal};
 use crate::plan::PlanNode;
 use rustc_hash::FxHashMap;
 
+/// Cached metadata for a single-row, all-literal `PlanNode::Insert { returning: false }`
+/// stored inside [`PlanCache`]. Lets `Engine::execute_powql_inner` execute
+/// repeated inserts directly from canonicalized literals without cloning the
+/// cached `PlanNode::Insert` or re-resolving table/column slots.
+pub(crate) struct CachedLiteralInsert {
+    pub(crate) table: String,
+    pub(crate) fields: Vec<String>,
+    /// Cached `(structure_generation, table_slot, col_indices, required_positions)`
+    /// validated in O(1) via `Catalog::structure_generation()`.
+    pub(crate) resolved: Option<(u64, usize, Vec<usize>, Vec<usize>)>,
+}
+
+/// Outcome of a write-side plan-cache lookup.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum WriteCacheLookup<'a> {
+    Miss,
+    Plan(PlanNode),
+    LiteralInsert(&'a mut CachedLiteralInsert, &'a PlanNode),
+}
+
+struct PlanCacheEntry {
+    canonical: Vec<u8>,
+    plan: PlanNode,
+    literal_insert: Option<CachedLiteralInsert>,
+}
+
 /// LRU-ish plan cache keyed by canonical query hash.
 ///
 /// Mission F: uses FxHashMap. The keys are u64 hashes (already pre-hashed
@@ -37,7 +63,7 @@ use rustc_hash::FxHashMap;
 pub struct PlanCache {
     /// Keyed by canonical hash; each entry keeps the canonical byte stream
     /// its hash covers, re-compared on every hit (see `hash_collisions`).
-    cache: FxHashMap<u64, (Vec<u8>, PlanNode)>,
+    cache: FxHashMap<u64, PlanCacheEntry>,
     capacity: usize,
     pub hits: u64,
     pub misses: u64,
@@ -120,7 +146,31 @@ impl PlanCache {
             // would matter once we have hundreds of distinct query shapes.
             self.cache.clear();
         }
-        self.cache.insert(hash, (canonical, plan));
+        let literal_insert = match &plan {
+            PlanNode::Insert {
+                table,
+                rows,
+                returning: false,
+            } if rows.len() == 1
+                && rows[0].len() == source_literal_count
+                && rows[0].iter().all(|a| matches!(a.value, Expr::Literal(_))) =>
+            {
+                Some(CachedLiteralInsert {
+                    table: table.clone(),
+                    fields: rows[0].iter().map(|a| a.field.clone()).collect(),
+                    resolved: None,
+                })
+            }
+            _ => None,
+        };
+        self.cache.insert(
+            hash,
+            PlanCacheEntry {
+                canonical,
+                plan,
+                literal_insert,
+            },
+        );
     }
 
     /// Look up a plan by canonical hash and return a clone with the new
@@ -148,14 +198,14 @@ impl PlanCache {
             // a silent wrong answer no downstream gate catches. A mismatch
             // is a counted miss; the engine replans from source, which is
             // always correct.
-            Some((stored_canonical, _)) if stored_canonical.as_slice() != canonical => {
+            Some(entry) if entry.canonical.as_slice() != canonical => {
                 self.hash_collisions += 1;
                 self.misses += 1;
                 None
             }
-            Some((_, template)) => {
+            Some(entry) => {
                 self.hits += 1;
-                let mut plan = template.clone();
+                let mut plan = entry.plan.clone();
                 let mut idx = 0usize;
                 substitute_plan(&mut plan, literals, &mut idx);
                 debug_assert_eq!(
@@ -169,6 +219,47 @@ impl PlanCache {
             None => {
                 self.misses += 1;
                 None
+            }
+        }
+    }
+
+    /// Write-side plan-cache lookup: returns a mutable reference to
+    /// [`CachedLiteralInsert`] on single-row literal `Insert` hits (avoiding
+    /// `PlanNode::Insert` cloning and literal re-cloning), or falls back to
+    /// [`Self::get_with_substitution`] semantics for every other plan shape.
+    pub(crate) fn lookup_for_write(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        literals: &[Literal],
+    ) -> WriteCacheLookup<'_> {
+        match self.cache.get_mut(&hash) {
+            Some(entry) if entry.canonical.as_slice() != canonical => {
+                self.hash_collisions += 1;
+                self.misses += 1;
+                WriteCacheLookup::Miss
+            }
+            Some(entry) => {
+                self.hits += 1;
+                if let Some(ref mut ins) = entry.literal_insert {
+                    if ins.fields.len() == literals.len() {
+                        return WriteCacheLookup::LiteralInsert(ins, &entry.plan);
+                    }
+                }
+                let mut plan = entry.plan.clone();
+                let mut idx = 0usize;
+                substitute_plan(&mut plan, literals, &mut idx);
+                debug_assert_eq!(
+                    idx,
+                    literals.len(),
+                    "plan substitution consumed {idx} literals but query had {}",
+                    literals.len(),
+                );
+                WriteCacheLookup::Plan(plan)
+            }
+            None => {
+                self.misses += 1;
+                WriteCacheLookup::Miss
             }
         }
     }

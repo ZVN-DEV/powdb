@@ -15,7 +15,7 @@ pub use work_stats::{capture_query_work, QueryWork};
 use crate::ast::*;
 use crate::canonicalize::canonicalize_with_form;
 use crate::plan::*;
-use crate::plan_cache::PlanCache;
+use crate::plan_cache::{substitute_plan, CachedLiteralInsert, PlanCache, WriteCacheLookup};
 use crate::planner;
 use crate::result::{QueryError, QueryResult};
 use powdb_storage::catalog::Catalog;
@@ -299,6 +299,77 @@ pub fn is_read_only_statement(stmt: &Statement) -> bool {
         Statement::Begin | Statement::Commit | Statement::Rollback => false,
         Statement::Explain(inner) => is_read_only_statement(inner),
     }
+}
+
+struct ResolvedLiteralInsert {
+    slot: usize,
+    col_indices: [u16; 32],
+    n_fields: usize,
+    req_indices: [u16; 32],
+    n_req: usize,
+}
+
+/// Resolve a cached single-row literal insert template against `catalog`,
+/// caching `(structure_generation, table_slot, col_indices, req_indices)` on
+/// the template so repeated inserts pay zero schema/hash lookups. Returns
+/// `None` when the table has defaults/auto columns, >32 fields/required cols,
+/// or a missing table/column (falling back to the generic plan path).
+fn try_resolve_cached_literal_insert(
+    catalog: &Catalog,
+    ins: &mut CachedLiteralInsert,
+) -> Option<ResolvedLiteralInsert> {
+    if ins.fields.len() > 32 {
+        return None;
+    }
+    let gen = catalog.structure_generation();
+    let needs_refresh = match ins.resolved {
+        Some((cached_gen, _, _, _)) => cached_gen != gen,
+        None => true,
+    };
+    if needs_refresh {
+        let slot = catalog.table_slot(&ins.table)?;
+        let defaults = catalog.column_defaults(&ins.table).unwrap_or(&[]);
+        if defaults.iter().any(Option::is_some) {
+            return None;
+        }
+        let auto = catalog.auto_columns(&ins.table).unwrap_or(&[]);
+        if auto.iter().any(|&a| a) {
+            return None;
+        }
+        let schema = catalog.table_by_slot(slot).schema();
+        if schema.columns.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        let mut col_indices = Vec::with_capacity(ins.fields.len());
+        for field in &ins.fields {
+            col_indices.push(schema.column_index(field)?);
+        }
+        let req_indices: Vec<usize> = schema
+            .columns
+            .iter()
+            .filter_map(|col| col.required.then_some(col.position as usize))
+            .collect();
+        if req_indices.len() > 32 {
+            return None;
+        }
+        ins.resolved = Some((gen, slot, col_indices, req_indices));
+    }
+    let (_, slot, col_indices, req_indices) = ins.resolved.as_ref()?;
+    let mut col_buf = [0u16; 32];
+    for (dst, &src) in col_buf.iter_mut().zip(col_indices.iter()) {
+        *dst = src as u16;
+    }
+    let mut req_buf = [0u16; 32];
+    for (dst, &src) in req_buf.iter_mut().zip(req_indices.iter()) {
+        *dst = src as u16;
+    }
+    Some(ResolvedLiteralInsert {
+        slot: *slot,
+        col_indices: col_buf,
+        n_fields: col_indices.len(),
+        req_indices: req_buf,
+        n_req: req_indices.len(),
+    })
 }
 
 /// Map a read-only executor result into the read-only-engine surface: the
@@ -1347,29 +1418,62 @@ impl Engine {
 
         let result = if input.len() <= MAX_CACHEABLE_QUERY_BYTES {
             if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
-                let cached = self
-                    .plan_cache
-                    .lock()
-                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
-                    .get_with_substitution(hash, &canonical, &literals);
-                if let Some(plan) = cached {
-                    let plan = self.lower_owned(plan)?;
-                    self.execute_lowered(&plan)
-                } else {
-                    let (raw, plan) = self.plan_text_and_lower(input, true).inspect_err(|err| {
-                        if debug_trace {
-                            error!(query = %input, error = %err, "query plan failed");
-                        }
+                enum ResolvedWriteHit {
+                    Miss,
+                    Plan(PlanNode),
+                    FastInsert(ResolvedLiteralInsert),
+                }
+
+                let resolved_hit = {
+                    let mut cache = self.plan_cache.lock().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
                     })?;
-                    if let Some(raw) = raw {
-                        self.plan_cache
-                            .lock()
-                            .map_err(|e| {
-                                QueryError::Execution(format!("plan cache lock poisoned: {e}"))
-                            })?
-                            .insert(hash, canonical, raw, literals.len());
+                    match cache.lookup_for_write(hash, &canonical, &literals) {
+                        WriteCacheLookup::Miss => ResolvedWriteHit::Miss,
+                        WriteCacheLookup::Plan(plan) => ResolvedWriteHit::Plan(plan),
+                        WriteCacheLookup::LiteralInsert(ins, template) => {
+                            if let Some(resolved) =
+                                try_resolve_cached_literal_insert(&self.catalog, ins)
+                            {
+                                ResolvedWriteHit::FastInsert(resolved)
+                            } else {
+                                let mut plan = template.clone();
+                                let mut idx = 0usize;
+                                substitute_plan(&mut plan, &literals, &mut idx);
+                                ResolvedWriteHit::Plan(plan)
+                            }
+                        }
                     }
-                    self.execute_lowered(&plan)
+                };
+
+                match resolved_hit {
+                    ResolvedWriteHit::FastInsert(resolved) => self.execute_cached_literal_insert(
+                        resolved.slot,
+                        &resolved.col_indices[..resolved.n_fields],
+                        &resolved.req_indices[..resolved.n_req],
+                        literals,
+                    ),
+                    ResolvedWriteHit::Plan(plan) => {
+                        let plan = self.lower_owned(plan)?;
+                        self.execute_lowered(&plan)
+                    }
+                    ResolvedWriteHit::Miss => {
+                        let (raw, plan) =
+                            self.plan_text_and_lower(input, true).inspect_err(|err| {
+                                if debug_trace {
+                                    error!(query = %input, error = %err, "query plan failed");
+                                }
+                            })?;
+                        if let Some(raw) = raw {
+                            self.plan_cache
+                                .lock()
+                                .map_err(|e| {
+                                    QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                                })?
+                                .insert(hash, canonical, raw, literals.len());
+                        }
+                        self.execute_lowered(&plan)
+                    }
                 }
             } else {
                 let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
@@ -1410,6 +1514,84 @@ impl Engine {
             }
         }
         result
+    }
+
+    fn execute_cached_literal_insert(
+        &mut self,
+        slot: usize,
+        col_indices: &[u16],
+        req_indices: &[u16],
+        literals: Vec<Literal>,
+    ) -> Result<QueryResult, QueryError> {
+        let mut values = std::mem::take(&mut self.insert_values_scratch);
+        let build_res: Result<(), QueryError> = {
+            let schema = self.catalog.table_by_slot(slot).schema();
+            values.clear();
+            values.resize(schema.columns.len(), Value::Empty);
+            let mut err: Option<QueryError> = None;
+            for (&idx_u16, lit) in col_indices.iter().zip(literals) {
+                let idx = usize::from(idx_u16);
+                let raw = match lit {
+                    Literal::Int(v) => Value::Int(v),
+                    Literal::Float(v) => Value::Float(v),
+                    Literal::String(s) => Value::Str(s),
+                    Literal::Bool(b) => Value::Bool(b),
+                };
+                match coerce_value(raw, &schema.columns[idx]) {
+                    Ok(coerced) => values[idx] = coerced,
+                    Err(msg) => {
+                        err = Some(msg.into());
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = err {
+                Err(e)
+            } else {
+                let mut missing_err = None;
+                for &pos_u16 in req_indices {
+                    let pos = usize::from(pos_u16);
+                    if matches!(values[pos], Value::Empty) {
+                        missing_err = Some(QueryError::Execution(format!(
+                            "column '{}' is required but no value was provided",
+                            schema.columns[pos].name
+                        )));
+                        break;
+                    }
+                }
+                match missing_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        };
+        if let Err(e) = build_res {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
+        if let Err(e) = mem_budget::charge(
+            mem_budget::estimate_row_size(&values),
+            self.query_memory_limit,
+        ) {
+            values.clear();
+            self.insert_values_scratch = values;
+            return Err(e);
+        }
+
+        let insert_res = self
+            .catalog
+            .insert_by_slot(slot, &values)
+            .map_err(QueryError::from_storage_io);
+        values.clear();
+        self.insert_values_scratch = values;
+        insert_res?;
+
+        self.view_registry
+            .mark_dependents_dirty(&self.catalog.table_by_slot(slot).schema().table_name)
+            .map_err(QueryError::from_storage_io)?;
+        Ok(QueryResult::Modified(1))
     }
 
     /// Execute an already-parsed PowQL [`Statement`], avoiding a second parse

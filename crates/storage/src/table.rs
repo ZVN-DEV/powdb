@@ -678,7 +678,19 @@ impl Table {
                 continue;
             }
             let val = &values[entry.col_idx];
-            if !val.is_empty() && entry.btree.lookup(val).is_some() {
+            if val.is_empty() {
+                continue;
+            }
+            let exists = if entry.is_int {
+                if let Value::Int(i) = val {
+                    entry.btree.lookup_int(*i).is_some()
+                } else {
+                    entry.btree.lookup(val).is_some()
+                }
+            } else {
+                entry.btree.lookup(val).is_some()
+            };
+            if exists {
                 return Err(unique_column_error(
                     &self.schema.table_name,
                     &entry.col_name,
@@ -1414,6 +1426,68 @@ impl Table {
             self.maintain_expression_indexes_on_insert(expression_keys, rid);
         }
         Ok(rid)
+    }
+
+    /// True if this table has at least one non-unique column index.
+    #[inline]
+    pub(crate) fn has_non_unique_index(&self) -> bool {
+        self.indexed_cols.iter().any(|c| !c.unique)
+    }
+
+    /// Number of non-unique column indexes on this table.
+    #[inline]
+    pub(crate) fn non_unique_index_count(&self) -> usize {
+        self.indexed_cols.iter().filter(|c| !c.unique).count()
+    }
+
+    /// Insert a row's already-encoded bytes and update ONLY its unique column
+    /// indexes, deferring non-unique index updates to
+    /// [`Self::maintain_non_unique_indexes_batch`].
+    pub(crate) fn insert_encoded_checked_unique_only(
+        &mut self,
+        values: &Row,
+        encoded: &[u8],
+    ) -> io::Result<RowId> {
+        let rid = self.heap.insert(encoded)?;
+        for entry in &mut self.indexed_cols {
+            if !entry.unique {
+                continue;
+            }
+            let val = &values[entry.col_idx];
+            if val.is_empty() {
+                continue;
+            }
+            if entry.is_int {
+                if let Value::Int(i) = val {
+                    entry.btree.insert_int(*i, rid);
+                    continue;
+                }
+            }
+            entry.btree.insert(val.clone(), rid);
+        }
+        Ok(rid)
+    }
+
+    /// Batch-insert `(values[col_idx], rid)` into every non-unique column
+    /// index using [`BTree::insert_many_sorted`].
+    pub(crate) fn maintain_non_unique_indexes_batch(&mut self, rows: &[Row], rids: &[RowId]) {
+        debug_assert_eq!(rows.len(), rids.len());
+        if rids.is_empty() {
+            return;
+        }
+        for entry in &mut self.indexed_cols {
+            if entry.unique {
+                continue;
+            }
+            let mut batch: Vec<(Value, RowId)> = Vec::with_capacity(rids.len());
+            for (row, &rid) in rows.iter().zip(rids) {
+                let val = &row[entry.col_idx];
+                if !val.is_empty() {
+                    batch.push((BTree::make_composite_key(val, rid), rid));
+                }
+            }
+            entry.btree.insert_many_sorted(batch);
+        }
     }
 
     /// Insert the row's indexed columns into every b-tree from the logical
@@ -2293,6 +2367,76 @@ impl Table {
             } else {
                 entry.btree.delete_non_unique(&val, old_rid);
                 entry.btree.insert_non_unique_ref(&val, new_rid);
+            }
+        }
+    }
+
+    /// Repoint unique column indexes immediately in-place and append
+    /// `(old_composite_key)` / `(new_composite_key, new_rid)` entries for each
+    /// non-unique column index so they can be batch-applied with
+    /// [`Self::apply_non_unique_relocations`].
+    pub(crate) fn repoint_unique_and_record_non_unique_from_raw(
+        &mut self,
+        old_rid: RowId,
+        new_rid: RowId,
+        raw_row_bytes: &[u8],
+        reloc_old: &mut [Vec<Value>],
+        reloc_new: &mut [Vec<(Value, RowId)>],
+    ) {
+        if old_rid == new_rid || self.indexed_cols.is_empty() {
+            return;
+        }
+        debug_assert!(self.expression_indexes.is_empty());
+        let schema = &self.schema;
+        let layout = &self.row_layout;
+        let mut non_unique_slot = 0usize;
+        for entry in self.indexed_cols.iter_mut() {
+            let val = decode_column(schema, layout, raw_row_bytes, entry.col_idx);
+            if entry.unique {
+                if val.is_empty() {
+                    continue;
+                }
+                if entry.is_int {
+                    if let Value::Int(i) = val {
+                        entry.btree.insert_int(i, new_rid);
+                        continue;
+                    }
+                }
+                entry.btree.insert(val, new_rid);
+            } else {
+                if !val.is_empty() {
+                    reloc_old[non_unique_slot].push(BTree::make_composite_key(&val, old_rid));
+                    reloc_new[non_unique_slot]
+                        .push((BTree::make_composite_key(&val, new_rid), new_rid));
+                }
+                non_unique_slot += 1;
+            }
+        }
+    }
+
+    /// Apply batched non-unique index relocations recorded by
+    /// [`Self::repoint_unique_and_record_non_unique_from_raw`].
+    pub(crate) fn apply_non_unique_relocations(
+        &mut self,
+        reloc_old: Vec<Vec<Value>>,
+        reloc_new: Vec<Vec<(Value, RowId)>>,
+    ) {
+        let mut old_iter = reloc_old.into_iter();
+        let mut new_iter = reloc_new.into_iter();
+        for entry in self.indexed_cols.iter_mut() {
+            if entry.unique {
+                continue;
+            }
+            if let Some(mut old_keys) = old_iter.next() {
+                if !old_keys.is_empty() {
+                    old_keys.sort_unstable();
+                    entry.btree.delete_many_sorted(&old_keys);
+                }
+            }
+            if let Some(new_entries) = new_iter.next() {
+                if !new_entries.is_empty() {
+                    entry.btree.insert_many_sorted(new_entries);
+                }
             }
         }
     }

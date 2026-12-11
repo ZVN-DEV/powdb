@@ -2499,7 +2499,9 @@ impl Catalog {
 
     /// Bulk WAL-logged insert of multiple rows into one table. Resolves the
     /// table slot and rollback memento once, shares a single transaction id
-    /// across the batch, and reuses the catalog's scratch buffer for every row.
+    /// across the batch, reuses the catalog's scratch buffer for every row,
+    /// and batch-inserts non-unique secondary indexes via sorted leaf merges
+    /// when inserting at least 64 rows.
     pub fn insert_many(&mut self, table: &str, rows: &[Row]) -> io::Result<()> {
         let slot = self.slot_of(table)?;
         self.ensure_table_rollback_memento(slot);
@@ -2508,10 +2510,63 @@ impl Catalog {
         }
         if self.wal.is_off() {
             let tbl = &mut self.tables[slot];
-            for values in rows {
-                tbl.insert(values)?;
+            let batch_non_unique =
+                rows.len() >= 64 && tbl.expression_indexes.is_empty() && tbl.has_non_unique_index();
+            if !batch_non_unique {
+                for values in rows {
+                    tbl.insert(values)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            let mut rids = Vec::with_capacity(rows.len());
+            let mut scratch = Vec::new();
+            let loop_res: io::Result<()> = (|| {
+                for values in rows {
+                    let _ = tbl.preflight_insert(values)?;
+                    if crate::row::v1_encoded_len(tbl.row_layout(), values)
+                        <= crate::page::MAX_ROW_DATA_SIZE
+                    {
+                        crate::row::encode_row_into_with_layout(
+                            &tbl.schema,
+                            tbl.row_layout(),
+                            values,
+                            &mut scratch,
+                        );
+                        let rid = tbl.insert_encoded_checked_unique_only(values, &scratch)?;
+                        rids.push(rid);
+                    } else {
+                        // Overflow spill row: flush any pending batch first via
+                        // regular `insert` (already maintains all indexes).
+                        if !rids.is_empty() {
+                            let start = rids.len();
+                            let _ = start;
+                        }
+                        let rid = tbl.insert(values)?;
+                        // Already inserted into non-unique indexes; fall back
+                        // to finishing any remaining rows via `insert` after
+                        // maintaining the prefix we deferred.
+                        let _ = rid;
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "switch_to_per_row",
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(ref e) = loop_res {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    let done = rids.len();
+                    tbl.maintain_non_unique_indexes_batch(&rows[..done], &rids);
+                    // Row at `done` was already inserted by `tbl.insert(values)?`.
+                    for values in &rows[done + 1..] {
+                        tbl.insert(values)?;
+                    }
+                    return Ok(());
+                }
+            }
+            tbl.maintain_non_unique_indexes_batch(&rows[..rids.len()], &rids);
+            return loop_res;
         }
         let tx_id = self.next_tx();
         let autocommit = self.active_tx_id.is_none();
@@ -2522,23 +2577,55 @@ impl Catalog {
             ..
         } = self;
         let tbl = &mut tables[slot];
-        for values in rows {
-            let expr_keys = tbl.preflight_insert(values)?;
-            encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
-            let new_rid =
-                tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
-            wal.append_row_record(
-                tx_id,
-                WalRecordType::Insert,
-                &tbl.schema.table_name,
-                new_rid.page_id,
-                new_rid.slot_index,
-                wal_encode_scratch,
-            )?;
-            let lsn = wal.last_appended_lsn();
-            if lsn > 0 {
-                tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+        let batch_non_unique =
+            rows.len() >= 64 && tbl.expression_indexes.is_empty() && tbl.has_non_unique_index();
+        if !batch_non_unique {
+            for values in rows {
+                let expr_keys = tbl.preflight_insert(values)?;
+                encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
+                let new_rid =
+                    tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
+                wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Insert,
+                    &tbl.schema.table_name,
+                    new_rid.page_id,
+                    new_rid.slot_index,
+                    wal_encode_scratch,
+                )?;
+                let lsn = wal.last_appended_lsn();
+                if lsn > 0 {
+                    tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+                }
             }
+        } else {
+            let mut rids = Vec::with_capacity(rows.len());
+            let loop_res: io::Result<()> = (|| {
+                for values in rows {
+                    let _ = tbl.preflight_insert(values)?;
+                    encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
+                    let new_rid =
+                        tbl.insert_encoded_checked_unique_only(values, wal_encode_scratch)?;
+                    rids.push(new_rid);
+                    wal.append_row_record(
+                        tx_id,
+                        WalRecordType::Insert,
+                        &tbl.schema.table_name,
+                        new_rid.page_id,
+                        new_rid.slot_index,
+                        wal_encode_scratch,
+                    )?;
+                    let lsn = wal.last_appended_lsn();
+                    if lsn > 0 {
+                        tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+                    }
+                }
+                Ok(())
+            })();
+            // Always bring non-unique indexes up to date for every row already
+            // inserted into the heap (even on mid-batch unique/I/O error).
+            tbl.maintain_non_unique_indexes_batch(&rows[..rids.len()], &rids);
+            loop_res?;
         }
         if autocommit {
             self.pending_autocommit_tx_ids.push(tx_id);
@@ -3156,78 +3243,127 @@ impl Catalog {
         let tbl = &mut tables[slot];
         let mut updated = 0u64;
         let mut unhandled: Vec<RowId> = Vec::new();
+        let batch_non_unique = rids.len() >= 64 && tbl.has_non_unique_index();
+        let non_unique_count = if batch_non_unique {
+            tbl.non_unique_index_count()
+        } else {
+            0
+        };
+        let mut reloc_old: Vec<Vec<Value>> = (0..non_unique_count)
+            .map(|_| Vec::with_capacity(rids.len()))
+            .collect();
+        let mut reloc_new: Vec<Vec<(Value, RowId)>> = (0..non_unique_count)
+            .map(|_| Vec::with_capacity(rids.len()))
+            .collect();
 
-        for &rid in rids {
-            let patched =
-                tbl.patch_var_col_raw_into(rid, col_idx, new_value, wal_encode_scratch)?;
-            match patched {
-                None => continue, // row disappeared
-                Some(None) => {
-                    unhandled.push(rid);
+        let loop_res: io::Result<()> = (|| {
+            for &rid in rids {
+                let patched =
+                    tbl.patch_var_col_raw_into(rid, col_idx, new_value, wal_encode_scratch)?;
+                match patched {
+                    None => continue, // row disappeared
+                    Some(None) => {
+                        unhandled.push(rid);
+                        continue;
+                    }
+                    Some(Some(())) => {}
+                }
+
+                if wal_off {
+                    let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                    if new_rid != rid {
+                        if batch_non_unique {
+                            tbl.repoint_unique_and_record_non_unique_from_raw(
+                                rid,
+                                new_rid,
+                                wal_encode_scratch,
+                                &mut reloc_old,
+                                &mut reloc_new,
+                            );
+                        } else {
+                            tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                        }
+                    }
+                    updated += 1;
                     continue;
                 }
-                Some(Some(())) => {}
-            }
 
-            if wal_off {
-                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
-                if new_rid != rid {
-                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                let fit = tbl.heap.update_fit(rid, wal_encode_scratch.len())?;
+                if fit == UpdateFit::Relocates {
+                    wal.append_row_record(
+                        tx_id,
+                        WalRecordType::Delete,
+                        table,
+                        rid.page_id,
+                        rid.slot_index,
+                        &[],
+                    )?;
+                    let delete_lsn = wal.last_appended_lsn();
+                    let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                    if new_rid != rid {
+                        if batch_non_unique {
+                            tbl.repoint_unique_and_record_non_unique_from_raw(
+                                rid,
+                                new_rid,
+                                wal_encode_scratch,
+                                &mut reloc_old,
+                                &mut reloc_new,
+                            );
+                        } else {
+                            tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                        }
+                    }
+                    wal.append_row_record(
+                        tx_id,
+                        WalRecordType::Insert,
+                        table,
+                        new_rid.page_id,
+                        new_rid.slot_index,
+                        wal_encode_scratch,
+                    )?;
+                    let insert_lsn = wal.last_appended_lsn();
+                    if delete_lsn > 0 {
+                        tbl.heap.set_page_lsn(rid.page_id, delete_lsn)?;
+                    }
+                    if insert_lsn > 0 {
+                        tbl.heap.set_page_lsn(new_rid.page_id, insert_lsn)?;
+                    }
+                } else {
+                    wal.append_row_record(
+                        tx_id,
+                        WalRecordType::Update,
+                        table,
+                        rid.page_id,
+                        rid.slot_index,
+                        wal_encode_scratch,
+                    )?;
+                    let lsn = wal.last_appended_lsn();
+                    let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
+                    if new_rid != rid {
+                        if batch_non_unique {
+                            tbl.repoint_unique_and_record_non_unique_from_raw(
+                                rid,
+                                new_rid,
+                                wal_encode_scratch,
+                                &mut reloc_old,
+                                &mut reloc_new,
+                            );
+                        } else {
+                            tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
+                        }
+                    }
+                    if lsn > 0 {
+                        tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
+                    }
                 }
                 updated += 1;
-                continue;
             }
-
-            let fit = tbl.heap.update_fit(rid, wal_encode_scratch.len())?;
-            if fit == UpdateFit::Relocates {
-                wal.append_row_record(
-                    tx_id,
-                    WalRecordType::Delete,
-                    table,
-                    rid.page_id,
-                    rid.slot_index,
-                    &[],
-                )?;
-                let delete_lsn = wal.last_appended_lsn();
-                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
-                if new_rid != rid {
-                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
-                }
-                wal.append_row_record(
-                    tx_id,
-                    WalRecordType::Insert,
-                    table,
-                    new_rid.page_id,
-                    new_rid.slot_index,
-                    wal_encode_scratch,
-                )?;
-                let insert_lsn = wal.last_appended_lsn();
-                if delete_lsn > 0 {
-                    tbl.heap.set_page_lsn(rid.page_id, delete_lsn)?;
-                }
-                if insert_lsn > 0 {
-                    tbl.heap.set_page_lsn(new_rid.page_id, insert_lsn)?;
-                }
-            } else {
-                wal.append_row_record(
-                    tx_id,
-                    WalRecordType::Update,
-                    table,
-                    rid.page_id,
-                    rid.slot_index,
-                    wal_encode_scratch,
-                )?;
-                let lsn = wal.last_appended_lsn();
-                let new_rid = tbl.heap.update(rid, wal_encode_scratch)?;
-                if new_rid != rid {
-                    tbl.repoint_indexes_from_raw(rid, new_rid, wal_encode_scratch);
-                }
-                if lsn > 0 {
-                    tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
-                }
-            }
-            updated += 1;
+            Ok(())
+        })();
+        if batch_non_unique {
+            tbl.apply_non_unique_relocations(reloc_old, reloc_new);
         }
+        loop_res?;
         if !wal_off && autocommit && updated > 0 {
             pending_autocommit_tx_ids.push(tx_id);
         }
