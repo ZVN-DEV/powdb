@@ -1558,18 +1558,22 @@ impl Table {
     /// failure, a page that fails its CRC, and an overflow chain that will
     /// not reassemble are all errors: mapping them to `None` turned a corrupt
     /// row into "no such row" with a success status.
+    #[inline]
     pub fn get(&self, rid: RowId) -> io::Result<Option<Row>> {
-        let Some(data) = self.heap.get(rid)? else {
-            return Ok(None);
-        };
-        if crate::row::row_is_v2(&data) {
-            // v2 row: reassemble each spilled column from its overflow chain.
-            return crate::row::decode_row_v2(&self.schema, &self.row_layout, &data, |stub| {
-                self.heap.read_overflow_value(stub).map_err(io::Error::from)
-            })
-            .map(Some);
-        }
-        Ok(Some(decode_row(&self.schema, &data)))
+        self.heap.with_row_bytes_ref(rid, |data| {
+            if crate::row::row_is_v2(data) {
+                // v2 row: reassemble each spilled column from its overflow chain.
+                crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+                    self.heap.read_overflow_value(stub).map_err(io::Error::from)
+                })
+            } else {
+                Ok(crate::row::decode_inline_row_with_layout(
+                    &self.schema,
+                    &self.row_layout,
+                    data,
+                ))
+            }
+        })
     }
 
     /// Read many rows in request order: the same answers as [`Self::get`] for
@@ -1588,7 +1592,7 @@ impl Table {
                     self.heap.read_overflow_value(stub).map_err(io::Error::from)
                 })?
             } else {
-                decode_row(&self.schema, data)
+                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, data)
             });
             Ok(())
         })?;
@@ -1667,23 +1671,22 @@ impl Table {
     /// Inline values are decoded directly from the row body. For a v2 row,
     /// an overflow chain is fetched and verified only when its column was
     /// requested; an unselected spilled value is never touched.
+    #[inline]
     pub fn get_projected(
         &self,
         rid: RowId,
         column_indices: &[usize],
     ) -> io::Result<Option<Vec<Value>>> {
         self.ensure_projected_column_indexes(column_indices)?;
-        let Some(data) = self.heap.get(rid)? else {
-            return Ok(None);
-        };
-        Self::projected_values_from_body(
-            &self.schema,
-            &self.row_layout,
-            &self.heap,
-            &data,
-            column_indices,
-        )
-        .map(Some)
+        self.heap.with_row_bytes_ref(rid, |data| {
+            Self::projected_values_from_body(
+                &self.schema,
+                &self.row_layout,
+                &self.heap,
+                data,
+                column_indices,
+            )
+        })
     }
 
     /// Read only the requested logical columns from many rows.
@@ -2519,7 +2522,15 @@ impl Table {
             return Ok(None);
         };
         let rid = if entry.unique {
-            entry.btree.lookup(key)
+            if entry.is_int {
+                if let Value::Int(i) = key {
+                    entry.btree.lookup_int(*i)
+                } else {
+                    entry.btree.lookup(key)
+                }
+            } else {
+                entry.btree.lookup(key)
+            }
         } else {
             // Non-unique: return the first match (for backwards compat).
             entry.btree.lookup_prefix(key).first().copied()
@@ -2539,13 +2550,86 @@ impl Table {
             None => return Vec::new(),
         };
         if entry.unique {
-            match entry.btree.lookup(key) {
+            let rid = if entry.is_int {
+                if let Value::Int(i) = key {
+                    entry.btree.lookup_int(*i)
+                } else {
+                    entry.btree.lookup(key)
+                }
+            } else {
+                entry.btree.lookup(key)
+            };
+            match rid {
                 Some(rid) => vec![rid],
                 None => Vec::new(),
             }
         } else {
             entry.btree.lookup_prefix(key)
         }
+    }
+
+    /// Resolve an indexed column's slot inside `indexed_cols` along with its
+    /// `(unique, is_int)` metadata for generation-guarded O(1) point reads.
+    pub fn indexed_col_slot(&self, col_name: &str) -> Option<(usize, bool, bool)> {
+        self.indexed_cols
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.col_name == col_name)
+            .map(|(slot, c)| (slot, c.unique, c.is_int))
+    }
+
+    /// Generation-guarded O(1) unique integer point lookup by pre-resolved
+    /// `indexed_cols` slot.
+    #[inline]
+    pub fn index_lookup_unique_int_by_slot(&self, slot: usize, key: i64) -> Option<RowId> {
+        self.indexed_cols
+            .get(slot)
+            .and_then(|entry| entry.btree.lookup_int(key))
+    }
+
+    /// Generation-guarded O(1) unique point lookup by pre-resolved slot.
+    #[inline]
+    pub fn index_lookup_unique_by_slot(&self, slot: usize, key: &Value) -> Option<RowId> {
+        let entry = self.indexed_cols.get(slot)?;
+        if entry.is_int {
+            if let Value::Int(i) = key {
+                return entry.btree.lookup_int(*i);
+            }
+        }
+        entry.btree.lookup(key)
+    }
+
+    /// Generation-guarded O(1) multi-row lookup by pre-resolved slot.
+    #[inline]
+    pub fn index_lookup_all_by_slot(&self, slot: usize, key: &Value) -> Vec<RowId> {
+        let Some(entry) = self.indexed_cols.get(slot) else {
+            return Vec::new();
+        };
+        if entry.unique {
+            match self.index_lookup_unique_by_slot(slot, key) {
+                Some(rid) => vec![rid],
+                None => Vec::new(),
+            }
+        } else {
+            entry.btree.lookup_prefix(key)
+        }
+    }
+
+    /// Bounded skew check for a non-unique indexed column slot: returns `true`
+    /// when `key` is estimated to match more than half of the indexed rows.
+    #[inline]
+    pub fn index_is_hot_by_slot(&self, slot: usize, key: &Value) -> bool {
+        let Some(entry) = self.indexed_cols.get(slot) else {
+            return false;
+        };
+        if entry.unique || key.is_empty() {
+            return false;
+        }
+        let stats = entry.btree.stats();
+        let est = entry
+            .btree
+            .estimate_prefix(key, crate::btree::DEFAULT_ESTIMATE_WALK_CAP);
+        est.estimated_rows > stats.total_entries / 2
     }
 
     /// Check if an index on the given column is unique.
