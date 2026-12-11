@@ -9,15 +9,11 @@ use crate::executor::mem_budget;
 
 use super::*;
 
-struct StreamingAccumulator {
-    numeric: NumericAgg,
-    count: i64,
-    extreme: Option<Value>,
-}
-
 impl crate::executor::Engine {
-    /// Fold a constant group directly from fixed-width columns. Other shapes
-    /// retain the generic executor, including provenance and distinct state.
+    /// Fold a constant group directly from raw on-disk rows. Kept as the
+    /// named entry point for direct unit tests; delegates to the unified
+    /// streaming grouped accumulator.
+    #[cfg(test)]
     pub(in crate::executor) fn try_stream_constant_group(
         &self,
         input: &PlanNode,
@@ -25,178 +21,7 @@ impl crate::executor::Engine {
         aggregates: &[GroupAgg],
         having: &Option<Expr>,
     ) -> Result<Option<QueryResult>, QueryError> {
-        let PlanNode::SeqScan { table } = input else {
-            return Ok(None);
-        };
-        // The generic scan owns view refresh and readonly escalation.
-        if self.view_registry.is_dirty(table) {
-            return Ok(None);
-        }
-        if keys.len() != 1 || !matches!(keys[0].expr, Expr::Literal(Literal::Int(_))) {
-            return Ok(None);
-        }
-        let schema = self
-            .catalog
-            .schema(table)
-            .ok_or_else(|| QueryError::TableNotFound(table.clone()))?;
-        for aggregate in aggregates {
-            if aggregate.provenance_alias.is_some() || aggregate.function == AggFunc::CountDistinct
-            {
-                return Ok(None);
-            }
-            let Expr::Field(name) = &aggregate.argument else {
-                return Ok(None);
-            };
-            if aggregate.function == AggFunc::Count && name == "*" {
-                continue;
-            }
-            let Some(column) = schema.columns.iter().find(|column| &column.name == name) else {
-                return Ok(None);
-            };
-            if !matches!(
-                column.type_id,
-                TypeId::Int | TypeId::Float | TypeId::Bool | TypeId::DateTime
-            ) {
-                return Ok(None);
-            }
-            if matches!(aggregate.function, AggFunc::Sum | AggFunc::Avg)
-                && !matches!(column.type_id, TypeId::Int | TypeId::Float)
-            {
-                return Ok(None);
-            }
-        }
-        if self.generic_path_forced("aggregate:stream-constant-group") {
-            return Ok(None);
-        }
-        // Reserve layout, accumulators, direct indices and the single output
-        // row before allocating. All eligible values are fixed-width.
-        let state_bytes = schema
-            .columns
-            .len()
-            .saturating_mul(64)
-            .saturating_add(
-                aggregates
-                    .len()
-                    .saturating_mul(std::mem::size_of::<StreamingAccumulator>() + 128),
-            )
-            .saturating_add(
-                aggregates
-                    .iter()
-                    .map(|a| a.output_name.len().saturating_mul(2))
-                    .sum::<usize>(),
-            )
-            .saturating_add(512);
-        mem_budget::charge(state_bytes, self.query_memory_limit())?;
-        let layout = powdb_storage::row::RowLayout::new(schema);
-        let indices: Vec<Option<usize>> = aggregates
-            .iter()
-            .map(|aggregate| {
-                let Expr::Field(name) = &aggregate.argument else {
-                    unreachable!()
-                };
-                schema
-                    .columns
-                    .iter()
-                    .position(|column| &column.name == name)
-            })
-            .collect();
-        let mut states: Vec<StreamingAccumulator> = aggregates
-            .iter()
-            .map(|_| StreamingAccumulator {
-                numeric: NumericAgg::new(),
-                count: 0,
-                extreme: None,
-            })
-            .collect();
-        let mut seen = false;
-        let mut error = None;
-        let mut cancel = CancelCheck::new();
-        // Raw slots, not `try_for_each_row_raw`. That visitor rehydrates every
-        // spill and skips a value that cannot re-inline (>= 64KB), which
-        // undercounts. This fold only reads fixed columns. `decode_column`
-        // applies the v2 overflow-bitmap shift and does not fetch a chain.
-        self.catalog
-            .try_for_each_on_disk_row(table, |_rid, slot| {
-                let data = slot.bytes();
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if let Err(err) = cancel.tick() {
-                    error = Some(err);
-                    return ControlFlow::Break(());
-                }
-                seen = true;
-                for ((aggregate, index), state) in aggregates.iter().zip(&indices).zip(&mut states)
-                {
-                    let value = index.map(|index| {
-                        powdb_storage::row::decode_column(schema, &layout, data, index)
-                    });
-                    if value.as_ref().is_some_and(Value::is_empty) {
-                        continue;
-                    }
-                    match aggregate.function {
-                        AggFunc::Count => state.count += 1,
-                        AggFunc::Sum | AggFunc::Avg => {
-                            let label = if aggregate.function == AggFunc::Sum {
-                                "sum"
-                            } else {
-                                "avg"
-                            };
-                            if let Err(err) = state
-                                .numeric
-                                .push(label, value.as_ref().expect("numeric argument"))
-                            {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                        }
-                        AggFunc::Min | AggFunc::Max => {
-                            let value = value.expect("extreme argument");
-                            let replace = state.extreme.as_ref().is_none_or(|current| {
-                                if aggregate.function == AggFunc::Min {
-                                    value < *current
-                                } else {
-                                    value > *current
-                                }
-                            });
-                            if replace {
-                                state.extreme = Some(value);
-                            }
-                        }
-                        AggFunc::CountDistinct => unreachable!(),
-                    }
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-        if let Some(error) = error {
-            return Err(error);
-        }
-        let mut columns = vec![keys[0].output_name()];
-        columns.extend(
-            aggregates
-                .iter()
-                .map(|aggregate| aggregate.output_name.clone()),
-        );
-        let mut rows = Vec::new();
-        if seen {
-            let mut row = vec![eval_expr(&keys[0].expr, &[], &[])];
-            for (aggregate, state) in aggregates.iter().zip(states) {
-                row.push(match aggregate.function {
-                    AggFunc::Count => Value::Int(state.count),
-                    AggFunc::Sum => state.numeric.sum("sum")?,
-                    AggFunc::Avg => state.numeric.avg(),
-                    AggFunc::Min | AggFunc::Max => state.extreme.unwrap_or(Value::Empty),
-                    AggFunc::CountDistinct => unreachable!(),
-                });
-            }
-            if having
-                .as_ref()
-                .is_none_or(|having| eval_predicate(having, &row, &columns))
-            {
-                rows.push(row);
-            }
-        }
-        Ok(Some(QueryResult::Rows { columns, rows }))
+        self.try_stream_group_by(input, keys, aggregates, having)
     }
 }
 
@@ -568,17 +393,19 @@ pub(super) fn resolve_group_column(name: &str, columns: &[String]) -> Result<usi
 }
 
 /// Mission E2b: execute a `GroupBy` plan node over already-materialized input
-/// rows. Shared by the mutable (`execute_plan`) and read-only
-/// (`execute_plan_readonly`) executors so key/argument resolution and the
-/// output-column naming stay identical on both paths.
+/// rows using single-pass accounted accumulators (no row-index vectors). Shared
+/// by the mutable (`execute_plan`) and read-only (`execute_plan_readonly`)
+/// executors so key/argument resolution, accounting, and output-column naming
+/// stay identical on both paths.
 pub(crate) fn exec_group_by(
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
     keys: &[GroupKey],
     aggregates: &[GroupAgg],
     having: &Option<Expr>,
+    memory_limit: usize,
 ) -> Result<QueryResult, QueryError> {
-    exec_group_by_internal(columns, rows, None, keys, aggregates, having)
+    exec_group_by_internal(columns, rows, None, keys, aggregates, having, memory_limit)
 }
 
 pub(crate) fn exec_group_by_with_provenance(
@@ -600,18 +427,219 @@ pub(crate) fn exec_group_by_with_provenance(
         Some(GroupProvenance {
             source_aliases,
             rows: provenance,
-            memory_limit,
         }),
         keys,
         aggregates,
         having,
+        memory_limit,
     )
 }
 
 struct GroupProvenance {
     source_aliases: Vec<String>,
     rows: Vec<Vec<Option<RowId>>>,
+}
+
+#[inline]
+fn value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Str(s) => s.capacity().max(s.len()),
+        Value::Bytes(b) => b.capacity().max(b.len()),
+        Value::Json(b) => b.len(),
+        _ => 0,
+    }
+}
+
+/// Accounted single-pass accumulator for arbitrary `Value` inputs (used by
+/// materialized `GroupBy` and expression-valued streaming aggregates).
+pub(super) enum GenericAcc {
+    CountAll(i64),
+    Count {
+        count: i64,
+        seen_rids: Option<rustc_hash::FxHashSet<RowId>>,
+    },
+    CountDistinct(rustc_hash::FxHashSet<Value>),
+    Numeric {
+        agg: NumericAgg,
+        is_sum: bool,
+        seen_rids: Option<rustc_hash::FxHashSet<RowId>>,
+    },
+    Min {
+        extreme: Option<Value>,
+        charged_heap: usize,
+    },
+    Max {
+        extreme: Option<Value>,
+        charged_heap: usize,
+    },
+}
+
+impl GenericAcc {
+    pub(super) fn new(func: AggFunc, count_all: bool, track_provenance: bool) -> Self {
+        let seen_rids = if track_provenance {
+            Some(rustc_hash::FxHashSet::default())
+        } else {
+            None
+        };
+        match func {
+            AggFunc::Count if count_all => GenericAcc::CountAll(0),
+            AggFunc::Count => GenericAcc::Count {
+                count: 0,
+                seen_rids,
+            },
+            AggFunc::CountDistinct => GenericAcc::CountDistinct(rustc_hash::FxHashSet::default()),
+            AggFunc::Sum => GenericAcc::Numeric {
+                agg: NumericAgg::new(),
+                is_sum: true,
+                seen_rids,
+            },
+            AggFunc::Avg => GenericAcc::Numeric {
+                agg: NumericAgg::new(),
+                is_sum: false,
+                seen_rids,
+            },
+            AggFunc::Min => GenericAcc::Min {
+                extreme: None,
+                charged_heap: 0,
+            },
+            AggFunc::Max => GenericAcc::Max {
+                extreme: None,
+                charged_heap: 0,
+            },
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        value: Value,
+        source_rid: Option<Option<RowId>>,
+        memory_limit: usize,
+    ) -> Result<(), QueryError> {
+        match self {
+            GenericAcc::CountAll(count) => {
+                *count += 1;
+                Ok(())
+            }
+            GenericAcc::Count { count, seen_rids } => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                if let Some(seen) = seen_rids {
+                    if !accept_symmetric_rid(source_rid, seen, memory_limit)? {
+                        return Ok(());
+                    }
+                }
+                *count += 1;
+                Ok(())
+            }
+            GenericAcc::CountDistinct(seen) => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                if !seen.contains(&value) {
+                    let bytes = mem_budget::estimate_value_size(&value)
+                        .saturating_add(match &value {
+                            Value::Json(b) => b.len(),
+                            _ => 0,
+                        })
+                        .saturating_add(32);
+                    mem_budget::charge(bytes, memory_limit)?;
+                    seen.insert(value);
+                }
+                Ok(())
+            }
+            GenericAcc::Numeric {
+                agg,
+                is_sum,
+                seen_rids,
+            } => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                if let Some(seen) = seen_rids {
+                    if !accept_symmetric_rid(source_rid, seen, memory_limit)? {
+                        return Ok(());
+                    }
+                }
+                let label = if *is_sum { "sum" } else { "avg" };
+                agg.push(label, &value)
+            }
+            GenericAcc::Min {
+                extreme,
+                charged_heap,
+            } => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                let replace = extreme.as_ref().is_none_or(|cur| value < *cur);
+                if replace {
+                    let new_heap = value_heap_bytes(&value);
+                    if new_heap > *charged_heap {
+                        mem_budget::charge(new_heap - *charged_heap, memory_limit)?;
+                        *charged_heap = new_heap;
+                    }
+                    *extreme = Some(value);
+                }
+                Ok(())
+            }
+            GenericAcc::Max {
+                extreme,
+                charged_heap,
+            } => {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                let replace = extreme.as_ref().is_none_or(|cur| value > *cur);
+                if replace {
+                    let new_heap = value_heap_bytes(&value);
+                    if new_heap > *charged_heap {
+                        mem_budget::charge(new_heap - *charged_heap, memory_limit)?;
+                        *charged_heap = new_heap;
+                    }
+                    *extreme = Some(value);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn finalize(self) -> Result<Value, QueryError> {
+        Ok(match self {
+            GenericAcc::CountAll(count) | GenericAcc::Count { count, .. } => Value::Int(count),
+            GenericAcc::CountDistinct(seen) => Value::Int(seen.len() as i64),
+            GenericAcc::Numeric { agg, is_sum, .. } => {
+                if is_sum {
+                    agg.sum("sum")?
+                } else {
+                    agg.avg()
+                }
+            }
+            GenericAcc::Min { extreme, .. } | GenericAcc::Max { extreme, .. } => {
+                extreme.unwrap_or(Value::Empty)
+            }
+        })
+    }
+}
+
+fn accept_symmetric_rid(
+    source_rid: Option<Option<RowId>>,
+    seen: &mut rustc_hash::FxHashSet<RowId>,
     memory_limit: usize,
+) -> Result<bool, QueryError> {
+    let Some(rid_opt) = source_rid else {
+        return Err(QueryError::Execution(
+            "symmetric aggregate provenance is unavailable; use raw".to_string(),
+        ));
+    };
+    let Some(rid) = rid_opt else {
+        return Ok(false);
+    };
+    if seen.contains(&rid) {
+        return Ok(false);
+    }
+    mem_budget::charge(SYMMETRIC_RID_SET_ENTRY_BYTES, memory_limit)?;
+    seen.insert(rid);
+    Ok(true)
 }
 
 fn exec_group_by_internal(
@@ -621,6 +649,7 @@ fn exec_group_by_internal(
     keys: &[GroupKey],
     aggregates: &[GroupAgg],
     having: &Option<Expr>,
+    memory_limit: usize,
 ) -> Result<QueryResult, QueryError> {
     // Stored fields resolve once and read directly. Expression-valued keys
     // (including JSON paths) use the common expression evaluator per row.
@@ -633,6 +662,10 @@ fn exec_group_by_internal(
         .iter()
         .map(|a| resolve_direct_group_expr(&a.argument, &columns))
         .collect::<Result<Vec<_>, _>>()?;
+    let agg_count_all: Vec<bool> = aggregates
+        .iter()
+        .map(|a| a.function == AggFunc::Count && matches!(&a.argument, Expr::Field(n) if n == "*"))
+        .collect();
     let agg_source_indices: Vec<Option<usize>> = aggregates
         .iter()
         .map(|aggregate| {
@@ -658,27 +691,60 @@ fn exec_group_by_internal(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Group rows by key values (preserving insertion order).
+    let stride = aggregates.len();
+    let base_group_bytes = (std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<usize>())
+        .saturating_mul(2)
+        .saturating_add(16)
+        .saturating_add(stride.saturating_mul(std::mem::size_of::<GenericAcc>() * 2));
+
+    // Fold rows directly into per-group accumulators in one pass (preserving
+    // first-seen insertion order via dense group indices).
     let mut group_map: rustc_hash::FxHashMap<Vec<Value>, usize> = rustc_hash::FxHashMap::default();
-    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    let mut group_accs: Vec<GenericAcc> = Vec::new();
+    let mut key_buf: Vec<Value> = Vec::with_capacity(keys.len());
+    let mut next_group: usize = 0;
     let mut cancel = CancelCheck::new();
+
     for (ri, row) in rows.iter().enumerate() {
         cancel.tick()?;
-        let key: Vec<Value> = keys
-            .iter()
-            .zip(&key_indices)
-            .map(|(key, index)| match index {
+        key_buf.clear();
+        for (key, index) in keys.iter().zip(&key_indices) {
+            key_buf.push(match index {
                 Some(index) => row[*index].clone(),
                 None => eval_expr(&key.expr, row, &columns),
-            })
-            .collect();
-        match group_map.get(&key) {
-            Some(&idx) => groups[idx].1.push(ri),
-            None => {
-                let idx = groups.len();
-                group_map.insert(key.clone(), idx);
-                groups.push((key, vec![ri]));
+            });
+        }
+        let gid = if let Some(&idx) = group_map.get(key_buf.as_slice()) {
+            idx
+        } else {
+            let key_bytes = mem_budget::estimate_row_size(&key_buf);
+            let charge_bytes = base_group_bytes.saturating_add(key_bytes);
+            mem_budget::charge(charge_bytes, memory_limit)?;
+            let idx = next_group;
+            next_group += 1;
+            group_map.insert(key_buf.clone(), idx);
+            for (ai, agg) in aggregates.iter().enumerate() {
+                group_accs.push(GenericAcc::new(
+                    agg.function,
+                    agg_count_all[ai],
+                    agg_source_indices[ai].is_some(),
+                ));
             }
+            idx
+        };
+        let acc_slice = &mut group_accs[gid * stride..(gid + 1) * stride];
+        for (ai, (agg, acc)) in aggregates.iter().zip(acc_slice.iter_mut()).enumerate() {
+            if agg_count_all[ai] {
+                acc.push(Value::Empty, None, memory_limit)?;
+                continue;
+            }
+            let val = match agg_field_indices[ai] {
+                Some(index) => row[index].clone(),
+                None => eval_expr(&agg.argument, row, &columns),
+            };
+            let source_rid =
+                agg_source_indices[ai].and_then(|si| provenance.as_ref().map(|p| p.rows[ri][si]));
+            acc.push(val, source_rid, memory_limit)?;
         }
     }
 
@@ -690,32 +756,26 @@ fn exec_group_by_internal(
         out_columns.push(agg.output_name.clone());
     }
 
-    // Compute aggregates per group.
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-    for (key_vals, row_indices) in &groups {
+    // Reconstruct first-seen group order without cloning key vectors.
+    let mut ordered_keys: Vec<Vec<Value>> = vec![Vec::new(); next_group];
+    for (key_vals, idx) in group_map {
+        ordered_keys[idx] = key_vals;
+    }
+
+    // Finalize accumulators per group, then apply HAVING.
+    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(next_group);
+    let mut acc_iter = group_accs.into_iter();
+    for key_vals in ordered_keys {
         cancel.tick()?;
-        let mut row = key_vals.clone();
-        for (ai, agg) in aggregates.iter().enumerate() {
-            let val = compute_group_aggregate(
-                agg.function,
-                &agg.argument,
-                agg_field_indices[ai],
-                GroupAggregateContext {
-                    columns: &columns,
-                    all_rows: &rows,
-                    row_indices,
-                    source_index: agg_source_indices[ai],
-                    provenance: provenance
-                        .as_ref()
-                        .map(|provenance| (provenance.rows.as_slice(), provenance.memory_limit)),
-                },
-            )?;
-            row.push(val);
+        let mut row = Vec::with_capacity(key_vals.len() + stride);
+        row.extend(key_vals);
+        for _ in 0..stride {
+            let acc = acc_iter.next().expect("accumulator slot per group");
+            row.push(acc.finalize()?);
         }
         out_rows.push(row);
     }
 
-    // Apply HAVING filter.
     if let Some(having_expr) = having {
         let mut filtered = Vec::with_capacity(out_rows.len());
         for row in out_rows {
@@ -733,7 +793,10 @@ fn exec_group_by_internal(
     })
 }
 
-fn resolve_direct_group_expr(expr: &Expr, columns: &[String]) -> Result<Option<usize>, QueryError> {
+pub(super) fn resolve_direct_group_expr(
+    expr: &Expr,
+    columns: &[String],
+) -> Result<Option<usize>, QueryError> {
     match expr {
         Expr::Field(name) if name == "*" => Ok(None),
         Expr::Field(name) => resolve_group_column(name, columns).map(Some),
@@ -876,7 +939,7 @@ impl NumericAgg {
 }
 
 /// `sum`/`avg` reached a value it cannot add.
-fn non_numeric_agg_error(label: &str, value: &Value) -> QueryError {
+pub(super) fn non_numeric_agg_error(label: &str, value: &Value) -> QueryError {
     let found = format!("{:?}", value.type_id()).to_lowercase();
     QueryError::TypeError(format!(
         "{label} requires a numeric argument, but a {found} value was aggregated"
@@ -1021,6 +1084,7 @@ pub(crate) fn aggregate_rows_with_provenance(
 }
 
 /// Mission E2b: compute one aggregate over a set of rows in a group.
+#[cfg(test)]
 pub(crate) struct GroupAggregateContext<'a> {
     pub(crate) columns: &'a [String],
     pub(crate) all_rows: &'a [Vec<Value>],
@@ -1029,6 +1093,7 @@ pub(crate) struct GroupAggregateContext<'a> {
     pub(crate) provenance: Option<(&'a [Vec<Option<RowId>>], usize)>,
 }
 
+#[cfg(test)]
 pub(crate) fn compute_group_aggregate(
     func: AggFunc,
     argument: &Expr,
@@ -1122,6 +1187,7 @@ pub(crate) fn compute_group_aggregate(
     }
 }
 
+#[cfg(test)]
 fn accept_symmetric_contribution(
     row_index: usize,
     source_index: Option<usize>,
@@ -1206,6 +1272,58 @@ mod tests {
         assert!(engine.execute_powql("count(T)").is_ok());
     }
 
+    #[test]
+    fn streaming_grouped_aggregate_honors_live_cancellation() {
+        use crate::cancel::{CancelReason, ExecCancel};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = crate::executor::Engine::new(dir.path()).unwrap();
+        engine
+            .execute_powql("type Big { k: int, s: str, v: int }")
+            .unwrap();
+        for i in 0..10_000_i64 {
+            engine
+                .catalog_mut()
+                .get_table_mut("Big")
+                .unwrap()
+                .insert(&vec![
+                    Value::Int(i % 20),
+                    Value::Str(format!("g{}", i % 20)),
+                    Value::Int(i),
+                ])
+                .unwrap();
+        }
+
+        for query in [
+            "Big group .k { .k, n: count(*) }",
+            "Big group .s { .s, n: count(*), tot: sum(.v) }",
+        ] {
+            let token = Arc::new(ExecCancel::new());
+            token.block_at_checkpoint(2);
+            let observer = Arc::clone(&token);
+            let sender = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while observer.checkpoint_count() < 2 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let reached = observer.checkpoint_count() >= 2;
+                observer.cancel(CancelReason::Disconnect);
+                reached
+            });
+            let guard = crate::cancel::install(token);
+            let result = engine.execute_powql(query);
+            drop(guard);
+            assert!(
+                sender.join().unwrap(),
+                "`{query}` never reached its second cancellation checkpoint"
+            );
+            assert!(result.is_err(), "`{query}` should have cancelled");
+        }
+        assert!(engine.execute_powql("count(Big)").is_ok());
+    }
+
     const HUGE: i64 = 4_000_000_000_000_000_000;
 
     fn str_rows() -> Vec<Vec<Value>> {
@@ -1245,6 +1363,7 @@ mod tests {
                 output_name: "total".to_string(),
             }],
             &None,
+            usize::MAX,
         )
     }
 

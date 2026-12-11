@@ -2739,9 +2739,7 @@ impl Engine {
                 aggregates,
                 having,
             } => {
-                if let Some(result) =
-                    self.try_stream_constant_group(input, keys, aggregates, having)?
-                {
+                if let Some(result) = self.try_stream_group_by(input, keys, aggregates, having)? {
                     return Ok(result);
                 }
                 if aggregates
@@ -2762,9 +2760,16 @@ impl Engine {
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         // WS2: byte-budget guard on the GROUP BY input buffer
-                        // (the hash table is bounded by the input it groups).
+                        // before folding into accounted per-group accumulators.
                         self.charge_rows(&rows)?;
-                        exec_group_by(columns, rows, keys, aggregates, having)
+                        exec_group_by(
+                            columns,
+                            rows,
+                            keys,
+                            aggregates,
+                            having,
+                            self.query_memory_limit,
+                        )
                     }
                     _ => Err("group by requires row input".into()),
                 }
