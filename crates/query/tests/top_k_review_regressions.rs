@@ -491,6 +491,29 @@ fn f4a_secondary_key_fault_raised_by_main() {
 }
 
 #[test]
+fn predicate_and_projection_faults_match_the_generic_path() {
+    // Top-K evaluates its filter on every row, like the generic `Filter`, and
+    // a computed projection only on the rows it returns, like the generic
+    // `Project` above `Limit`. Both already agree; keep them pinned.
+    let (_d, mut e) = fault_table(&[(1, 1, 1), (2, 1, 0), (3, 1, 1)]);
+    for query in [
+        "F filter .b / .c > 0 order .a limit 1 { .a }",
+        "F filter .b / .c > 0 order .a desc, .b limit 1",
+        "F filter .b / .c > 0 or .a = 2 order .a limit 1 { .a }",
+    ] {
+        let err = outcome_parity(&mut e, query).unwrap_err();
+        assert!(err.contains("divide by zero"), "{query}: {err}");
+    }
+    // The faulting row is never projected: no error, here or on the generic path.
+    assert_eq!(
+        outcome_parity(&mut e, "F order .a desc limit 1 { v: .b / .c }").unwrap(),
+        vec![vec![Value::Int(1)]]
+    );
+    // The faulting row is projected: an error everywhere.
+    assert!(outcome_parity(&mut e, "F order .a limit 2 offset 1 { v: .b / .c }").is_err());
+}
+
+#[test]
 fn f4b_residual_fault_raised_by_main() {
     let (_d, mut e) = fresh();
     ex(
