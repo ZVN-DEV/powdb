@@ -56,6 +56,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty. The other columns keep their values, so a `sum` no longer drops the
   row and a top-N no longer ranks it as null. Projecting the corrupt column
   returns the overflow error instead of an empty value.
+- An index file larger than 512 MiB no longer makes the whole database refuse
+  to open. Loading capped index files at 512 MiB while saving had no cap, so a
+  table that outgrew it (about 35 million rows for an integer key, about 9
+  million for a UUID-like string key) wrote an index it could never reopen,
+  and opening the engine failed with `btree file too large`. The fixed cap is
+  gone. The checksum of an index file over 64 MiB is now verified in a
+  constant-memory streaming pass before the file is read into memory, so a
+  large file PowDB did not write, including a truncated or oversize one, is
+  still refused with a checksum error without allocating its size. Smaller
+  index files load exactly as before. The on-disk format is unchanged.
 - Repeated queries with literals in both a projection and a limit/offset no
   longer swap those values when clauses are written in different orders.
   These ambiguous shapes replan until source literal positions are preserved.

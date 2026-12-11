@@ -12,5 +12,13 @@
 # Optional tooling exceptions require a documented dependency path and must be
 # removed when the affected dependency disappears. The mysql 28.0.4 migration
 # removes rkyv 0.7, so RUSTSEC-2026-0235 no longer needs an exception.
+#
+# RUSTSEC-2026-0459 (C SQLite CVE-2026-119375 in the SQLite that
+# libsqlite3-sys 0.30.1 bundles). Whole path: libsqlite3-sys 0.30.1 ->
+# rusqlite 0.32.1 -> powdb-oracle and powdb-compare. Both are `publish = false`
+# test/benchmark tooling that run SQLite as a comparison engine over generated
+# fixtures; no published crate depends on rusqlite. The fix is
+# libsqlite3-sys >= 0.39, which needs rusqlite >= 0.41, a breaking upgrade that
+# is tracked as its own change. Remove this entry in that change.
 [advisories]
-ignore = []
+ignore = ["RUSTSEC-2026-0459"]
