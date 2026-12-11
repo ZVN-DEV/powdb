@@ -1,0 +1,166 @@
+name: lane bench
+
+# Per-lane paired performance harness (crates/bench/src/bin/lane_bench.rs).
+#
+# Builds the SAME harness source against two engines on ONE hosted runner:
+# the candidate (the ref this workflow runs on) and a control ref (default:
+# the v0.30.0 release commit). The harness seeds each fixture once, then runs
+# alternating rounds in which control and candidate each measure the same
+# files in separate processes, the order flipping between rounds. Every
+# sample, including query errors such as memory-budget failures, is kept in
+# the uploaded JSON. See docs/benchmarks/2026-12-11-v0.30.0-baseline.md.
+#
+# Not a merge gate. Free GitHub-hosted runner only: never Depot, never a
+# self-hosted or paid runner.
+#
+# Run it:
+#   gh workflow run lane-bench.yml --ref <branch> \
+#     -f control_ref=2d8bcc5444caf3fc2e890b81a78e9ea2059241ce \
+#     -f preset=standard -f lanes=a,b,c,d -f rounds=3
+#
+# control_ref must be a branch, tag or FULL 40-character SHA; a short SHA
+# fails checkout.
+on:
+  # Exercise the harness itself on the PRs that change it. Engine changes use
+  # workflow_dispatch.
+  pull_request:
+    paths:
+      - .github/workflows/lane-bench.yml
+      - crates/bench/src/bin/lane_bench.rs
+  workflow_dispatch:
+    inputs:
+      control_ref:
+        description: Control engine ref (branch, tag or full 40-char SHA)
+        required: true
+        default: 2d8bcc5444caf3fc2e890b81a78e9ea2059241ce
+      preset:
+        description: Fixture sizes (tiny, quick, standard, full)
+        required: true
+        default: standard
+        type: choice
+        options: [tiny, quick, standard, full]
+      lanes:
+        description: Comma-separated lanes to run (a,b,c,d)
+        required: true
+        default: a,b,c,d
+      rounds:
+        description: Alternating paired rounds (1..20)
+        required: true
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  lanes:
+    name: paired lane bench (${{ inputs.preset || 'standard' }}, lanes ${{ inputs.lanes || 'a,b,c,d' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUSTFLAGS: -C target-cpu=x86-64-v2
+      CONTROL_REF: ${{ inputs.control_ref || '2d8bcc5444caf3fc2e890b81a78e9ea2059241ce' }}
+      PRESET: ${{ inputs.preset || 'standard' }}
+      LANES: ${{ inputs.lanes || 'a,b,c,d' }}
+      ROUNDS: ${{ inputs.rounds || '3' }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$PRESET" =~ ^(tiny|quick|standard|full)$ ]] || { echo "::error::bad preset $PRESET"; exit 1; }
+          [[ "$LANES" =~ ^[abcd](,[abcd])*$ ]] || { echo "::error::bad lanes $LANES"; exit 1; }
+          [[ "$ROUNDS" =~ ^[0-9]+$ ]] && (( ROUNDS >= 1 && ROUNDS <= 20 )) || { echo "::error::bad rounds $ROUNDS"; exit 1; }
+      - name: Checkout candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Checkout control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: control
+          ref: ${{ env.CONTROL_REF }}
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            candidate -> target
+            control -> target
+          shared-key: lane-bench
+      - name: Install identical harness in both trees
+        run: |
+          set -euo pipefail
+          # Only the harness is copied; control engine sources stay untouched.
+          for tree in candidate control; do
+            mkdir -p "$tree/crates/bench/examples"
+            cp candidate/crates/bench/src/bin/lane_bench.rs \
+              "$tree/crates/bench/examples/lane_bench.rs"
+          done
+          cmp candidate/crates/bench/examples/lane_bench.rs \
+            control/crates/bench/examples/lane_bench.rs
+      - name: Build both before timing
+        run: |
+          set -euo pipefail
+          for tree in control candidate; do
+            (cd "$tree" && cargo build --release --locked -p powdb-bench --example lane_bench)
+            (cd "$tree" && cargo build --release --locked -p powdb-server --bin powdb-server)
+          done
+      - name: Record provenance
+        run: |
+          set -euo pipefail
+          {
+            echo "candidate $(git -C candidate rev-parse HEAD)"
+            echo "control   $(git -C control rev-parse HEAD) (${CONTROL_REF})"
+            echo "preset ${PRESET} lanes ${LANES} rounds ${ROUNDS}"
+            rustc -vV
+            uname -m
+            printenv RUSTFLAGS
+            lscpu
+            free -b
+            df -h "$RUNNER_TEMP"
+            sha256sum candidate/crates/bench/src/bin/lane_bench.rs \
+              control/target/release/examples/lane_bench \
+              candidate/target/release/examples/lane_bench \
+              control/target/release/powdb-server \
+              candidate/target/release/powdb-server
+          } | tee provenance.txt
+      - name: Run alternating paired rounds
+        run: |
+          set -euo pipefail
+          # Fixtures live on the runner's disk (not tmpfs) so the default
+          # WAL fsync in lane D costs what it costs on a real disk.
+          mkdir -p "$RUNNER_TEMP/lane-bench"
+          candidate/target/release/examples/lane_bench \
+            --preset "$PRESET" --lanes "$LANES" --rounds "$ROUNDS" \
+            --baseline-bin "$GITHUB_WORKSPACE/control/target/release/examples/lane_bench" \
+            --baseline-server-bin "$GITHUB_WORKSPACE/control/target/release/powdb-server" \
+            --server-bin "$GITHUB_WORKSPACE/candidate/target/release/powdb-server" \
+            --work-dir "$RUNNER_TEMP/lane-bench" \
+            --output lane-bench.json --markdown lane-bench.md
+      - name: Job summary
+        if: always()
+        run: |
+          if test -f lane-bench.md; then
+            {
+              echo "## Lane bench: candidate vs control ${CONTROL_REF}"
+              echo
+              echo "Preset ${PRESET}, lanes ${LANES}, ${ROUNDS} rounds. Improvement is control/candidate for latency and candidate/control for throughput; above 1 means the candidate is better."
+              echo
+              cat lane-bench.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload complete evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lane-bench
+          path: |
+            lane-bench.json
+            lane-bench.md
+            provenance.txt
+          if-no-files-found: error
+          retention-days: 30
