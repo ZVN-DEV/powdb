@@ -257,3 +257,7 @@ module.exports.NAPI_COERCION_STATUSES = NAPI_COERCION_STATUSES;
 // names, and `__test__/package-entry.test.mjs` fails if the two disagree in
 // either direction.
 module.exports.Database = native.Database;
+// Not a class: the generated binding (napi-rs CLI 3.12+) stamps which artifact
+// it loaded ('native' for the prebuilt addon) and `index.d.ts` declares it, so
+// it is named here for the same reason as the class above.
+module.exports.__napiBindingTarget = native.__napiBindingTarget;
