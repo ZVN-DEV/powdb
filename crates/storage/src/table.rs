@@ -554,6 +554,22 @@ impl Table {
         self.indexed_cols.len() != previous_len
     }
 
+    /// Detach the stored-column index on `col_name`, keeping its position so a
+    /// failed catalog persist can put it back exactly where it was.
+    pub(crate) fn take_index_for_column(&mut self, col_name: &str) -> Option<(usize, IndexedCol)> {
+        let position = self
+            .indexed_cols
+            .iter()
+            .position(|c| c.col_name == col_name)?;
+        Some((position, self.indexed_cols.remove(position)))
+    }
+
+    /// Undo [`Self::take_index_for_column`].
+    pub(crate) fn restore_index_for_column(&mut self, position: usize, index: IndexedCol) {
+        let position = position.min(self.indexed_cols.len());
+        self.indexed_cols.insert(position, index);
+    }
+
     pub(crate) fn remove_expression_indexes_for_root(&mut self, root: &str) -> Vec<u64> {
         let mut removed = Vec::new();
         self.expression_indexes.retain(|index| {

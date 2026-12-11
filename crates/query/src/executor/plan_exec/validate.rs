@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use crate::result::QueryError;
 use powdb_storage::catalog::Catalog;
 
-use crate::executor::eval::date_unit_micros;
+use crate::executor::eval::{date_unit_micros, validate_like_pattern};
 
 use super::*;
 
@@ -1135,6 +1135,15 @@ fn check_expr_columns(expr: &Expr, ctx: &ColumnScope<'_>) -> Result<(), QueryErr
             if *op == BinOp::Like {
                 if let Some(message) = like_type_error(left, right, ctx) {
                     return Err(QueryError::Execution(message));
+                }
+                // A literal pattern is judged before any row is read, so a
+                // malformed escape fails the same way on an empty table as
+                // on a full one. Validation runs on plan-cache hits too, so
+                // a substituted literal is judged here as well.
+                if let Expr::Literal(Literal::String(pattern)) = right.as_ref() {
+                    if let Err(error) = validate_like_pattern(pattern) {
+                        return Err(QueryError::Execution(error.to_string()));
+                    }
                 }
             }
             if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {

@@ -237,6 +237,9 @@ const SHAPES: &[ShapeFn] = &[
     cmp_against_null_literal,
     filter_cmp_untyped_literal,
     json_path_filter_ordered,
+    // Appended so every earlier shape keeps its draws (see the twins above).
+    like_escaped_metachar,
+    like_escaped_backslash,
 ];
 
 fn select_star(b: &mut Builder, _rng: &mut Rng, _n: usize) {
@@ -977,6 +980,77 @@ fn like_metachar_in_text(b: &mut Builder, rng: &mut Rng, n: usize) {
         &PATTERNS,
         LIKE_META_COLUMN,
     );
+}
+
+/// LIKE patterns whose backslash makes a metacharacter match itself.
+/// Through 0.29.2 PowDB's LIKE had no escape character, so `\_` looked for
+/// a literal backslash and matched nothing.
+///
+/// SQLite has no default LIKE escape, so its side names one with
+/// `ESCAPE '\'`; PowDB's SQL side spells the same clause (which PowDB accepts
+/// only for the backslash it uses anyway), and PowQL relies on the default.
+/// The three must agree. The patterns stay on the metacharacter column, whose
+/// text is lowercase, so SQLite's ASCII case folding cannot be the difference,
+/// and every backslash in them escapes `%`, `_` or a backslash: PowDB refuses
+/// any other escape while SQLite reads it as a literal, a difference the unit
+/// tests pin instead.
+fn like_escaped_metachar(b: &mut Builder, rng: &mut Rng, n: usize) {
+    const PATTERNS: [&str; 10] = [
+        "\\%",
+        "\\_",
+        "%\\%%",
+        "%\\_%",
+        "a\\%c",
+        "a\\_c",
+        "\\_x",
+        "50\\% off",
+        "\\%\\%",
+        "_\\%",
+    ];
+    like_escape_shape(
+        b,
+        rng,
+        n,
+        "like_escaped_metachar",
+        &PATTERNS,
+        LIKE_META_COLUMN,
+    );
+}
+
+/// A literal backslash, written as two backslashes in the pattern, over the
+/// LIKE column, which holds `back\slash`. No ASCII letters, so case folding
+/// cannot explain a difference.
+fn like_escaped_backslash(b: &mut Builder, rng: &mut Rng, n: usize) {
+    const PATTERNS: [&str; 3] = ["%\\\\%", "____\\\\%", "\\\\%"];
+    like_escape_shape(b, rng, n, "like_escaped_backslash", &PATTERNS, LIKE_COLUMN);
+}
+
+fn like_escape_shape(
+    b: &mut Builder,
+    rng: &mut Rng,
+    n: usize,
+    shape: &'static str,
+    pool: &[&str],
+    column: &str,
+) {
+    for _ in 0..n {
+        let pat = *rng.pick(pool);
+        let lit = Lit::Str(pat.to_string());
+        let (Some(pq), Some(ps)) = (lit.powql(), lit.powdb_sql()) else {
+            continue;
+        };
+        b.push(Case {
+            shape,
+            powql: format!("{TABLE} filter .{column} like {pq} {{ .id }}"),
+            powdb_sql: format!("SELECT id FROM {TABLE} WHERE {column} LIKE {ps} ESCAPE '\\\\'"),
+            sqlite_sql: format!("SELECT id FROM {TABLE} WHERE {column} LIKE ?1 ESCAPE '\\'"),
+            sqlite_params: vec![lit],
+            ordered: false,
+            kinds: vec![Kind::Col(ColType::Int)],
+            scalar: false,
+            sqlite_comparable: true,
+        });
+    }
 }
 
 /// Keys the JSON pool guarantees are scalar-or-absent, so `->` and

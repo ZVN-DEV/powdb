@@ -512,6 +512,11 @@ than 4096 parameters, or a frame larger than the 64 MB wire limit. It is raised
 before anything is written, so the connection is untouched and every other
 in-flight query is unaffected. Fix the call; never retry it.
 
+`outcomeUnknown` is `true` when the request was written and no reply came
+back (an abort, `destroy()` or a lost connection), so the server may or may
+not have applied it. Never blindly retry a write that has it set (see
+Cancellation below).
+
 `wireErrorClass` carries the server's own numeric classification (see
 `docs/errors.md`) when the error came from a server `Error` frame, so a driver
 can branch on the class rather than on the message.
@@ -598,10 +603,47 @@ enough; read `err.cause` when you need the reason itself.
 A signal that is already aborted rejects immediately and never enqueues the
 query, matching `fetch()`.
 
-The socket stays open. If the frame was already written, the server still
-replies and the client discards that reply; if the query was still waiting for
-room in the in-flight window, the frame is never written at all. Either way
-every other in-flight query still receives its own result.
+By default the socket stays open. If the frame was already written, the server
+still runs the query, replies, and the client discards that reply; if the query
+was still waiting for room in the in-flight window, the frame is never written
+at all. Either way every other in-flight query still receives its own result.
+
+### Stopping the query on the server
+
+The wire protocol has no cancel message. The one way to stop a statement the
+server is already running is to close its connection: the server notices the
+closed socket while the statement runs, stops it at its next cancellation
+checkpoint, releases what it held, and never runs the requests pipelined
+behind it. There are two ways to do that:
+
+- `closeOnAbort: true` in `Client.connect` closes the connection whenever an
+  abort lands on a request that was already written. Use a dedicated client
+  (or a `Pool` client you then `pool.destroy`) for queries you may abort,
+  because every other request on that connection fails with `closed`.
+- `client.destroy(reason?)` closes the connection at once, without the
+  graceful Disconnect handshake `close()` waits for. Every unanswered request
+  rejects with `closed`, and the client is unusable afterwards.
+
+```typescript
+const ctrl = new AbortController();
+const reporting = await Client.connect({ host: "127.0.0.1", port: 5433, closeOnAbort: true });
+setTimeout(() => ctrl.abort(), 1000);
+try {
+  await reporting.query("slow_query(...)", { signal: ctrl.signal });
+} catch (err) {
+  // The server has stopped the query; `reporting` is closed.
+}
+```
+
+### Was it applied? (`outcomeUnknown`)
+
+A request that was written and never answered may or may not have run.
+Every `PowDBError` carries `outcomeUnknown`: `true` when the request reached
+the wire before the abort, the `destroy()` or the lost connection, `false` when
+it never left the client. A read with `outcomeUnknown` is safe to send again.
+A write is not: reconcile first (read the row back, or use your own idempotency
+key), because it may already have been applied. The client never resends a
+request by itself, and neither does `Pool`.
 
 ## API
 
@@ -620,6 +662,7 @@ Returns a `Promise<Client>`. Options:
 | `tls` | `boolean \| tls.ConnectionOptions` | `false` | Enable TLS; `true` uses system defaults, or pass a `tls.connect` options object |
 | `eager` | `boolean` | `false` | Resolve as soon as the Connect frame is written instead of waiting for ConnectOk; queries pipeline behind the handshake (see Eager connect above) |
 | `maxInFlight` | `number` | `64` | How many requests may be left unanswered on the wire at once. Beyond it, queries queue in the client instead of being written, so a burst of any size still completes in order. Encoded frame bytes are capped at 1 MiB in parallel (`MAX_IN_FLIGHT_BYTES`), which binds first for anything but small statements; a single frame larger than that still goes out on an empty window. Must be a positive integer |
+| `closeOnAbort` | `boolean` | `false` | Close the connection when an abort lands on a request already written, so the server stops it (see Stopping the query on the server above). Every other request on the connection then fails with `closed` |
 
 > **Multi-user servers:** requires client ≥0.4.0 (`user` option) and server
 > ≥0.4.6 (enforced roles). See the version matrix under Authentication.
@@ -725,6 +768,13 @@ Re-runs `query` every `intervalMs` and passes each `QueryResult` to
 ### `client.close()`
 
 Sends a disconnect message and closes the TCP socket.
+
+### `client.destroy(reason?)`
+
+Closes the socket at once without the Disconnect handshake, so the server
+stops whatever this connection is running. Every unanswered request rejects
+with `closed` (and `outcomeUnknown: true` if it was already written). Safe to
+call more than once; `close()` after it resolves immediately.
 
 ### `client.serverVersion`
 

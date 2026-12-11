@@ -691,6 +691,29 @@ User filter .name like "Alice"       # exact match
 User filter .name not like "A%"      # does NOT start with "A"
 ```
 
+Matching is case-sensitive and counts characters, not bytes.
+
+A backslash is the escape character: in a pattern, `\%` matches a literal `%`,
+`\_` a literal `_`, and `\\` one literal backslash. This is the PostgreSQL and
+MySQL convention, and the one an ORM uses for `startsWith`, `endsWith` and
+`contains` over user text. Remember that the PowQL string literal takes one
+backslash escape of its own first, so the pattern `px\_%` is written
+`"px\\_%"` in PowQL source (a bound `$1` parameter carries the pattern as-is):
+
+```
+User filter .handle like "px\\_%"    # starts with "px_" (not "pxz")
+User filter .note like "%50\\%%"     # contains "50%"
+User filter .path like "%\\\\%"      # contains a backslash
+```
+
+To turn arbitrary text into a literal pattern, put a backslash before every
+`%`, `_` and backslash in it, then add the wildcards you want around it.
+
+A backslash before any other character, or at the very end of the pattern,
+escapes nothing and is refused with an `invalid LIKE pattern` error, rather
+than guessed at. Through v0.29.2 PowDB's LIKE had no escape character, so a
+backslash only ever matched itself and `"px\\_%"` silently matched nothing.
+
 ### Coalesce
 
 The `??` operator returns the left operand if non-null, otherwise the right:
@@ -2159,7 +2182,7 @@ Refused inside an explicit transaction:
 | `alter T add column ...` | `alter table add column` |
 | `alter T drop column ...` | `alter table drop column` |
 | `alter T add index ...` / `alter T add unique ...` | `create index` |
-| `alter T drop index (...)` | `drop index` |
+| `alter T drop index ...` | `drop index` |
 | `link T.x -> U on ...` / `alter T add link ...` | `create link` |
 | `drop T` | `drop table` |
 
@@ -2435,17 +2458,32 @@ The command first scans the existing data: if any duplicate (non-null) value is 
 
 #### Drop Index
 
-Remove a JSON-path (expression) index:
+Remove any index `add index` or `add unique` can create, on a stored column or
+on a JSON path:
 
 ```powql
+alter User drop index .email
+alter User drop index if exists .email
 alter Post drop index (.data->author->name)
 alter Post drop index if exists (.data->author->name)
 ```
 
-Dropping a **stored-column** index (`alter User drop index .email`) is not
-supported and returns an error (`dropping stored-column indexes is not
-supported`), with or without `if exists`. To remove a column index, drop and
-recreate the table.
+Without `if exists`, dropping an index that does not exist is an error
+(`index on 'User.email' does not exist`). Queries keep their answers: a filter
+the index served falls back to a sequential scan, which `explain` shows. The
+drop is durable across a restart and crash recovery, and a later backup no
+longer carries the index file.
+
+A unique index is also the column's uniqueness constraint, so dropping it lets
+later writes store duplicates, and an `upsert ... on` that column is refused
+until a unique index is back. This holds for a field declared `unique` in its
+type too. Re-adding it with `alter User add unique .email` checks the existing
+rows first and fails if duplicates have appeared.
+
+One unique index cannot be dropped while a link uses it: the one on a link's
+target key, because the link reads that key as a to-one relationship. The
+refusal names the link; drop it first with `drop link Post.author`. Dropping
+an index is refused inside an explicit transaction, like all DDL.
 
 ### DROP TABLE
 

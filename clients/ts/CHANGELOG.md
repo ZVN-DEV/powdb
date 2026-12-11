@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `client.destroy(reason?)` closes the connection at once, without the
+  Disconnect handshake, so the server stops the statement it is running and
+  never runs the requests pipelined behind it.
+- The `closeOnAbort` connect option closes the connection when an abort lands
+  on a request that was already written, so aborting stops the query on the
+  server instead of only rejecting the promise. It defaults to `false`, which
+  keeps the existing behavior.
+- `PowDBError.outcomeUnknown` is `true` when a request was written and no
+  reply came back (an abort, `destroy()` or a lost connection), and `false`
+  when it never left the client. Reconcile a write with it set before sending
+  it again: the client never resends a request by itself.
+
 ## 0.29.2 - 2026-11-06
 
 No client API or wire-protocol changes. The version tracks the engine patch

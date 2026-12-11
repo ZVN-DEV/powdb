@@ -89,6 +89,15 @@ async fn start_join_server(
     query_timeout: Duration,
     tx_wait_timeout: Duration,
 ) -> (String, tokio::task::JoinHandle<()>, Arc<Metrics>) {
+    start_join_server_with_pair_limit(n, query_timeout, tx_wait_timeout, None).await
+}
+
+async fn start_join_server_with_pair_limit(
+    n: usize,
+    query_timeout: Duration,
+    tx_wait_timeout: Duration,
+    nested_loop_pair_limit: Option<usize>,
+) -> (String, tokio::task::JoinHandle<()>, Arc<Metrics>) {
     let unique = SERVER_ID.fetch_add(1, Ordering::Relaxed);
     let data_dir = std::env::temp_dir().join(format!(
         "powdb_cancel_wire_{}_{}",
@@ -100,6 +109,9 @@ async fn start_join_server(
 
     let mut engine = Engine::new(Path::new(&data_dir)).unwrap();
     engine.set_wal_sync_mode(powdb_query::executor::WalSyncMode::Off);
+    if let Some(limit) = nested_loop_pair_limit {
+        engine.set_nested_loop_pair_limit(limit);
+    }
     engine
         .execute_powql("type Ver { required id: int }")
         .unwrap();
@@ -295,6 +307,63 @@ async fn eof_cancels_each_query_route_before_the_long_deadline() {
     assert!(
         rendered.contains("powdb_query_timeouts_total 0"),
         "disconnect must not be counted as a deadline timeout:\n{rendered}"
+    );
+    handle.abort();
+}
+
+/// Closing the socket is how a client stops a query today,
+/// and it must actually free the server. A slow read is abandoned within one
+/// second of the close, measured on `powdb_queries_in_flight` (the gauge drops
+/// only once the blocking executor thread has returned), and a write the
+/// client had pipelined behind it is never executed for a client that is
+/// gone: frames queued behind a cancelled statement are discarded, not run.
+///
+/// The join is sized far past one second of work, and the test watches it stay
+/// in flight for longer than the bound before closing, so a pass cannot be
+/// explained by the query finishing on its own or by the 30-second deadline.
+#[tokio::test]
+async fn closing_the_socket_frees_a_slow_read_within_one_second() {
+    const ROWS: usize = 4_000;
+    let (addr, handle, metrics) = start_join_server_with_pair_limit(
+        ROWS,
+        Duration::from_secs(30),
+        Duration::from_secs(5),
+        Some(ROWS * ROWS),
+    )
+    .await;
+    let mut doomed = connect(&addr).await;
+    let mut burst = QueryRoute::PowQl.slow_frame();
+    burst.extend_from_slice(
+        &Message::Query {
+            query: "insert TxProbe { id := 7 }".into(),
+        }
+        .encode(),
+    );
+    doomed.write_all(&burst).await.unwrap();
+    wait_for_in_flight(&metrics).await;
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(
+        !metrics.render().contains("powdb_queries_in_flight 0"),
+        "the slow read finished on its own, so this fixture no longer proves anything"
+    );
+
+    let closed_at = Instant::now();
+    drop(doomed);
+    while !metrics.render().contains("powdb_queries_in_flight 0") {
+        assert!(
+            closed_at.elapsed() < Duration::from_secs(1),
+            "the abandoned read was still in flight {:?} after its client closed",
+            closed_at.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert_scalar_within(&addr, "count(TxProbe)", "0", Duration::from_secs(2)).await;
+    let rendered = metrics.render();
+    assert!(
+        rendered.contains("powdb_query_timeouts_total 0"),
+        "a disconnect must not be counted as a deadline timeout:\n{rendered}"
     );
     handle.abort();
 }

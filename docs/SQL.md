@@ -26,7 +26,7 @@ PowDB now has an explicit SQL frontend in addition to native PowQL. SQL is a fro
 - `DROP TABLE`, `DROP VIEW`
 - `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`
 
-Supported expressions include literals, `$N` parameter placeholders, column references, qualified join references, arithmetic, boolean `AND`/`OR`/`NOT`, comparisons, `IS [NOT] NULL`, `LIKE`, aggregate/scalar function calls that already exist in PowQL, `count(*)`, and the JSON path operators `->` and `->>`.
+Supported expressions include literals, `$N` parameter placeholders, column references, qualified join references, arithmetic, boolean `AND`/`OR`/`NOT`, comparisons, `IS [NOT] NULL`, `[NOT] LIKE` (with an optional `ESCAPE '\\'`, see [LIKE patterns](#like-patterns)), aggregate/scalar function calls that already exist in PowQL, `count(*)`, and the JSON path operators `->` and `->>`.
 
 Column types map onto PowDB's seven storage types plus `json`. A length specifier (`VARCHAR(255)`) parses and is ignored.
 
@@ -111,6 +111,37 @@ Before this release an unrecognized escape silently dropped its backslash, so
 to `id`. That meant the same text meant two different things in PowDB's two
 frontends. It does not now: PowQL's set is identical minus `\'`, which it has
 no use for because PowQL strings are double-quoted.
+
+### LIKE patterns
+
+`%` matches any sequence and `_` any one character. A backslash is the escape
+character: `\%`, `\_` and `\\` in a pattern match a literal `%`, `_` and
+backslash. Matching is case-sensitive, as in PostgreSQL (SQLite folds ASCII
+case by default). This is the same matcher PowQL uses, so the two languages
+agree on every pattern.
+
+Because the string literal takes its own backslash escapes first (see above),
+the pattern `px\_%` is written `'px\\_%'` in SQL text:
+
+```sql
+SELECT id FROM T WHERE handle LIKE 'px\\_%';                -- starts with "px_"
+SELECT id FROM T WHERE handle LIKE 'px\\_%' ESCAPE '\\';    -- the same
+```
+
+`ESCAPE` is accepted for the backslash only, since that is the escape PowDB
+always uses, and ORMs that target SQLite spell it out. Any other escape
+character is refused (`SQL LIKE ... ESCAPE supports only the backslash`)
+rather than ignored, because ignoring `ESCAPE '#'` would read `#_` as a
+literal `#` followed by a wildcard.
+
+A backslash before anything other than `%`, `_` or another backslash, or a
+lone backslash at the end of the pattern, is refused with an
+`invalid LIKE pattern` error. A pattern written as a literal is refused before
+any row is read; one that comes from a column is refused when a row supplies
+it, and the statement fails without changing anything.
+
+Through v0.29.2 PowDB's LIKE had no escape character, so `LIKE 'px\\_%'`
+looked for a literal backslash and silently matched nothing.
 
 ## Intentional unsupported errors
 

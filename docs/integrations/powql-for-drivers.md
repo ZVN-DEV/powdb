@@ -480,6 +480,18 @@ One consequence worth stating to your users: a `bytes` literal is written with a
 doubled backslash (`"\\x0a"`), which was always the only spelling that worked
 and is now the only spelling that parses.
 
+#### Escaping a LIKE pattern (`startsWith`, `endsWith`, `contains`)
+
+A backslash is the LIKE escape character, the PostgreSQL convention: escape
+every `%`, `_` and backslash in the user's value with a backslash, then add the
+wildcards. `startsWith: "px_"` becomes the pattern `px\_%`, which matches
+`px_a` and not `pxza`. Bound as a `$1` parameter the pattern goes over as-is;
+inlined as a literal it takes the string escape on top, `"px\\_%"`. A
+backslash that escapes anything else is refused, so never pass unescaped user
+text as a pattern. Through v0.29.2 there was no escape character at all and an
+escaped pattern silently matched nothing; against such a server, refuse a
+value containing `%`, `_` or a backslash instead of sending a pattern.
+
 #### Two values that do not survive a round trip
 
 - **Negative zero.** A binder that tags an integral number as `int` loses the
@@ -560,9 +572,11 @@ alter Post drop index (.data->author->name)
 
 Parentheses are required for a path index and are reserved for that syntax.
 `add index`/`add unique` accept `if not exists`; `drop index` accepts `if
-exists`. `drop index` only supports expression (JSON path) indexes: dropping a
-stored-column index (`alter User drop index .email`) returns an error, so a
-migration layer must model column indexes as create-only. Point lookups and range filters use an index automatically: there is
+exists`. `drop index` removes any of them, column or path
+(`alter User drop index .email`), so a migration layer can model every index
+as reversible. Dropping a unique column index also drops the uniqueness it
+enforced, and the one on a link's target key is refused until the link is
+dropped. Point lookups and range filters use an index automatically: there is
 no hint syntax. Expression indexes cover equality, range, and ordered
 `order path limit K` scans.
 
