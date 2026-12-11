@@ -8,7 +8,7 @@ use powdb_query::result::QueryResult;
 use powdb_storage::types::Value;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 /// Maximum payload accepted by the post-auth cancellation-safe frame reader.
 /// Keep this equal to the protocol reader's public wire limit.
@@ -326,8 +326,13 @@ where
                 });
             }
             if buffered.len() >= frame_len {
-                let frame: Vec<u8> = buffered.drain(..frame_len).collect();
-                return match Message::decode(&frame) {
+                let decoded = Message::decode(&buffered[..frame_len]);
+                if buffered.len() == frame_len {
+                    buffered.clear();
+                } else {
+                    buffered.drain(..frame_len);
+                }
+                return match decoded {
                     Ok(message) => Ok(Some(DecodedWireMessage {
                         message,
                         wire_len: frame_len,
@@ -337,7 +342,55 @@ where
             }
         }
 
-        let mut chunk = [0u8; 8192];
+        // Fast zero-copy path: when `buffered` is empty and `BufReader`
+        // already holds a complete in-budget frame, decode directly from the
+        // reader's internal buffer without copying through `buffered` or
+        // zero-initializing a stack scratch buffer.
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buffered.len() < 6 {
+                // Match the existing protocol behavior: EOF before a complete
+                // header is a clean connection close.
+                buffered.clear();
+                return Ok(None);
+            }
+            return Err(FrameReadError::Transport(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed in the middle of a wire frame",
+            )));
+        }
+
+        if buffered.is_empty() {
+            if let Some(declared_payload_len) = frame_payload_len(avail) {
+                let payload_len = declared_payload_len as usize;
+                if payload_len > MAX_WIRE_PAYLOAD_SIZE {
+                    return Err(FrameReadError::refused(
+                        format!(
+                            "payload too large: {payload_len} bytes (max {MAX_WIRE_PAYLOAD_SIZE})"
+                        ),
+                        ErrorClass::LimitExceeded,
+                    ));
+                }
+                let frame_len = 6usize.checked_add(payload_len).ok_or_else(|| {
+                    FrameReadError::refused(
+                        "wire frame length overflow".to_string(),
+                        ErrorClass::LimitExceeded,
+                    )
+                })?;
+                if frame_len <= max_frame_len && avail.len() >= frame_len {
+                    let decoded = Message::decode(&avail[..frame_len]);
+                    reader.consume(frame_len);
+                    return match decoded {
+                        Ok(message) => Ok(Some(DecodedWireMessage {
+                            message,
+                            wire_len: frame_len,
+                        })),
+                        Err(e) => Err(FrameReadError::refused(e.to_string(), e.class())),
+                    };
+                }
+            }
+        }
+
         // Read only the bytes needed for this frame stage. Besides preserving
         // cancellation safety, this prevents a large pipelined payload from
         // overshooting the in-flight byte budget in one buffered read.
@@ -354,21 +407,9 @@ where
                     )
                 })?,
         };
-        let read_limit = wanted.min(chunk.len());
-        let read = reader.read(&mut chunk[..read_limit]).await?;
-        if read == 0 {
-            if buffered.len() < 6 {
-                // Match the existing protocol behavior: EOF before a complete
-                // header is a clean connection close.
-                buffered.clear();
-                return Ok(None);
-            }
-            return Err(FrameReadError::Transport(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed in the middle of a wire frame",
-            )));
-        }
-        buffered.extend_from_slice(&chunk[..read]);
+        let take = avail.len().min(wanted);
+        buffered.extend_from_slice(&avail[..take]);
+        reader.consume(take);
     }
 }
 

@@ -393,6 +393,11 @@ async fn serve_connection<R, W>(
     // the next iteration of the main loop.
     let mut carry: Option<Message> = None;
 
+    // Fixed for the engine's lifetime; cache once per connection so the async
+    // worker never blocks on `engine.read()` per query frame while a writer
+    // holds the write lock.
+    let engine_read_only = engine.read().map(|eng| eng.is_read_only()).unwrap_or(false);
+
     // Wall-clock deadline for the explicit transaction this connection holds
     // the gate for, if any. Derived from `tx_permit` by `sync_tx_deadline`.
     let max_tx_lifetime = tx_gate.max_tx_lifetime();
@@ -590,6 +595,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -627,6 +633,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_sql(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -669,6 +676,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_with_params(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -707,6 +715,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -744,6 +753,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_sql(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),
@@ -786,6 +796,7 @@ async fn serve_connection<R, W>(
                             execute_wire_query_with_params(
                                 QueryContext {
                                     engine: engine.clone(),
+                                    engine_read_only,
                                     tx_gate: tx_gate.clone(),
                                     tx_permit: &mut tx_permit,
                                     principal: principal.clone(),

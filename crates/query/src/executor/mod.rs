@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tracing::{error, info, warn, Level};
+use tracing::{debug, error, info, warn, Level};
 
 use self::compiled::*;
 use self::eval::*;
@@ -1338,26 +1338,29 @@ impl Engine {
         // at the statement boundary so even point operations with no long loop
         // honor cancellation before they can mutate state.
         crate::cancel::check()?;
-        // Hot path: tracing disabled. Zero syscalls, zero formatting.
-        if !tracing::enabled!(Level::INFO) {
-            if input.len() <= MAX_CACHEABLE_QUERY_BYTES {
-                // D9: try the plan cache first. Canonicalisation lexes the
-                // query once; on a hit we skip the parser and planner entirely.
-                if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
-                    let cached = self
-                        .plan_cache
-                        .lock()
-                        .map_err(|e| {
-                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
-                        })?
-                        .get_with_substitution(hash, &canonical, &literals);
-                    if let Some(plan) = cached {
-                        let plan = self.lower_owned(plan)?;
-                        let result = self.execute_lowered(&plan);
-                        return result;
-                    }
-                    // Miss — plan, insert, execute.
-                    let (raw, plan) = self.plan_text_and_lower(input, true)?;
+        // Always consult the plan cache for normal-sized queries, even when
+        // INFO tracing is active (the default in powdb-server). Per-query
+        // timing and success logs are gated on DEBUG so INFO logging never
+        // disables plan caching or acquires log locks under the write lock.
+        let debug_trace = tracing::enabled!(Level::DEBUG);
+        let total_start = debug_trace.then(Instant::now);
+
+        let result = if input.len() <= MAX_CACHEABLE_QUERY_BYTES {
+            if let Ok((hash, canonical, literals)) = canonicalize_with_form(input) {
+                let cached = self
+                    .plan_cache
+                    .lock()
+                    .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
+                    .get_with_substitution(hash, &canonical, &literals);
+                if let Some(plan) = cached {
+                    let plan = self.lower_owned(plan)?;
+                    self.execute_lowered(&plan)
+                } else {
+                    let (raw, plan) = self.plan_text_and_lower(input, true).inspect_err(|err| {
+                        if debug_trace {
+                            error!(query = %input, error = %err, "query plan failed");
+                        }
+                    })?;
                     if let Some(raw) = raw {
                         self.plan_cache
                             .lock()
@@ -1366,56 +1369,82 @@ impl Engine {
                             })?
                             .insert(hash, canonical, raw, literals.len());
                     }
-                    let result = self.execute_lowered(&plan);
-                    return result;
+                    self.execute_lowered(&plan)
                 }
+            } else {
+                let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
+                    if debug_trace {
+                        error!(query = %input, error = %err, "query plan failed");
+                    }
+                })?;
+                self.execute_lowered(&plan)
             }
-            // Oversized query or lex error — plan directly without caching or
-            // cloning the raw AST.
-            let (_, plan) = self.plan_text_and_lower(input, false)?;
-            let result = self.execute_lowered(&plan);
-            return result;
-        }
+        } else {
+            let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
+                if debug_trace {
+                    error!(query = %input, error = %err, "query plan failed");
+                }
+            })?;
+            self.execute_lowered(&plan)
+        };
 
-        // Instrumented path — only taken under explicit tracing subscribers.
-        let total_start = Instant::now();
-        let plan_start = Instant::now();
-        // `plan_us` now covers planning AND lowering. They are one step from
-        // the caller's point of view (lowering is not optional, an unlowered
-        // plan answers differently), and keeping them one call is what keeps
-        // the planner reachable from a single place.
-        let (_, plan) = self.plan_text_and_lower(input, false).inspect_err(|err| {
-            error!(query = %input, error = %err, "query plan failed");
-        })?;
-        let plan_us = plan_start.elapsed().as_micros();
-
-        let exec_start = Instant::now();
-        let result = self.execute_lowered(&plan);
-        let exec_us = exec_start.elapsed().as_micros();
-
-        let total_us = total_start.elapsed().as_micros();
-        match &result {
-            Ok(r) => {
-                info!(
-                    query = %input,
-                    plan_us = plan_us,
-                    exec_us = exec_us,
-                    total_us = total_us,
-                    rows = r.row_count(),
-                    "query ok"
-                );
-            }
-            Err(e) => {
-                error!(
-                    query = %input,
-                    plan_us = plan_us,
-                    exec_us = exec_us,
-                    error = %e,
-                    "query failed"
-                );
+        if let Some(start) = total_start {
+            let total_us = start.elapsed().as_micros();
+            match &result {
+                Ok(r) => {
+                    debug!(
+                        query = %input,
+                        total_us = total_us,
+                        rows = r.row_count(),
+                        "query ok"
+                    );
+                }
+                Err(e) => {
+                    error!(
+                        query = %input,
+                        total_us = total_us,
+                        error = %e,
+                        "query failed"
+                    );
+                }
             }
         }
         result
+    }
+
+    /// Execute an already-parsed PowQL [`Statement`], avoiding a second parse
+    /// and plan-cache lock when the caller (e.g. `powdb-server`) already parsed
+    /// the query text for routing and permission checks.
+    pub fn execute_statement(&mut self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.run_statement(|engine| engine.execute_statement_inner(stmt))
+    }
+
+    fn execute_statement_inner(&mut self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        if self.read_only {
+            return to_readonly_terminal(self.execute_statement_readonly(stmt));
+        }
+        let _budget = self.enter_memory_budget();
+        crate::cancel::check()?;
+        let plan = self.plan_and_lower(stmt)?;
+        self.execute_lowered(&plan)
+    }
+
+    /// Read-only counterpart to [`Engine::execute_statement`]. Executes an
+    /// already-parsed read-only [`Statement`] under `&self` with zero re-parse
+    /// and zero plan-cache mutex contention across concurrent readers.
+    pub fn execute_statement_readonly(&self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.run_read_statement(|engine| engine.execute_statement_readonly_inner(stmt))
+    }
+
+    fn execute_statement_readonly_inner(&self, stmt: Statement) -> Result<QueryResult, QueryError> {
+        self.ensure_read_allowed()?;
+        let _budget = self.enter_memory_budget();
+        crate::cancel::check()?;
+        if !is_read_only_statement(&stmt) {
+            return Err(QueryError::ReadonlyNeedsWrite);
+        }
+        let plan = self.plan_and_lower(stmt)?;
+        self.execute_plan_readonly(&plan)
     }
 
     /// Parse + plan + execute a SQL query through the SQL frontend.
@@ -1436,7 +1465,7 @@ impl Engine {
         let parsed = crate::sql::parse_sql_with_canonical(input)
             .map_err(|e| QueryError::Parse(e.to_string()))?;
 
-        if !tracing::enabled!(Level::INFO) {
+        if parsed.canonical_powql.len() <= MAX_CACHEABLE_QUERY_BYTES {
             if let Ok((hash, canonical, literals)) = canonicalize_with_form(&parsed.canonical_powql)
             {
                 let hash = if crate::sql::statement_has_aggregate(&parsed.statement) {
@@ -1450,7 +1479,7 @@ impl Engine {
                     .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
                     .get_with_substitution(hash, &canonical, &literals);
                 if let Some(plan) = cached {
-                    let plan = self.lower(&plan)?;
+                    let plan = self.lower_owned(plan)?;
                     let result = self.execute_lowered(&plan);
                     return result;
                 }

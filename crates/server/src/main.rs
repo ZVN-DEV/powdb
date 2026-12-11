@@ -1394,6 +1394,7 @@ async fn main() {
             result = listener.accept() => {
                 match result {
                     Ok((stream, peer)) => {
+                        let _ = stream.set_nodelay(true);
                         let permit = tokio::select! {
                             acquired = semaphore.clone().acquire_owned() => match acquired {
                                 Ok(p) => p,

@@ -207,7 +207,9 @@ pub(super) fn statement_admission(stmt: &powdb_query::ast::Statement) -> Admissi
     }
 }
 
-fn transaction_control(stmt: &powdb_query::ast::Statement) -> Option<TransactionControl> {
+pub(super) fn transaction_control(
+    stmt: &powdb_query::ast::Statement,
+) -> Option<TransactionControl> {
     use powdb_query::ast::Statement;
     match stmt {
         Statement::Begin => Some(TransactionControl::Begin),

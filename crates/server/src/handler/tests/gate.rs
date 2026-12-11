@@ -530,6 +530,7 @@ async fn run_gate_probe(env: &GateProbeEnv, spec: &ProbeSpec) -> Message {
             execute_wire_query(
                 QueryContext {
                     engine,
+                    engine_read_only: false,
                     tx_gate: env.gate.clone(),
                     tx_permit: &mut tx_permit,
                     principal: slot.principal.clone(),
@@ -556,6 +557,7 @@ async fn run_gate_probe(env: &GateProbeEnv, spec: &ProbeSpec) -> Message {
             execute_wire_query_sql(
                 QueryContext {
                     engine,
+                    engine_read_only: false,
                     tx_gate: env.gate.clone(),
                     tx_permit: &mut tx_permit,
                     principal: slot.principal.clone(),
@@ -582,6 +584,7 @@ async fn run_gate_probe(env: &GateProbeEnv, spec: &ProbeSpec) -> Message {
             execute_wire_query_with_params(
                 QueryContext {
                     engine,
+                    engine_read_only: false,
                     tx_gate: env.gate.clone(),
                     tx_permit: &mut tx_permit,
                     principal: slot.principal.clone(),
@@ -1456,6 +1459,7 @@ async fn forbidden_write_is_denied_without_acquiring_any_permit() {
         execute_wire_query(
             QueryContext {
                 engine,
+                engine_read_only: false,
                 tx_gate: gate.clone(),
                 tx_permit: &mut tx_permit,
                 principal: principal("readonly"),
@@ -1524,6 +1528,7 @@ async fn forbidden_write_is_denied_without_a_permit_on_every_frontend() {
         execute_wire_query_sql(
             QueryContext {
                 engine: Arc::clone(&engine),
+                engine_read_only: false,
                 tx_gate: gate.clone(),
                 tx_permit: &mut tx_permit,
                 principal: principal("readonly"),
@@ -1561,6 +1566,7 @@ async fn forbidden_write_is_denied_without_a_permit_on_every_frontend() {
         execute_wire_query_with_params(
             QueryContext {
                 engine,
+                engine_read_only: false,
                 tx_gate: gate.clone(),
                 tx_permit: &mut tx_permit,
                 principal: principal("readonly"),
@@ -1620,6 +1626,7 @@ async fn unparsable_flood_cannot_starve_a_concurrent_reader() {
             let (message, _, _) = execute_wire_query(
                 QueryContext {
                     engine: Arc::clone(&flood_engine),
+                    engine_read_only: false,
                     tx_gate: flood_gate.clone(),
                     tx_permit: &mut tx_permit,
                     principal: None,
@@ -1661,6 +1668,7 @@ async fn unparsable_flood_cannot_starve_a_concurrent_reader() {
         execute_wire_query(
             QueryContext {
                 engine,
+                engine_read_only: false,
                 tx_gate: gate.clone(),
                 tx_permit: &mut tx_permit,
                 principal: None,
