@@ -108,6 +108,16 @@ name = "cold-query-probe"
 path = "src/bin/cold_query_probe.rs"
 test = false
 
+# Per-lane paired harness (ordered reads, grouped aggregates, nested and
+# indexed access, writes and mixed server load). Not part of the criterion
+# gate. Run via .github/workflows/lane-bench.yml; see
+# docs/benchmarks/2026-12-11-v0.30.0-baseline.md.
+[[bin]]
+name = "lane-bench"
+path = "src/bin/lane_bench.rs"
+test = false
+bench = false
+
 [[bench]]
 name = "powql"
 harness = false

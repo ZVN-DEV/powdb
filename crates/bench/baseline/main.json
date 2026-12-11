@@ -3,99 +3,99 @@
   "runner": "ubuntu-latest",
   "rustflags": "-C target-cpu=x86-64-v2",
   "arch": "x86_64",
-  "rustc": "1.99.1",
-  "updated": "2026-10-25",
-  "commit": "f5f0af3",
-  "git_sha": "f5f0af3",
-  "source_run": "bench.yml run 40153923091 (ubuntu-latest, https://github.com/ZVN-DEV/powdb/actions/runs/40153923091)",
+  "rustc": "1.100.1",
+  "updated": "2026-12-11",
+  "commit": "9fe3f5b",
+  "git_sha": "9fe3f5b",
+  "source_run": "bench.yml run 48812722943 (ubuntu-latest, https://github.com/ZVN-DEV/powdb/actions/runs/48812722943)",
   "workloads": {
     "insert_10k": {
-      "ns_per_iter": 2211990.1052631577,
-      "ops_per_sec": 452
+      "ns_per_iter": 2191663.052631579,
+      "ops_per_sec": 456
     },
     "btree_lookup": {
-      "ns_per_iter": 302.94528333281875,
-      "ops_per_sec": 3300926
+      "ns_per_iter": 285.23464779208734,
+      "ops_per_sec": 3505885
     },
     "seq_scan_filter": {
-      "ns_per_iter": 8334582.214285715,
-      "ops_per_sec": 120
+      "ns_per_iter": 7303859.428571429,
+      "ops_per_sec": 137
     },
     "powql_point": {
-      "ns_per_iter": 2835.2864640563575,
-      "ops_per_sec": 352698
+      "ns_per_iter": 2196.6873361039234,
+      "ops_per_sec": 455231
     },
     "powql_filter_only": {
-      "ns_per_iter": 22703593.0,
-      "ops_per_sec": 44
+      "ns_per_iter": 20027868.333333336,
+      "ops_per_sec": 50
     },
     "powql_filter_projection": {
-      "ns_per_iter": 11247669.1,
-      "ops_per_sec": 89
+      "ns_per_iter": 10271966.666666668,
+      "ops_per_sec": 97
     },
     "powql_aggregation": {
-      "ns_per_iter": 997410.103575529,
-      "ops_per_sec": 1003
+      "ns_per_iter": 624263.6675724637,
+      "ops_per_sec": 1602
     },
     "point_lookup_nonindexed": {
-      "ns_per_iter": 1191987.1601505587,
-      "ops_per_sec": 839
+      "ns_per_iter": 842002.3095022624,
+      "ops_per_sec": 1188
     },
     "scan_filter_project_top100": {
-      "ns_per_iter": 38745.74230769231,
-      "ops_per_sec": 25809
+      "ns_per_iter": 35704.71417335473,
+      "ops_per_sec": 28008
     },
     "scan_filter_sort_limit10": {
-      "ns_per_iter": 4387659.875,
-      "ops_per_sec": 228
+      "ns_per_iter": 3804573.964285714,
+      "ops_per_sec": 263
     },
     "agg_sum": {
-      "ns_per_iter": 605837.7612125163,
-      "ops_per_sec": 1651
+      "ns_per_iter": 562265.250771605,
+      "ops_per_sec": 1779
     },
     "agg_avg": {
-      "ns_per_iter": 1136704.318287037,
-      "ops_per_sec": 880
+      "ns_per_iter": 866728.5833333333,
+      "ops_per_sec": 1154
     },
     "agg_min": {
-      "ns_per_iter": 603478.3482142857,
-      "ops_per_sec": 1657
+      "ns_per_iter": 560778.6900793652,
+      "ops_per_sec": 1783
     },
     "agg_max": {
-      "ns_per_iter": 597796.9973255814,
-      "ops_per_sec": 1673
+      "ns_per_iter": 557839.546757218,
+      "ops_per_sec": 1793
     },
     "multi_col_and_filter": {
-      "ns_per_iter": 4114895.153846154,
-      "ops_per_sec": 243
+      "ns_per_iter": 3899978.1428571427,
+      "ops_per_sec": 256
     },
     "conjunction_index_residual": {
-      "ns_per_iter": 455761.57705073495,
-      "ops_per_sec": 2194
+      "ns_per_iter": 422170.8227611941,
+      "ops_per_sec": 2369
     },
     "conjunction_s4_selective_path": {
-      "ns_per_iter": 9802.493114948531,
-      "ops_per_sec": 102015
+      "ns_per_iter": 9532.415857436139,
+      "ops_per_sec": 104905
     },
     "insert_single": {
-      "ns_per_iter": 822.3973193642696,
-      "ops_per_sec": 1215957
+      "ns_per_iter": 760.0873653846047,
+      "ops_per_sec": 1315638
     },
     "insert_batch_1k": {
-      "ns_per_iter": 453692.5916666667,
-      "ops_per_sec": 2204
+      "ns_per_iter": 441673.5291666667,
+      "ops_per_sec": 2264
     },
     "update_by_pk": {
-      "ns_per_iter": 3826.770710462699,
-      "ops_per_sec": 261317
+      "ns_per_iter": 3412.3351971786833,
+      "ops_per_sec": 293054
     },
     "update_by_filter": {
-      "ns_per_iter": 3142872.825042017,
-      "ops_per_sec": 318
+      "ns_per_iter": 2409959.2469715956,
+      "ops_per_sec": 415
     },
     "delete_by_filter": {
-      "ns_per_iter": 291916.7567460317,
-      "ops_per_sec": 3426
+      "ns_per_iter": 206688.8806122449,
+      "ops_per_sec": 4838
     }
   }
 }
