@@ -3,7 +3,8 @@
 
 use crate::cancel::CancelCheck;
 use crate::result::{QueryError, QueryResult};
-use powdb_storage::row::{decode_column, RowLayout};
+use powdb_storage::error::StorageError;
+use powdb_storage::row::{decode_column, raw_stub, OverflowStub, RowLayout};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::ControlFlow;
@@ -30,10 +31,11 @@ impl Engine {
     // Each returns `Ok(Some(result))` when the fast path fires, `Ok(None)`
     // when the shape isn't supported (caller falls back to generic code).
 
-    /// Aggregate sum/avg/min/max over a single fixed-size i64 column, with
-    /// an optional compiled filter predicate. Walks raw row bytes — zero
-    /// per-row allocation. Accumulates sum/avg in i128; a `sum` total that
-    /// does not fit back into i64 is a typed error, not a clamped number.
+    /// Aggregate sum/avg/min/max over a single fixed-size numeric column, with
+    /// an optional compiled filter predicate. Walks raw row bytes. Accumulates
+    /// sum/avg in i128; a `sum` total that does not fit back into i64 is a
+    /// typed error, not a clamped number. An overflow table reads that column
+    /// with [`decode_column`] and does not fetch any other column.
     pub(crate) fn agg_single_col_fast(
         &self,
         table: &str,
@@ -42,12 +44,6 @@ impl Engine {
         predicate: Option<&Expr>,
     ) -> Result<Option<QueryResult>, QueryError> {
         if self.generic_path_forced("agg-single-col") {
-            return Ok(None);
-        }
-        // Overflow safety (P0-4): this walks raw rehydrated bytes and would
-        // silently drop any row carrying a value too large to re-inline
-        // (>= 64KB), undercounting the aggregate. Fall back to the decoded path.
-        if self.catalog.table_has_overflow(table) {
             return Ok(None);
         }
         let schema = self
@@ -98,6 +94,27 @@ impl Engine {
             },
             None => None,
         };
+
+        // The v1 loops below use a byte offset that an overflow bitmap shifts,
+        // and they `return` on a short slice, which drops the row. A numeric
+        // column cannot spill. A predicate on a variable-length column stays
+        // generic: the compiled v2 fallback reports a stub as Empty. A
+        // predicate that does not compile already returned Ok(None) above.
+        if self.catalog.table_has_overflow(table) {
+            if predicate.is_some_and(|pred| expr_forces_generic_on_overflow(pred, &schema)) {
+                return Ok(None);
+            }
+            return self
+                .on_disk_numeric_agg(
+                    table,
+                    &schema,
+                    col_idx,
+                    col_type,
+                    function,
+                    compiled_pred.as_ref(),
+                )
+                .map(Some);
+        }
 
         // Mission C Phase 20b: specialize the inner loop per aggregate
         // function. The previous version ran a `match function { ... }`
@@ -389,8 +406,308 @@ impl Engine {
         Ok(Some(result))
     }
 
-    /// `Project(Limit(Filter(SeqScan)))` and `Project(Limit(SeqScan))`.
-    /// Streams rows, decodes only projected columns, stops at the limit.
+    /// Sum/avg/min/max/count over one numeric column of a spilled table.
+    ///
+    /// Walks raw slots. [`decode_column`] reads the aggregated column.
+    /// `Value::Empty` is null: the value is skipped and the row is not.
+    /// Does not call `read_overflow_value`.
+    fn on_disk_numeric_agg(
+        &self,
+        table: &str,
+        schema: &Schema,
+        col_idx: usize,
+        col_type: TypeId,
+        function: AggFunc,
+        pred: Option<&CompiledPredicate>,
+    ) -> Result<QueryResult, QueryError> {
+        match col_type {
+            TypeId::Int => self.on_disk_int_agg(table, schema, col_idx, function, pred),
+            TypeId::Float => self.on_disk_float_agg(table, schema, col_idx, function, pred),
+            _ => unreachable!("type guard above restricts to Int/Float"),
+        }
+    }
+
+    fn on_disk_int_agg(
+        &self,
+        table: &str,
+        schema: &Schema,
+        col_idx: usize,
+        function: AggFunc,
+        pred: Option<&CompiledPredicate>,
+    ) -> Result<QueryResult, QueryError> {
+        match function {
+            AggFunc::Sum => {
+                let mut sum_i128: i128 = 0;
+                let mut seen = false;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    seen = true;
+                    sum_i128 += int_column(value) as i128;
+                })?;
+                Ok(QueryResult::Scalar(if seen {
+                    Value::Int(i64::try_from(sum_i128).map_err(|_| agg_overflow_error("sum"))?)
+                } else {
+                    Value::Empty
+                }))
+            }
+            AggFunc::Avg => {
+                let mut sum_i128: i128 = 0;
+                let mut count: i64 = 0;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    count += 1;
+                    sum_i128 += int_column(value) as i128;
+                })?;
+                if count == 0 {
+                    Ok(QueryResult::Scalar(Value::Empty))
+                } else {
+                    let avg = (sum_i128 as f64) / (count as f64);
+                    Ok(QueryResult::Scalar(Value::Float(avg)))
+                }
+            }
+            AggFunc::Min => {
+                // Presence is independent of the sentinel: i64::MAX is itself
+                // a valid non-null minimum.
+                let mut min_v = i64::MAX;
+                let mut seen = false;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    seen = true;
+                    min_v = min_v.min(int_column(value));
+                })?;
+                Ok(QueryResult::Scalar(if seen {
+                    Value::Int(min_v)
+                } else {
+                    Value::Empty
+                }))
+            }
+            AggFunc::Max => {
+                let mut max_v = i64::MIN;
+                let mut seen = false;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    seen = true;
+                    max_v = max_v.max(int_column(value));
+                })?;
+                Ok(QueryResult::Scalar(if seen {
+                    Value::Int(max_v)
+                } else {
+                    Value::Empty
+                }))
+            }
+            AggFunc::Count => {
+                let mut count: i64 = 0;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |_value| {
+                    count += 1;
+                })?;
+                Ok(QueryResult::Scalar(Value::Int(count)))
+            }
+            AggFunc::CountDistinct => {
+                let mut seen = rustc_hash::FxHashSet::default();
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    seen.insert(int_column(value));
+                })?;
+                Ok(QueryResult::Scalar(Value::Int(seen.len() as i64)))
+            }
+        }
+    }
+
+    fn on_disk_float_agg(
+        &self,
+        table: &str,
+        schema: &Schema,
+        col_idx: usize,
+        function: AggFunc,
+        pred: Option<&CompiledPredicate>,
+    ) -> Result<QueryResult, QueryError> {
+        match function {
+            AggFunc::Sum => {
+                let mut sum = CompensatedSum::default();
+                let mut count: i64 = 0;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    sum.add(float_column(value));
+                    count += 1;
+                })?;
+                if count == 0 {
+                    Ok(QueryResult::Scalar(Value::Empty))
+                } else {
+                    Ok(QueryResult::Scalar(Value::Float(sum.total())))
+                }
+            }
+            AggFunc::Avg => {
+                let mut sum = CompensatedSum::default();
+                let mut count: i64 = 0;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    sum.add(float_column(value));
+                    count += 1;
+                })?;
+                if count == 0 {
+                    Ok(QueryResult::Scalar(Value::Empty))
+                } else {
+                    Ok(QueryResult::Scalar(Value::Float(
+                        sum.total() / count as f64,
+                    )))
+                }
+            }
+            AggFunc::Min => {
+                let mut min_v: Option<f64> = None;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    let v = float_column(value);
+                    min_v = Some(match min_v {
+                        Some(m) => {
+                            if v.total_cmp(&m).is_lt() {
+                                v
+                            } else {
+                                m
+                            }
+                        }
+                        None => v,
+                    });
+                })?;
+                Ok(QueryResult::Scalar(
+                    min_v.map(Value::Float).unwrap_or(Value::Empty),
+                ))
+            }
+            AggFunc::Max => {
+                let mut max_v: Option<f64> = None;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    let v = float_column(value);
+                    max_v = Some(match max_v {
+                        Some(m) => {
+                            if v.total_cmp(&m).is_gt() {
+                                v
+                            } else {
+                                m
+                            }
+                        }
+                        None => v,
+                    });
+                })?;
+                Ok(QueryResult::Scalar(
+                    max_v.map(Value::Float).unwrap_or(Value::Empty),
+                ))
+            }
+            AggFunc::Count => {
+                let mut count: i64 = 0;
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |_value| {
+                    count += 1;
+                })?;
+                Ok(QueryResult::Scalar(Value::Int(count)))
+            }
+            AggFunc::CountDistinct => {
+                let mut seen = rustc_hash::FxHashSet::default();
+                self.fold_on_disk_numeric(table, schema, col_idx, pred, |value| {
+                    seen.insert(float_column(value).to_bits());
+                })?;
+                Ok(QueryResult::Scalar(Value::Int(seen.len() as i64)))
+            }
+        }
+    }
+
+    /// Non-null values of one column. `Value::Empty` is skipped. The row is
+    /// still visited: a fired cancel token is an error, not a partial fold.
+    fn fold_on_disk_numeric(
+        &self,
+        table: &str,
+        schema: &Schema,
+        col_idx: usize,
+        pred: Option<&CompiledPredicate>,
+        mut on_value: impl FnMut(&Value),
+    ) -> Result<(), QueryError> {
+        let layout = RowLayout::new(schema);
+        self.for_each_on_disk_slot(table, |data| {
+            if let Some(pred) = pred {
+                if !pred(data) {
+                    return;
+                }
+            }
+            let value = decode_column(schema, &layout, data, col_idx);
+            if !value.is_empty() {
+                on_value(&value);
+            }
+        })
+    }
+
+    /// Every live slot, raw on-disk bytes. No rehydrate and no skip.
+    ///
+    /// Same cancel split as [`for_each_row_raw_cancellable`]: no per-row poll
+    /// unless a token is installed, and a fired token is
+    /// [`QueryError::Cancelled`].
+    fn for_each_on_disk_slot(
+        &self,
+        table: &str,
+        mut f: impl FnMut(&[u8]),
+    ) -> Result<(), QueryError> {
+        let mut cancel = CancelCheck::new();
+        let mut cancel_err: Option<QueryError> = None;
+        let poll = crate::cancel::has_active_install();
+        self.catalog
+            .try_for_each_on_disk_row(table, |_rid, slot| {
+                if poll {
+                    if let Err(err) = cancel.tick() {
+                        cancel_err = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                }
+                f(slot.bytes());
+                ControlFlow::Continue(())
+            })
+            .map_err(QueryError::from_storage_io)?;
+        match cancel_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// `count(T)` over every live slot of a spilled table.
+    pub(crate) fn count_on_disk_slots(
+        &self,
+        table: &str,
+        pred: Option<&CompiledPredicate>,
+    ) -> Result<i64, QueryError> {
+        let mut count: i64 = 0;
+        self.for_each_on_disk_slot(table, |data| {
+            if pred.is_none_or(|pred| pred(data)) {
+                count += 1;
+            }
+        })?;
+        Ok(count)
+    }
+
+    /// Filtered `count(T)` on a spilled table.
+    ///
+    /// `Ok(None)` when the predicate names a variable-length column or does
+    /// not compile. Those stay generic. A compiled v2 fallback would see a
+    /// spilled value as Empty, and `decode_selective` on raw v2 bytes would
+    /// too.
+    pub(crate) fn count_filtered_on_disk(
+        &self,
+        table: &str,
+        predicate: &Expr,
+        site: &'static str,
+    ) -> Result<Option<i64>, QueryError> {
+        let schema = self
+            .catalog
+            .schema(table)
+            .ok_or_else(|| QueryError::TableNotFound(table.to_string()))?
+            .clone();
+        if expr_forces_generic_on_overflow(predicate, &schema) {
+            return Ok(None);
+        }
+        let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let fast = FastLayout::new(&schema);
+        let Some(compiled) =
+            self.compile_predicate_unless_forced(site, predicate, &columns, &fast, &schema)
+        else {
+            return Ok(None);
+        };
+        self.count_on_disk_slots(table, Some(&compiled)).map(Some)
+    }
+
+    /// `Project(Limit(Filter(SeqScan)))`, `Project(Limit(SeqScan))`,
+    /// `Project(Filter(SeqScan))`, and `Project(SeqScan)`.
+    ///
+    /// Streams raw on-disk bytes, decodes only projected columns, and stops
+    /// at the limit. A spilled column is fetched only when it is projected.
+    /// A corrupt chain on a projected column is an error, not an empty cell.
+    /// A predicate that names a variable-length column still takes the
+    /// generic path: the compiled predicate's v2 fallback cannot see the heap.
     pub(crate) fn project_filter_limit_fast(
         &self,
         table: &str,
@@ -399,12 +716,6 @@ impl Engine {
         predicate: Option<&Expr>,
     ) -> Result<Option<QueryResult>, QueryError> {
         if self.generic_path_forced("project-filter-limit") {
-            return Ok(None);
-        }
-        // Overflow safety (P0-4): raw-byte projection over rehydrated rows
-        // drops any row with a value too large to re-inline (>= 64KB) and
-        // cannot return such a value; fall back to the decoded generic path.
-        if self.catalog.table_has_overflow(table) {
             return Ok(None);
         }
         if limit == 0 {
@@ -455,30 +766,51 @@ impl Engine {
             None => None,
         };
 
+        // Fixed types never spill, so a predicate on them is correct against
+        // raw v2 bytes (the compiled leaf's v2 fallback uses `decode_column`).
+        // A variable-length column may be a stub, and that fallback reports
+        // the stub as Empty. Unknown names have the same problem: bail.
+        if self.catalog.table_has_overflow(table) {
+            if let Some(pred) = predicate {
+                if expr_forces_generic_on_overflow(pred, &schema) {
+                    return Ok(None);
+                }
+            }
+        }
+
         let mut out: Vec<Vec<Value>> = Vec::with_capacity(limit.min(1024));
-        // Mission D2: use try_for_each_row_raw to actually stop iterating
-        // once the limit is reached. The previous `done` flag only short-
-        // circuited the closure body, so a `limit 100` over 100K rows still
-        // walked all 100K slots — burning ~30x SQLite on scan_filter_project_top100.
+        // Mission D2: stop iterating once the limit is reached. The previous
+        // `done` flag only short-circuited the closure body, so a `limit 100`
+        // over 100K rows still walked all 100K slots.
         // Cooperative cancellation: an unbounded (limit == usize::MAX) projected
         // scan over a huge table must stay stoppable.
         let mut cancel = CancelCheck::new();
         let mut cancel_err: Option<QueryError> = None;
+        let mut overflow_err: Option<QueryError> = None;
         self.catalog
-            .try_for_each_row_raw(table, |_rid, data| {
+            .try_for_each_on_disk_row(table, |_rid, slot| {
                 if let Err(e) = cancel.tick() {
                     cancel_err = Some(e);
                     return ControlFlow::Break(());
                 }
+                let data = slot.bytes();
                 if let Some(ref pred) = compiled_pred {
                     if !pred(data) {
                         return ControlFlow::Continue(());
                     }
                 }
-                let row: Vec<Value> = proj_indices
-                    .iter()
-                    .map(|&ci| decode_column(&schema, &row_layout, data, ci))
-                    .collect();
+                let mut row = Vec::with_capacity(proj_indices.len());
+                for &column in &proj_indices {
+                    match decode_projected_column(&schema, &row_layout, data, column, |stub| {
+                        slot.read_overflow(stub)
+                    }) {
+                        Ok(value) => row.push(value),
+                        Err(error) => {
+                            overflow_err = Some(error);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
                 out.push(row);
                 if out.len() >= limit {
                     ControlFlow::Break(())
@@ -487,6 +819,9 @@ impl Engine {
                 }
             })
             .map_err(QueryError::from_storage_io)?;
+        if let Some(error) = overflow_err {
+            return Err(error);
+        }
         if let Some(e) = cancel_err {
             return Err(e);
         }
@@ -511,11 +846,6 @@ impl Engine {
         predicate: Option<&Expr>,
     ) -> Result<Option<QueryResult>, QueryError> {
         if self.generic_path_forced("project-filter-sort-limit") {
-            return Ok(None);
-        }
-        // Overflow safety (P0-4): raw-byte scan drops/wraps >= 64KB values;
-        // let the decoded generic path handle v2-capable tables.
-        if self.catalog.table_has_overflow(table) {
             return Ok(None);
         }
         if limit == 0 {
@@ -592,6 +922,30 @@ impl Engine {
             },
             None => None,
         };
+
+        // v1 sort-key offsets below are wrong once an overflow bitmap is
+        // present, and a short slice would drop the row. Variable-length
+        // predicates stay generic: the compiled v2 fallback treats a stub
+        // as Empty.
+        if self.catalog.table_has_overflow(table) {
+            if let Some(pred) = predicate {
+                if expr_forces_generic_on_overflow(pred, &schema) {
+                    return Ok(None);
+                }
+            }
+            return self.project_filter_sort_limit_overflow(OverflowSort {
+                table,
+                schema: &schema,
+                row_layout: &row_layout,
+                proj_indices: &proj_indices,
+                proj_columns,
+                sort_idx,
+                descending,
+                limit,
+                prealloc,
+                compiled_pred,
+            });
+        }
 
         // Bounded top-N heap. For `order .x desc limit N`, we want the N
         // largest values — use a min-heap so the smallest is at the top and
@@ -791,6 +1145,383 @@ impl Engine {
             columns: proj_columns,
             rows,
         }))
+    }
+
+    /// Top-N over a table that has spilled.
+    ///
+    /// Ranks raw on-disk bytes with [`decode_column`] and fetches an overflow
+    /// chain only for a projected column of a winning row. An unprojected
+    /// chain is never read, so a corrupt one does not drop the row or fail
+    /// the query. A corrupt chain on a projected winner is an error, not an
+    /// empty cell.
+    fn project_filter_sort_limit_overflow(
+        &self,
+        spec: OverflowSort<'_>,
+    ) -> Result<Option<QueryResult>, QueryError> {
+        let drained = match spec.schema.columns[spec.sort_idx].type_id {
+            TypeId::Int => self.collect_keyed_topn(&spec, |value| match value {
+                Value::Empty => None,
+                Value::Int(key) => Some(*key),
+                _ => unreachable!("int sort key"),
+            })?,
+            TypeId::Float => self.collect_keyed_topn(&spec, |value| match value {
+                Value::Empty => None,
+                Value::Float(key) => Some(f64_bits_to_sortable_u64(key.to_bits())),
+                _ => unreachable!("float sort key"),
+            })?,
+            _ => unreachable!("type guard above restricts to Int/Float"),
+        };
+
+        let table = self
+            .catalog
+            .get_table(spec.table)
+            .ok_or_else(|| QueryError::TableNotFound(spec.table.to_string()))?;
+        let heap = &table.heap;
+        let mut cancel = CancelCheck::new();
+        let mut rows = Vec::with_capacity(drained.len());
+        for data in &drained {
+            cancel.tick()?;
+            let mut row = Vec::with_capacity(spec.proj_indices.len());
+            for &column in spec.proj_indices {
+                row.push(decode_projected_column(
+                    spec.schema,
+                    spec.row_layout,
+                    data,
+                    column,
+                    |stub| heap.read_overflow_value(stub),
+                )?);
+            }
+            rows.push(row);
+        }
+        Ok(Some(QueryResult::Rows {
+            columns: spec.proj_columns,
+            rows,
+        }))
+    }
+
+    /// One pass over raw slots. `classify` returns `None` for the null bucket
+    /// and `Some` for an Int or sortable-float key. No per-row poll unless a
+    /// cancellation token is installed. A fired token returns that error
+    /// instead of the partial heap. A top-N still visits every row.
+    fn collect_keyed_topn<K, F>(
+        &self,
+        spec: &OverflowSort<'_>,
+        mut classify: F,
+    ) -> Result<Vec<Vec<u8>>, QueryError>
+    where
+        K: Ord + Copy,
+        F: FnMut(&Value) -> Option<K>,
+    {
+        let mut seq: u64 = 0;
+        let mut heap_desc: DescTopN<K> = BinaryHeap::with_capacity(spec.prealloc);
+        let mut heap_asc: BinaryHeap<(K, u64, Vec<u8>)> = BinaryHeap::with_capacity(spec.prealloc);
+        let mut null_rows: Vec<Vec<u8>> = Vec::with_capacity(spec.prealloc);
+        let mut cancel = CancelCheck::new();
+        let mut cancel_err: Option<QueryError> = None;
+        let poll = crate::cancel::has_active_install();
+        self.catalog
+            .try_for_each_on_disk_row(spec.table, |_rid, slot| {
+                if poll {
+                    if let Err(err) = cancel.tick() {
+                        cancel_err = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                }
+                let data = slot.bytes();
+                if let Some(pred) = spec.compiled_pred.as_ref() {
+                    if !pred(data) {
+                        return ControlFlow::Continue(());
+                    }
+                }
+                let decoded = decode_column(spec.schema, spec.row_layout, data, spec.sort_idx);
+                let id = seq;
+                seq += 1;
+                match classify(&decoded) {
+                    None => {
+                        if null_rows.len() < spec.limit {
+                            null_rows.push(data.to_vec());
+                        }
+                    }
+                    Some(key) => offer_topn(
+                        key,
+                        id,
+                        data,
+                        spec.descending,
+                        spec.limit,
+                        &mut heap_desc,
+                        &mut heap_asc,
+                    ),
+                }
+                ControlFlow::Continue(())
+            })
+            .map_err(QueryError::from_storage_io)?;
+        if let Some(err) = cancel_err {
+            return Err(err);
+        }
+        drain_topn(
+            spec.descending,
+            spec.limit,
+            self.query_memory_limit,
+            heap_desc,
+            heap_asc,
+            null_rows,
+        )
+    }
+}
+
+/// Accepted shape for the spilled top-N reader. The caller already rejected
+/// limit 0, a non-field projection, a non-numeric sort key, and a predicate
+/// that did not compile.
+struct OverflowSort<'a> {
+    table: &'a str,
+    schema: &'a Schema,
+    row_layout: &'a RowLayout,
+    proj_indices: &'a [usize],
+    proj_columns: Vec<String>,
+    sort_idx: usize,
+    descending: bool,
+    limit: usize,
+    prealloc: usize,
+    compiled_pred: Option<CompiledPredicate>,
+}
+
+fn offer_topn<K: Ord + Copy>(
+    key: K,
+    id: u64,
+    bytes: &[u8],
+    descending: bool,
+    limit: usize,
+    heap_desc: &mut DescTopN<K>,
+    heap_asc: &mut BinaryHeap<(K, u64, Vec<u8>)>,
+) {
+    if descending {
+        if heap_desc.len() < limit {
+            heap_desc.push(Reverse((key, Reverse(id), bytes.to_vec())));
+        } else if let Some(Reverse((top_key, _, _))) = heap_desc.peek() {
+            if key > *top_key {
+                heap_desc.pop();
+                heap_desc.push(Reverse((key, Reverse(id), bytes.to_vec())));
+            }
+        }
+    } else if heap_asc.len() < limit {
+        heap_asc.push((key, id, bytes.to_vec()));
+    } else if let Some((top_key, _, _)) = heap_asc.peek() {
+        if key < *top_key {
+            heap_asc.pop();
+            heap_asc.push((key, id, bytes.to_vec()));
+        }
+    }
+}
+
+fn drain_topn<K: Ord>(
+    descending: bool,
+    limit: usize,
+    memory_limit: usize,
+    heap_desc: DescTopN<K>,
+    heap_asc: BinaryHeap<(K, u64, Vec<u8>)>,
+    null_rows: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>, QueryError> {
+    let mut drained: Vec<(K, u64, Vec<u8>)> = if descending {
+        heap_desc
+            .into_iter()
+            .map(|Reverse((key, Reverse(id), data))| (key, id, data))
+            .collect()
+    } else {
+        heap_asc.into_iter().collect()
+    };
+    if descending {
+        cooperative_stable_sort_by(&mut drained, memory_limit, |a, b| {
+            b.0.cmp(&a.0).then(a.1.cmp(&b.1))
+        })?;
+    } else {
+        cooperative_stable_sort_by(&mut drained, memory_limit, |a, b| {
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+        })?;
+    }
+    let mut rows: Vec<Vec<u8>> = drained.into_iter().map(|(_, _, data)| data).collect();
+    rows.extend(null_rows.into_iter().take(limit.saturating_sub(rows.len())));
+    Ok(rows)
+}
+
+/// Decode one projected column from raw on-disk bytes.
+///
+/// A stub is fetched. Anything else uses [`decode_column`], which is correct
+/// for fixed columns and inline var columns and returns Empty for a stub the
+/// caller did not fetch. A stub on a fixed type is a bug, not a value.
+fn decode_projected_column(
+    schema: &Schema,
+    layout: &RowLayout,
+    data: &[u8],
+    column: usize,
+    read_overflow: impl FnOnce(&OverflowStub) -> Result<Vec<u8>, StorageError>,
+) -> Result<Value, QueryError> {
+    let Some(stub) = raw_stub(schema, layout, data, column) else {
+        return Ok(decode_column(schema, layout, data, column));
+    };
+    let bytes = read_overflow(&stub)?;
+    Ok(match schema.columns[column].type_id {
+        TypeId::Str => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
+        TypeId::Bytes => Value::Bytes(bytes),
+        TypeId::Json => Value::Json(bytes.into()),
+        _ => {
+            return Err(QueryError::from(StorageError::CorruptData(
+                "overflow stub on a fixed-width column".into(),
+            )));
+        }
+    })
+}
+
+/// Whether a predicate on an overflow table must leave the raw fast path.
+///
+/// True when any field is variable-length ([`TypeId::Str`], [`TypeId::Bytes`],
+/// [`TypeId::Json`]) or names a column this schema does not have. Fixed
+/// columns never spill. No predicate is not this function's problem.
+pub(crate) fn expr_forces_generic_on_overflow(expr: &Expr, schema: &Schema) -> bool {
+    match expr {
+        Expr::Field(name) => field_forces_generic_on_overflow(schema, name),
+        Expr::QualifiedField { field, .. } => field_forces_generic_on_overflow(schema, field),
+        Expr::Literal(_) | Expr::Param(_) | Expr::ValueLit(_) | Expr::Null => false,
+        Expr::BinaryOp(left, _, right) | Expr::Coalesce(left, right) => {
+            expr_forces_generic_on_overflow(left, schema)
+                || expr_forces_generic_on_overflow(right, schema)
+        }
+        Expr::UnaryOp(_, inner) | Expr::Cast(inner, _) | Expr::FunctionCall(_, inner, _) => {
+            expr_forces_generic_on_overflow(inner, schema)
+        }
+        Expr::ScalarFunc(_, args) => args
+            .iter()
+            .any(|arg| expr_forces_generic_on_overflow(arg, schema)),
+        Expr::InList { expr, list, .. } => {
+            expr_forces_generic_on_overflow(expr, schema)
+                || list
+                    .iter()
+                    .any(|item| expr_forces_generic_on_overflow(item, schema))
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            expr_forces_generic_on_overflow(expr, schema)
+                || query_forces_generic_on_overflow(subquery, schema)
+        }
+        Expr::ExistsSubquery { subquery, .. } => query_forces_generic_on_overflow(subquery, schema),
+        Expr::Case { whens, else_expr } => {
+            whens.iter().any(|(when, then)| {
+                expr_forces_generic_on_overflow(when, schema)
+                    || expr_forces_generic_on_overflow(then, schema)
+            }) || else_expr
+                .as_ref()
+                .is_some_and(|expr| expr_forces_generic_on_overflow(expr, schema))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .any(|arg| expr_forces_generic_on_overflow(arg, schema))
+                || partition_by
+                    .iter()
+                    .any(|arg| expr_forces_generic_on_overflow(arg, schema))
+                || order_by
+                    .iter()
+                    .any(|key| expr_forces_generic_on_overflow(&key.expr, schema))
+        }
+        Expr::NestedQuery(nested) => nested_forces_generic_on_overflow(nested, schema),
+        Expr::LinkPath { column, .. } => field_forces_generic_on_overflow(schema, column),
+        Expr::JsonPath { base, .. } => expr_forces_generic_on_overflow(base, schema),
+    }
+}
+
+fn field_forces_generic_on_overflow(schema: &Schema, name: &str) -> bool {
+    match schema.column_index(name) {
+        Some(index) => matches!(
+            schema.columns[index].type_id,
+            TypeId::Str | TypeId::Bytes | TypeId::Json
+        ),
+        None => true,
+    }
+}
+
+fn query_forces_generic_on_overflow(query: &QueryExpr, schema: &Schema) -> bool {
+    query.joins.iter().any(|join| {
+        join.on
+            .as_ref()
+            .is_some_and(|on| expr_forces_generic_on_overflow(on, schema))
+    }) || query
+        .filter
+        .as_ref()
+        .is_some_and(|filter| expr_forces_generic_on_overflow(filter, schema))
+        || query
+            .order
+            .as_ref()
+            .is_some_and(|order| order_forces_generic_on_overflow(order, schema))
+        || query
+            .limit
+            .as_ref()
+            .is_some_and(|limit| expr_forces_generic_on_overflow(limit, schema))
+        || query
+            .offset
+            .as_ref()
+            .is_some_and(|offset| expr_forces_generic_on_overflow(offset, schema))
+        || query.projection.as_ref().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|field| expr_forces_generic_on_overflow(&field.expr, schema))
+        })
+        || query.aggregation.as_ref().is_some_and(|agg| {
+            agg.argument
+                .as_ref()
+                .is_some_and(|argument| expr_forces_generic_on_overflow(argument, schema))
+        })
+        || query.group_by.as_ref().is_some_and(|group| {
+            group
+                .keys
+                .iter()
+                .any(|key| expr_forces_generic_on_overflow(&key.expr, schema))
+                || group
+                    .having
+                    .as_ref()
+                    .is_some_and(|having| expr_forces_generic_on_overflow(having, schema))
+        })
+}
+
+fn nested_forces_generic_on_overflow(nested: &NestedQuery, schema: &Schema) -> bool {
+    expr_forces_generic_on_overflow(&nested.filter, schema)
+        || nested
+            .order
+            .as_ref()
+            .is_some_and(|order| order_forces_generic_on_overflow(order, schema))
+        || nested
+            .limit
+            .as_ref()
+            .is_some_and(|limit| expr_forces_generic_on_overflow(limit, schema))
+        || nested
+            .offset
+            .as_ref()
+            .is_some_and(|offset| expr_forces_generic_on_overflow(offset, schema))
+        || nested
+            .fields
+            .iter()
+            .any(|field| expr_forces_generic_on_overflow(&field.expr, schema))
+}
+
+fn order_forces_generic_on_overflow(order: &OrderClause, schema: &Schema) -> bool {
+    order
+        .keys
+        .iter()
+        .any(|key| expr_forces_generic_on_overflow(&key.expr, schema))
+}
+
+fn int_column(value: &Value) -> i64 {
+    match value {
+        Value::Int(v) => *v,
+        _ => unreachable!("int column"),
+    }
+}
+
+fn float_column(value: &Value) -> f64 {
+    match value {
+        Value::Float(v) => *v,
+        _ => unreachable!("float column"),
     }
 }
 

@@ -1810,14 +1810,25 @@ impl Engine {
                     let rids = tbl.index_lookup_all(column, &key_value);
                     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(rids.len());
                     let mut cancel = crate::cancel::CancelCheck::new();
-                    for rid in rids {
-                        cancel.tick()?;
-                        #[cfg(feature = "testing")]
-                        work_stats::record_heap_fetch();
-                        // Overflow safety (P0-3/P0-4): `tbl.get` reassembles
-                        // spilled columns (the old `heap.get` + `decode_row`
-                        // returned Empty / wrapped a >= 64KB value).
-                        if let Some(row) = tbl.get(rid).map_err(QueryError::from_storage_io)? {
+                    // Overflow safety (P0-3/P0-4): `tbl.get` and `get_many`
+                    // reassemble spilled columns (the old `heap.get` +
+                    // `decode_row` returned Empty / wrapped a >= 64KB value).
+                    // Page ids are known. Fetch disk pages in a batch.
+                    // Depth 16 is the measured cold-random depth. One row
+                    // still goes through the ordinary point read.
+                    for chunk in rids.chunks(4_096) {
+                        for _ in chunk {
+                            cancel.tick()?;
+                            #[cfg(feature = "testing")]
+                            work_stats::record_heap_fetch();
+                        }
+                        let fetched = if chunk.len() == 1 {
+                            vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                        } else {
+                            tbl.get_many(chunk, 16)
+                                .map_err(QueryError::from_storage_io)?
+                        };
+                        for row in fetched.into_iter().flatten() {
                             rows.push(row);
                         }
                     }
@@ -1900,9 +1911,53 @@ impl Engine {
                 let start_inclusive = start.as_ref().map(|(_, inc)| *inc).unwrap_or(true);
                 let end_inclusive = end.as_ref().map(|(_, inc)| *inc).unwrap_or(true);
 
-                // Range scans only use the btree fast path for unique indexes.
-                // Non-unique indexes store composite keys that don't compare
-                // directly against raw column values.
+                // Non-unique index: walk the composite (value, rid) leaf
+                // chain between prefix bounds, fetch each row from the heap,
+                // and recheck. The recheck enforces exclusive bounds
+                // (range_rids is inclusive) and defensively skips any decoded
+                // null (nulls are never indexed, so they must not match).
+                if tbl.is_index_unique(column) == Some(false) {
+                    if let Some(btree) = tbl.index(column) {
+                        if start_val.is_some() || end_val.is_some() {
+                            let col_idx = schema.column_index(column).ok_or_else(|| {
+                                QueryError::ColumnNotFound {
+                                    table: String::new(),
+                                    column: column.clone(),
+                                }
+                            })?;
+                            let rids = btree.range_rids(start_val.as_ref(), end_val.as_ref());
+                            let mut rows: Vec<Vec<Value>> = Vec::with_capacity(rids.len());
+                            let mut cancel = crate::cancel::CancelCheck::new();
+                            for chunk in rids.chunks(4_096) {
+                                let fetched = if chunk.len() == 1 {
+                                    vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                                } else {
+                                    tbl.get_many(chunk, 16)
+                                        .map_err(QueryError::from_storage_io)?
+                                };
+                                for row in fetched {
+                                    cancel.tick()?;
+                                    if let Some(row) = row {
+                                        if !row[col_idx].is_empty()
+                                            && range_matches(
+                                                &row[col_idx],
+                                                &start_val,
+                                                start_inclusive,
+                                                &end_val,
+                                                end_inclusive,
+                                            )
+                                        {
+                                            rows.push(row);
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(QueryResult::Rows { columns, rows });
+                        }
+                    }
+                }
+
+                // Unique indexes store raw column-value keys.
                 if tbl.is_index_unique(column) == Some(true) {
                     if let Some(btree) = tbl.index(column) {
                         let hits: Vec<(Value, RowId)> = match (&start_val, &end_val) {
@@ -1924,6 +1979,7 @@ impl Engine {
                         };
                         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(hits.len());
                         let mut cancel = crate::cancel::CancelCheck::new();
+                        let mut kept: Vec<RowId> = Vec::with_capacity(hits.len());
                         for (key, rid) in hits {
                             cancel.tick()?;
                             // Filter for exclusive bounds.
@@ -1941,8 +1997,20 @@ impl Engine {
                                     }
                                 }
                             }
-                            // Overflow safety (P0-3): reassemble spilled cols.
-                            if let Some(row) = tbl.get(rid).map_err(QueryError::from_storage_io)? {
+                            kept.push(rid);
+                        }
+                        // Overflow safety (P0-3): reassemble spilled cols.
+                        // Page ids are known. Fetch disk pages in a batch.
+                        // Depth 16 is the measured cold-random depth. One row
+                        // still goes through the ordinary point read.
+                        for chunk in kept.chunks(4_096) {
+                            let fetched = if chunk.len() == 1 {
+                                vec![tbl.get(chunk[0]).map_err(QueryError::from_storage_io)?]
+                            } else {
+                                tbl.get_many(chunk, 16)
+                                    .map_err(QueryError::from_storage_io)?
+                            };
+                            for row in fetched.into_iter().flatten() {
                                 rows.push(row);
                             }
                         }
@@ -2189,16 +2257,23 @@ impl Engine {
                         let rids = tbl.index_lookup_all(column, &key_value);
                         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(rids.len());
                         let mut cancel = crate::cancel::CancelCheck::new();
-                        for rid in rids {
-                            cancel.tick()?;
-                            // Overflow safety (P0-3/P0-4): reassemble via
-                            // `tbl.get` so spilled projected columns return
-                            // their value, not Empty / a wrapped >= 64KB blob.
-                            if let Some(full) = tbl.get(rid).map_err(QueryError::from_storage_io)? {
-                                let row: Vec<Value> =
-                                    proj_indices.iter().map(|&ci| full[ci].clone()).collect();
-                                rows.push(row);
+                        // Overflow safety (P0-3/P0-4): a requested spill is
+                        // reassembled. An unrequested chain is not read. One
+                        // row uses `get_projected`. A wider match reads the
+                        // row pages together at depth 16.
+                        for chunk in rids.chunks(4_096) {
+                            for _ in chunk {
+                                cancel.tick()?;
                             }
+                            let fetched = if chunk.len() == 1 {
+                                vec![tbl
+                                    .get_projected(chunk[0], &proj_indices)
+                                    .map_err(QueryError::from_storage_io)?]
+                            } else {
+                                tbl.get_many_projected(chunk, &proj_indices, 16)
+                                    .map_err(QueryError::from_storage_io)?
+                            };
+                            rows.extend(fetched.into_iter().flatten());
                         }
                         return Ok(QueryResult::Rows {
                             columns: proj_columns,
@@ -2482,28 +2557,30 @@ impl Engine {
                     );
                 }
                 // Fast path: count() over SeqScan.
-                // Overflow safety (P0-4): v2-capable tables use the decoded
-                // generic path (raw count drops >= 64KB rows). A count with a
-                // target column (`count(T { .v })`) counts non-null values, so
-                // it must not take this row-counting path.
+                // A raw rehydrate drops >= 64KB rows. An overflow table counts
+                // every live slot instead. A count with a target column
+                // (`count(T { .v })`) counts non-null values, so it must not
+                // take this row-counting path.
                 if *function == AggFunc::Count
                     && counts_every_row(argument.as_ref())
                     && !self.generic_path_forced("readonly:count-fast-block")
                 {
                     if let PlanNode::SeqScan { table } = input.as_ref() {
+                        // A dirty materialized view must be refreshed before
+                        // it can be counted, which needs `&mut self`. Escalate
+                        // to the write path (F3: count(View) returned stale).
+                        if self.view_registry.is_dirty(table) {
+                            return Err(QueryError::ReadonlyNeedsWrite);
+                        }
                         if !self.catalog.table_has_overflow(table) {
-                            // A dirty materialized view must be refreshed before
-                            // it can be counted, which needs `&mut self`. Escalate
-                            // to the write path (F3: count(View) returned stale).
-                            if self.view_registry.is_dirty(table) {
-                                return Err(QueryError::ReadonlyNeedsWrite);
-                            }
                             let mut count: i64 = 0;
                             for_each_row_raw_cancellable(&self.catalog, table, |_rid, _data| {
                                 count += 1;
                             })?;
                             return Ok(QueryResult::Scalar(Value::Int(count)));
                         }
+                        let count = self.count_on_disk_slots(table, None)?;
+                        return Ok(QueryResult::Scalar(Value::Int(count)));
                     }
                     if let PlanNode::Filter {
                         input: inner,
@@ -2574,6 +2651,15 @@ impl Engine {
                                         }
                                     },
                                 )?;
+                                return Ok(QueryResult::Scalar(Value::Int(count)));
+                            } else if let Some(count) = self.count_filtered_on_disk(
+                                table,
+                                predicate,
+                                "readonly:count-filter:predicate",
+                            )? {
+                                // Variable-length predicates and ones that do not
+                                // compile fall through. Do not decode_selective a
+                                // spilled column: it would see Empty.
                                 return Ok(QueryResult::Scalar(Value::Int(count)));
                             }
                         }

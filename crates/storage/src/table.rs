@@ -94,6 +94,32 @@ pub(crate) struct ExpressionIndexedPath {
     pub btree: BTree,
 }
 
+/// One live heap slot, still in its on-disk encoding, plus a way to read a
+/// spilled value without re-borrowing the table.
+///
+/// Valid only for the duration of one [`Table::try_for_each_on_disk_row`]
+/// callback. v2 bytes stay v2.
+pub struct OnDiskSlot<'a> {
+    bytes: &'a [u8],
+    heap: &'a HeapFile,
+}
+
+impl<'a> OnDiskSlot<'a> {
+    /// Raw slot bytes. A v2 row is not rewritten into v1.
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Reassemble one overflow chain. Verifies the page CRC, the chain
+    /// length, and the value CRC32. A bad chain is [`StorageError`], not an
+    /// empty value.
+    #[inline]
+    pub fn read_overflow(&self, stub: &OverflowStub) -> Result<Vec<u8>, StorageError> {
+        self.heap.read_overflow_value(stub)
+    }
+}
+
 /// A table combines a heap file, schema, and optional indexes.
 ///
 /// Mission C Phase 17: indexes used to live in a `FxHashMap<String,
@@ -171,6 +197,28 @@ fn expression_unique_error(table: &str, expression: &str) -> io::Error {
             table: table.to_string(),
             expression: expression.to_string(),
         },
+    )
+}
+
+/// A v2 row as an equivalent v1 row, for the raw-byte visitors.
+///
+/// `Err` when a chain will not reassemble: that is corruption, and the scan
+/// must fail rather than drop the row. `Ok(None)` when a value is too large
+/// for the v1 encoding's u16 offsets: that row is valid but has no v1 form.
+fn rehydrate_for_raw_visit(
+    schema: &Schema,
+    layout: &RowLayout,
+    heap: &HeapFile,
+    data: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
+    let values = crate::row::decode_row_v2(schema, layout, data, |stub| {
+        heap.read_overflow_value(stub).map_err(io::Error::from)
+    })?;
+    let mut v1 = Vec::new();
+    Ok(
+        crate::row::try_encode_row_into_with_layout(schema, layout, &values, &mut v1)
+            .ok()
+            .map(|()| v1),
     )
 }
 
@@ -1524,17 +1572,31 @@ impl Table {
         Ok(Some(decode_row(&self.schema, &data)))
     }
 
-    /// Read only the requested logical columns from one row.
-    ///
-    /// Output order exactly follows `column_indices`, including duplicates.
-    /// Inline values are decoded directly from the row body. For a v2 row,
-    /// an overflow chain is fetched and verified only when its column was
-    /// requested; an unselected spilled value is never touched.
-    pub fn get_projected(
-        &self,
-        rid: RowId,
-        column_indices: &[usize],
-    ) -> io::Result<Option<Vec<Value>>> {
+    /// Read many rows in request order: the same answers as [`Self::get`] for
+    /// each id. Each distinct disk page is read once (see
+    /// [`HeapFile::visit_many`]), and rows are decoded straight from the page
+    /// bytes. A v2 row still reassembles each overflow chain, one chain at a
+    /// time.
+    pub fn get_many(&self, rids: &[RowId], depth: usize) -> io::Result<Vec<Option<Row>>> {
+        let mut rows: Vec<Option<Row>> = std::iter::repeat_with(|| None).take(rids.len()).collect();
+        self.heap.visit_many(rids, depth, |position, data| {
+            let Some(data) = data else {
+                return Ok(());
+            };
+            rows[position] = Some(if crate::row::row_is_v2(data) {
+                crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+                    self.heap.read_overflow_value(stub).map_err(io::Error::from)
+                })?
+            } else {
+                decode_row(&self.schema, data)
+            });
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Reject a projected index the caller cannot name, before any heap I/O.
+    fn ensure_projected_column_indexes(&self, column_indices: &[usize]) -> io::Result<()> {
         for &column_index in column_indices {
             if column_index >= self.schema.columns.len() {
                 return Err(io::Error::new(
@@ -1546,10 +1608,22 @@ impl Table {
                 ));
             }
         }
+        Ok(())
+    }
 
-        let Some(data) = self.heap.get(rid)? else {
-            return Ok(None);
-        };
+    /// Decode `column_indices` from one row body.
+    ///
+    /// Duplicate indexes clone the value already decoded. A spilled column
+    /// is read from its overflow chain only when this request names it.
+    /// `get_projected` and `get_many_projected` both go through here, including
+    /// the UTF-8 check on a spilled string.
+    fn projected_values_from_body(
+        schema: &Schema,
+        layout: &RowLayout,
+        heap: &HeapFile,
+        data: &[u8],
+        column_indices: &[usize],
+    ) -> io::Result<Vec<Value>> {
         let mut values: Vec<Value> = Vec::with_capacity(column_indices.len());
         for (request_position, &column_index) in column_indices.iter().enumerate() {
             if let Some(previous_position) = column_indices[..request_position]
@@ -1560,14 +1634,10 @@ impl Table {
                 continue;
             }
 
-            let value = if let Some(stub) =
-                crate::row::raw_stub(&self.schema, &self.row_layout, &data, column_index)
+            let value = if let Some(stub) = crate::row::raw_stub(schema, layout, data, column_index)
             {
-                let bytes = self
-                    .heap
-                    .read_overflow_value(&stub)
-                    .map_err(io::Error::from)?;
-                match self.schema.columns[column_index].type_id {
+                let bytes = heap.read_overflow_value(&stub).map_err(io::Error::from)?;
+                match schema.columns[column_index].type_id {
                     TypeId::Str => Value::Str(String::from_utf8(bytes).map_err(|error| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1584,11 +1654,69 @@ impl Table {
                     }
                 }
             } else {
-                decode_column(&self.schema, &self.row_layout, &data, column_index)
+                decode_column(schema, layout, data, column_index)
             };
             values.push(value);
         }
-        Ok(Some(values))
+        Ok(values)
+    }
+
+    /// Read only the requested logical columns from one row.
+    ///
+    /// Output order exactly follows `column_indices`, including duplicates.
+    /// Inline values are decoded directly from the row body. For a v2 row,
+    /// an overflow chain is fetched and verified only when its column was
+    /// requested; an unselected spilled value is never touched.
+    pub fn get_projected(
+        &self,
+        rid: RowId,
+        column_indices: &[usize],
+    ) -> io::Result<Option<Vec<Value>>> {
+        self.ensure_projected_column_indexes(column_indices)?;
+        let Some(data) = self.heap.get(rid)? else {
+            return Ok(None);
+        };
+        Self::projected_values_from_body(
+            &self.schema,
+            &self.row_layout,
+            &self.heap,
+            &data,
+            column_indices,
+        )
+        .map(Some)
+    }
+
+    /// Read only the requested logical columns from many rows.
+    ///
+    /// Row bodies come from one [`HeapFile::visit_many`] at `depth`. Output
+    /// order matches `rids`, and a missing row is `None`. Each present body
+    /// is decoded the same way as [`Self::get_projected`], so an overflow
+    /// chain is followed only for a requested column. A chain error is
+    /// returned. An out-of-range column index is rejected before any I/O.
+    /// [`Self::get_many`] still reassembles every chain.
+    pub fn get_many_projected(
+        &self,
+        rids: &[RowId],
+        column_indices: &[usize],
+        depth: usize,
+    ) -> io::Result<Vec<Option<Vec<Value>>>> {
+        self.ensure_projected_column_indexes(column_indices)?;
+        let mut rows: Vec<Option<Vec<Value>>> =
+            std::iter::repeat_with(|| None).take(rids.len()).collect();
+        self.heap.visit_many(rids, depth, |position, data| {
+            let Some(data) = data else {
+                return Ok(());
+            };
+            rows[position] = Some(Self::projected_values_from_body(
+                &self.schema,
+                &self.row_layout,
+                &self.heap,
+                data,
+                column_indices,
+            )?);
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// Delete a row. Mission C Phase 7: if the table has indexes, we used to
@@ -2264,28 +2392,31 @@ impl Table {
         self.heap.format_version() >= crate::heap::HEAP_FORMAT_VERSION_WITH_OVERFLOW
     }
 
+    /// Every live row, fully decoded, in heap order.
+    ///
+    /// A v2 row reassembles each overflow chain. A chain that will not
+    /// reassemble is an `Err` item, the same error [`Self::get`] returns for
+    /// that row. It used to become a row of `Empty` cells, so a full scan
+    /// returned wrong values (a `sum` that skipped the row) with no error.
     pub fn scan(&self) -> impl Iterator<Item = io::Result<(RowId, Row)>> + '_ {
         self.heap.scan().map(|item| {
             let (rid, data) = item?;
-            if crate::row::row_is_v2(&data) {
-                let row =
-                    crate::row::decode_row_v2(&self.schema, &self.row_layout, &data, |stub| {
-                        self.heap.read_overflow_value(stub).map_err(io::Error::from)
-                    })
-                    // A corrupt chain during a scan degrades to Empty cells rather
-                    // than aborting the whole scan; `get` surfaces the typed error.
-                    .unwrap_or_else(|_| vec![Value::Empty; self.schema.columns.len()]);
-                Ok((rid, row))
+            let row = if crate::row::row_is_v2(&data) {
+                self.decode_spilled_row(&data)?
             } else {
-                Ok((
-                    rid,
-                    crate::row::decode_inline_row_with_layout(
-                        &self.schema,
-                        &self.row_layout,
-                        &data,
-                    ),
-                ))
-            }
+                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, &data)
+            };
+            Ok((rid, row))
+        })
+    }
+
+    /// Decode a v2 row, reassembling every overflow chain. A chain that will
+    /// not reassemble is the error. Kept out of line so the scan's per-row
+    /// closure stays as small as the inline-row path needs.
+    #[inline(never)]
+    fn decode_spilled_row(&self, data: &[u8]) -> io::Result<Row> {
+        crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+            self.heap.read_overflow_value(stub).map_err(io::Error::from)
         })
     }
 
@@ -2295,8 +2426,13 @@ impl Table {
     /// fetched from the overflow chains — so every downstream consumer
     /// (`decode_row`, `decode_column`, compiled predicates) sees a v1 layout
     /// and needs no v2 awareness. Only the rare v2 rows pay the reassembly;
-    /// v1 rows stay on the mmap zero-copy path. A row whose chain is corrupt
-    /// is skipped (its typed error surfaces via `get`).
+    /// v1 rows stay on the mmap zero-copy path.
+    ///
+    /// A row whose chain will not reassemble fails the scan with that chain's
+    /// error, after the walk finishes; it used to be skipped silently. A row
+    /// holding a value too large for the v1 encoding (>= 64KB) is still
+    /// skipped: the executor routes overflow tables to the decoded paths, so
+    /// the raw visitors never see one there.
     pub fn for_each_row_raw<F>(&self, mut f: F) -> io::Result<()>
     where
         F: FnMut(RowId, &[u8]),
@@ -2304,17 +2440,25 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         let heap = &self.heap;
+        let mut chain_error: Option<io::Error> = None;
         heap.for_each_row(|rid, data| {
             if crate::row::row_is_v2(data) {
-                if let Ok(v1) = crate::row::rehydrate_v2_to_v1(schema, layout, data, |stub| {
-                    heap.read_overflow_value(stub).map_err(io::Error::from)
-                }) {
-                    f(rid, &v1);
+                if chain_error.is_some() {
+                    return;
+                }
+                match rehydrate_for_raw_visit(schema, layout, heap, data) {
+                    Ok(Some(v1)) => f(rid, &v1),
+                    Ok(None) => {}
+                    Err(error) => chain_error = Some(error),
                 }
             } else {
                 f(rid, data);
             }
-        })
+        })?;
+        match chain_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Zero-copy scan with early termination. The callback returns
@@ -2328,18 +2472,41 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         let heap = &self.heap;
+        let mut chain_error: Option<io::Error> = None;
         heap.try_for_each_row(|rid, data| {
             if crate::row::row_is_v2(data) {
-                match crate::row::rehydrate_v2_to_v1(schema, layout, data, |stub| {
-                    heap.read_overflow_value(stub).map_err(io::Error::from)
-                }) {
-                    Ok(v1) => f(rid, &v1),
-                    Err(_) => ControlFlow::Continue(()),
+                match rehydrate_for_raw_visit(schema, layout, heap, data) {
+                    Ok(Some(v1)) => f(rid, &v1),
+                    Ok(None) => ControlFlow::Continue(()),
+                    Err(error) => {
+                        chain_error = Some(error);
+                        ControlFlow::Break(())
+                    }
                 }
             } else {
                 f(rid, data)
             }
-        })
+        })?;
+        match chain_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Walk every live slot's raw on-disk bytes, with early termination.
+    ///
+    /// Unlike [`Self::try_for_each_row_raw`], this does not rehydrate a v2 row
+    /// and does not skip one. v2 bytes stay v2. A spilled column is an
+    /// [`OverflowStub`] inside those bytes ([`crate::row::raw_stub`]); the
+    /// caller fetches it with [`OnDiskSlot::read_overflow`], which borrows the
+    /// heap for the duration of the callback. Fixed columns and inline var
+    /// columns have no stub.
+    pub fn try_for_each_on_disk_row<F>(&self, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(RowId, OnDiskSlot<'_>) -> std::ops::ControlFlow<()>,
+    {
+        let heap = &self.heap;
+        heap.try_for_each_row(|rid, data| f(rid, OnDiskSlot { bytes: data, heap }))
     }
 
     /// Point lookup through the index on `col_name`.
@@ -2540,6 +2707,36 @@ mod projected_tests {
     }
 
     #[test]
+    fn try_for_each_on_disk_row_keeps_spilled_stubs() {
+        let (_dir, table, rid, row) = projected_table();
+        let Value::Bytes(payload) = &row[2] else {
+            panic!("payload column is bytes");
+        };
+        let schema = table.schema().clone();
+        let layout = RowLayout::new(&schema);
+        let mut saw = false;
+        table
+            .try_for_each_on_disk_row(|got, slot| {
+                if got == rid {
+                    saw = true;
+                    let bytes = slot.bytes();
+                    assert!(crate::row::row_is_v2(bytes));
+                    assert!(
+                        bytes.len() < payload.len(),
+                        "v2 slot must stay a stub, not a rehydrated row"
+                    );
+                    let stub =
+                        crate::row::raw_stub(&schema, &layout, bytes, 2).expect("payload stub");
+                    let fetched = slot.read_overflow(&stub).expect("chain");
+                    assert_eq!(fetched, *payload);
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(saw, "the spilled row must be visited, not skipped");
+    }
+
+    #[test]
     fn projected_read_ignores_unselected_corrupt_spill() {
         let (_dir, mut table, rid, row) = projected_table();
         let raw = table.heap.get(rid).expect("read row").expect("raw row");
@@ -2560,6 +2757,106 @@ mod projected_tests {
             .get_projected(rid, &[1])
             .expect_err("selected corrupt chain must fail");
         assert!(error.to_string().contains("overflow value length"));
+    }
+
+    fn inline_projected_row(id: i64, payload: &[u8]) -> Vec<Value> {
+        let json = crate::pj1::parse_json_text(r#"{"ok":true}"#).expect("valid JSON");
+        vec![
+            Value::Int(id),
+            Value::Json(json.into_boxed_slice()),
+            Value::Bytes(payload.to_vec()),
+        ]
+    }
+
+    #[test]
+    fn get_many_projected_keeps_order_and_skips_unselected_spills() {
+        let (_dir, mut table, spilled_rid, spilled_row) = projected_table();
+        let short_row = inline_projected_row(3, b"ok");
+        let other_row = inline_projected_row(9, b"zz");
+        let short_rid = table.insert(&short_row).expect("short row");
+        let other_rid = table.insert(&other_row).expect("other row");
+        let missing = RowId {
+            page_id: u32::MAX,
+            slot_index: u16::MAX,
+        };
+        let short_raw = table
+            .heap
+            .get(short_rid)
+            .expect("short row bytes")
+            .expect("short row present");
+        assert!(
+            crate::row::raw_stub(&table.schema, table.row_layout(), &short_raw, 2).is_none(),
+            "the short payload must stay inline"
+        );
+
+        let rids = [other_rid, spilled_rid, missing, short_rid];
+        let ids = table
+            .get_many_projected(&rids, &[0], 16)
+            .expect("id projection");
+        assert_eq!(
+            ids,
+            vec![
+                Some(vec![other_row[0].clone()]),
+                Some(vec![spilled_row[0].clone()]),
+                None,
+                Some(vec![short_row[0].clone()]),
+            ]
+        );
+
+        let payloads = table
+            .get_many_projected(&[spilled_rid, short_rid], &[2], 16)
+            .expect("payload projection");
+        assert_eq!(
+            payloads,
+            vec![
+                Some(vec![spilled_row[2].clone()]),
+                Some(vec![short_row[2].clone()]),
+            ]
+        );
+
+        let duplicate_columns = [2, 0, 1, 2];
+        assert_eq!(
+            table
+                .get_many_projected(&[spilled_rid, missing, short_rid], &duplicate_columns, 16)
+                .expect("duplicate columns"),
+            vec![
+                table
+                    .get_projected(spilled_rid, &duplicate_columns)
+                    .expect("projected spilled"),
+                None,
+                table
+                    .get_projected(short_rid, &duplicate_columns)
+                    .expect("projected short"),
+            ]
+        );
+        assert!(table.get_many_projected(&[missing], &[3], 16).is_err());
+
+        let raw = table
+            .heap
+            .get(spilled_rid)
+            .expect("read row")
+            .expect("raw row");
+        let payload_stub =
+            crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 2).expect("payload stub");
+        table
+            .heap
+            .write_overflow_page(payload_stub.first_page, OVERFLOW_CHAIN_END, b"corrupt", 0)
+            .expect("corrupt unselected chain");
+
+        assert_eq!(
+            table
+                .get_many_projected(&rids, &[0], 16)
+                .expect("unselected corruption must be unread"),
+            ids
+        );
+        let error = table
+            .get_many_projected(&[short_rid, spilled_rid], &[2], 16)
+            .expect_err("selected corrupt chain must fail the batch");
+        assert!(error.to_string().contains("overflow value length"));
+        assert!(
+            table.get_many(&[spilled_rid], 16).is_err(),
+            "full-row get_many still reassembles every chain"
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::disk::DiskManager;
+use crate::disk::{read_pages_verified, DiskManager};
 use crate::error::StorageError;
 use crate::page::{
     iter_page_slots, verify_page_layout_bytes, Page, PageType, UpdateFit, MAX_ROW_DATA_SIZE,
@@ -230,6 +230,113 @@ impl DirtyPageBudget {
                 Err(actual) => charged = actual,
             }
         }
+    }
+}
+
+/// A disk read slower than this came from the device rather than the OS page
+/// cache. [`HeapFile::visit_many`] then reads the rest of its batch with
+/// reader threads.
+///
+/// A cached 4 KiB read takes about a microsecond; a device read takes tens of
+/// microseconds on fast NVMe and far longer on network storage. A cached read
+/// that is slow only because the thread was descheduled sends the batch down
+/// the threaded path, which is still correct, just slower for that batch.
+pub const COLD_PAGE_READ: std::time::Duration = std::time::Duration::from_micros(10);
+
+/// The fewest disk pages a [`HeapFile::visit_many`] batch must need before it
+/// may use reader threads at all. Below this, the batch is read serially.
+pub const MIN_PARALLEL_PAGES: usize = 8;
+
+/// The disk-bound rows of one [`HeapFile::visit_many`] batch, grouped by page.
+///
+/// `pages` keeps each distinct page id once, in first-request order. The rows
+/// on `pages[g]` form a linked list through `requests`, starting at
+/// `first[g]`.
+#[derive(Default)]
+struct DiskPageGroups {
+    group_of: FxHashMap<u32, usize>,
+    pages: Vec<u32>,
+    first: Vec<usize>,
+    requests: Vec<DiskRequest>,
+}
+
+struct DiskRequest {
+    position: usize,
+    slot: u16,
+    next: usize,
+}
+
+impl DiskPageGroups {
+    const END: usize = usize::MAX;
+
+    fn push(&mut self, rid: RowId, position: usize) {
+        let group = *self.group_of.entry(rid.page_id).or_insert_with(|| {
+            self.pages.push(rid.page_id);
+            self.first.push(Self::END);
+            self.pages.len() - 1
+        });
+        self.requests.push(DiskRequest {
+            position,
+            slot: rid.slot_index,
+            next: self.first[group],
+        });
+        self.first[group] = self.requests.len() - 1;
+    }
+
+    /// Hand every requested row on `page` (already CRC-checked) to `f`. The
+    /// slot read matches `HeapFile::get`'s disk branch: the count check, the
+    /// bounded slot read, then the row-header check.
+    fn visit_page<F>(&self, group: usize, page: &[u8], f: &mut F) -> io::Result<()>
+    where
+        F: FnMut(usize, Option<&[u8]>) -> io::Result<()>,
+    {
+        let slot_count = crate::page::slot_count_from_page(page);
+        let mut next = self.first[group];
+        while next != Self::END {
+            let request = &self.requests[next];
+            let row = if request.slot >= slot_count {
+                None
+            } else {
+                crate::page::slot_bytes_from_page(page, request.slot)
+            };
+            if let Some(row) = row {
+                validate_row_format(row)?;
+            }
+            f(request.position, row)?;
+            next = request.next;
+        }
+        Ok(())
+    }
+}
+
+/// Test hooks for [`HeapFile::visit_many`]'s read strategy.
+///
+/// Built only for this crate's tests and the `testing` feature. Everywhere
+/// else `page_reads_look_cold` is a constant `false` the optimizer removes.
+pub mod testing {
+    #[cfg(any(test, feature = "testing"))]
+    thread_local! {
+        static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make every disk read on this thread count as a device read, so a batch
+    /// of [`super::MIN_PARALLEL_PAGES`] or more disk pages goes to the reader
+    /// threads after its first page. Results must not change.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn treat_page_reads_as_cold(cold: bool) {
+        COLD.with(|flag| flag.set(cold));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(crate) fn page_reads_look_cold() -> bool {
+        COLD.with(std::cell::Cell::get)
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    pub(crate) fn page_reads_look_cold() -> bool {
+        false
     }
 }
 
@@ -1112,7 +1219,8 @@ impl HeapFile {
             }
             let buf = self.disk.read_page(pid).map_err(StorageError::Io)?;
             // Verify the page CRC so on-disk bit-rot in a chain page is caught.
-            Page::from_bytes_verified(&buf)?;
+            // The chunk is taken from `buf`, so the check must not copy a Page.
+            Page::verify_bytes(&buf)?;
             if buf[4] != PageType::Overflow as u8 {
                 return Err(StorageError::OverflowCorrupt(format!(
                     "overflow chain page {pid} is not an Overflow page"
@@ -1625,18 +1733,129 @@ impl HeapFile {
         let buf = self.disk.read_page(rid.page_id)?;
         // The disk point-lookup path consults the CRC (validate-if-present)
         // rather than trusting the bytes, so a corrupt page is refused
-        // instead of yielding garbage or panicking.
-        let page = Page::from_bytes_verified(&buf)?;
+        // instead of yielding garbage or panicking. The row is copied out of
+        // `buf`, so the check must not build a Page.
+        Page::verify_bytes(&buf)?;
         // The CRC only covers pages this build (or a recent one) wrote. A
         // legacy page has none, so the row header is the last thing standing
         // between rotted bytes and a decoder that trusts the version.
-        match page.get(rid.slot_index) {
+        // `slot_bytes_from_page` does not check the slot count itself.
+        if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
+            return Ok(None);
+        }
+        match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
             Some(row) => {
                 validate_row_format(row)?;
                 Ok(Some(row.to_vec()))
             }
             None => Ok(None),
         }
+    }
+
+    /// Read many rows, preserving order and duplicate ids.
+    ///
+    /// The answer for each id is what [`Self::get`] returns for it. See
+    /// [`Self::visit_many`] for how pages are read; this copies each row out.
+    /// Overflow chains are not followed here. The caller decodes them, as
+    /// [`crate::table::Table::get`] does.
+    pub fn get_many(&self, rids: &[RowId], depth: usize) -> io::Result<Vec<Option<Vec<u8>>>> {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; rids.len()];
+        self.visit_many(rids, depth, |position, row| {
+            out[position] = row.map(<[u8]>::to_vec);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Call `f(position, row)` once for every entry of `rids`, where
+    /// `position` indexes `rids` and `row` is what [`Self::get`] returns for
+    /// that id, borrowed instead of copied. Calls are not in request order.
+    /// The first error, from a read or from `f`, stops the visit and is
+    /// returned.
+    ///
+    /// A row on the hot page, in the dirty buffer, or inside the persistent
+    /// mmap is read in place, exactly as [`Self::get`] reads it. Every other
+    /// row needs its page from disk. Each distinct page is read once and
+    /// checked with [`Page::verify_bytes`], however many requested rows it
+    /// holds.
+    ///
+    /// Disk pages are read one at a time into a single reused buffer, so a
+    /// batch the OS already caches costs one positioned read per page and no
+    /// per-page allocation or thread. Only when one of those reads takes longer
+    /// than [`COLD_PAGE_READ`] (the page came from the device, not from memory)
+    /// does the rest of the batch go to [`read_pages_verified`] at `depth`, and
+    /// only when the batch needs at least [`MIN_PARALLEL_PAGES`] disk pages.
+    /// Overflow chains are not followed here.
+    pub fn visit_many<F>(&self, rids: &[RowId], depth: usize, mut f: F) -> io::Result<()>
+    where
+        F: FnMut(usize, Option<&[u8]>) -> io::Result<()>,
+    {
+        let mut disk = DiskPageGroups::default();
+        for (position, &rid) in rids.iter().enumerate() {
+            // Same precedence as `get`: hot page, dirty buffer, mmap, disk.
+            if let Some(hot) = &self.hot_page {
+                if hot.page_id == rid.page_id {
+                    f(position, hot.page.get(rid.slot_index))?;
+                    continue;
+                }
+            }
+            if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
+                f(position, page.get(rid.slot_index))?;
+                continue;
+            }
+            if let Some(page_bytes) = self.mapped_page(rid.page_id) {
+                // `get`'s mmap branch: count check, bounded slot read, no CRC.
+                let row = if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                    None
+                } else {
+                    crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
+                };
+                f(position, row)?;
+                continue;
+            }
+            if rid.page_id >= self.disk.num_pages() {
+                f(position, None)?;
+                continue;
+            }
+            disk.push(rid, position);
+        }
+        if disk.pages.is_empty() {
+            return Ok(());
+        }
+
+        let may_go_parallel = depth > 1 && disk.pages.len() >= MIN_PARALLEL_PAGES;
+        for group in 0..disk.pages.len() {
+            let started = may_go_parallel.then(std::time::Instant::now);
+            let page = self.disk.read_page(disk.pages[group])?;
+            let cold = started.is_some_and(|started| started.elapsed() > COLD_PAGE_READ)
+                || (may_go_parallel && testing::page_reads_look_cold());
+            Page::verify_bytes(&page)?;
+            disk.visit_page(group, &page, &mut f)?;
+            if cold {
+                // The device is serving this batch. Read the rest together.
+                let rest = group + 1;
+                let fetched = read_pages_verified(&self.disk, &disk.pages[rest..], depth)?;
+                for (offset, page) in fetched.iter().enumerate() {
+                    disk.visit_page(rest + offset, page, &mut f)?;
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The persistent mmap's view of `page_id`, if the mmap covers it.
+    #[inline]
+    fn mapped_page(&self, page_id: u32) -> Option<&[u8]> {
+        let (ptr, len) = self.mmap_ptr?;
+        let offset = page_id as usize * PAGE_SIZE;
+        if offset + PAGE_SIZE > len {
+            return None;
+        }
+        // SAFETY: same as `get`'s mmap branch. `ptr` points to a valid
+        // read-only mmap of `len` bytes, the range was checked above, and no
+        // writer can change the mapped region while `&self` is borrowed.
+        Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) })
     }
 
     /// Delete a row by marking its slot as deleted.
@@ -2062,13 +2281,15 @@ impl HeapFile {
     /// (same as before — the returned type was already an owned flat_map),
     /// so copying the hot page bytes into the result costs nothing extra.
     ///
-    /// Fail-closed (scan-corruption fix): every page read off the disk goes
-    /// through [`Page::from_bytes_verified`], the same gate `ensure_hot`
-    /// applies to point reads. A page that cannot be read or fails
-    /// verification surfaces as an `Err` item; it used to be silently
-    /// mapped to zero rows, which turned mid-life corruption or an EIO into
-    /// a plausible-but-partial result for index rebuilds, vacuum snapshots,
-    /// and full-table queries. See `tests/scan_corruption.rs`.
+    /// Fail-closed (scan-corruption fix): every clean page read off the disk
+    /// is checked with [`Page::verify_bytes`] (the gate inside
+    /// [`Page::from_bytes_verified`], which `ensure_hot` applies to point
+    /// reads) and walked with [`iter_page_slots`], without copying the page.
+    /// A page that cannot be read or fails verification surfaces as an `Err`
+    /// item; it used to be silently mapped to zero rows, which turned
+    /// mid-life corruption or an EIO into a plausible-but-partial result for
+    /// index rebuilds, vacuum snapshots, and full-table queries. See
+    /// `tests/scan_corruption.rs`.
     /// Whether the heap holds at least one live row. Fail-closed: an
     /// unreadable or unverifiable first page is an error, not "empty" —
     /// callers gate DDL decisions on this answer.
@@ -2114,23 +2335,21 @@ impl HeapFile {
                         ))
                     })
                     .collect(),
-                _ => match self
-                    .disk
-                    .read_page(page_id)
-                    .and_then(|buf| Page::from_bytes_verified(&buf).map_err(io::Error::from))
-                {
-                    Ok(page) => page
-                        .iter()
-                        .map(|(slot, data)| {
-                            Ok((
-                                RowId {
-                                    page_id,
-                                    slot_index: slot,
-                                },
-                                data.to_vec(),
-                            ))
-                        })
-                        .collect(),
+                _ => match self.disk.read_page(page_id) {
+                    Ok(buf) => match Page::verify_bytes(&buf).map_err(io::Error::from) {
+                        Ok(()) => iter_page_slots(&buf)
+                            .map(|(slot, data)| {
+                                Ok((
+                                    RowId {
+                                        page_id,
+                                        slot_index: slot,
+                                    },
+                                    data.to_vec(),
+                                ))
+                            })
+                            .collect(),
+                        Err(e) => vec![Err(e)],
+                    },
                     Err(e) => vec![Err(e)],
                 },
             };
@@ -2153,8 +2372,10 @@ impl HeapFile {
     /// was a syscall pair we paid on every read query.
     ///
     /// Fail-closed (scan-corruption fix): the per-page-read fallback
-    /// propagates read errors and verifies pages via
-    /// [`Page::from_bytes_verified`] instead of silently skipping a page it
+    /// propagates read errors, checks each page with [`Page::verify_bytes`]
+    /// (the gate inside [`Page::from_bytes_verified`], which `ensure_hot`
+    /// applies to point reads), and walks it with [`iter_page_slots`]
+    /// without copying the page, instead of silently skipping a page it
     /// cannot read (see `tests/scan_corruption.rs`). The mmap paths carry a
     /// different, deliberate contract: every page was verified by
     /// `HeapFile::open`, an I/O error on a mapped page raises SIGBUS (loud,
@@ -2365,8 +2586,8 @@ impl HeapFile {
                 // Fail closed, matching `ensure_hot`: a page that cannot be
                 // read or fails verification is an error, never a skip.
                 let buf = self.disk.read_page(page_id)?;
-                let page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
-                for (slot, data) in page.iter() {
+                Page::verify_bytes(&buf).map_err(io::Error::from)?;
+                for (slot, data) in iter_page_slots(&buf) {
                     if let ControlFlow::Break(()) = f(
                         RowId {
                             page_id,
@@ -2385,7 +2606,10 @@ impl HeapFile {
     /// Zero-copy scan: calls `f` for every live row without allocating a
     /// `Vec<u8>` per row. Uses the persistent mmap activated by
     /// `enable_mmap()` when available, otherwise falls back to a per-call
-    /// mmap or page-by-page read.
+    /// mmap or page-by-page read. The page-by-page fallback checks each
+    /// page with [`Page::verify_bytes`] and walks it with
+    /// [`iter_page_slots`], without copying the page. A read or
+    /// verification error is returned, never skipped.
     ///
     /// Mission D6: same persistent-mmap fix as `try_for_each_row`.
     ///
@@ -2561,8 +2785,8 @@ impl HeapFile {
                 // Fail closed, matching `ensure_hot`: a page that cannot
                 // be read or fails verification is an error, never a skip.
                 let buf = self.disk.read_page(page_id)?;
-                let page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
-                for (slot, data) in page.iter() {
+                Page::verify_bytes(&buf).map_err(io::Error::from)?;
+                for (slot, data) in iter_page_slots(&buf) {
                     f(
                         RowId {
                             page_id,
@@ -2847,6 +3071,202 @@ mod tests {
         let path = std::env::temp_dir().join(format!("powdb_heap_{name}_{}", std::process::id()));
         let heap = HeapFile::create(&path).unwrap();
         (heap, path)
+    }
+
+    #[test]
+    fn get_many_matches_point_reads_for_order_duplicates_and_holes() {
+        let (mut heap, path) = temp_heap("get_many_match");
+        let schema = user_schema();
+        let mut rids = Vec::new();
+        for i in 0..40 {
+            let row = encode_row(&schema, &[Value::Str(format!("{:080}", i)), Value::Int(i)]);
+            rids.push(heap.insert(&row).unwrap());
+        }
+        heap.delete(rids[2]).unwrap();
+        let query = vec![rids[7], rids[2], rids[7], rids[0], rids[39]];
+        for depth in [1_usize, 16] {
+            let many = heap.get_many(&query, depth).unwrap();
+            assert_eq!(many.len(), query.len());
+            for (rid, got) in query.iter().zip(many) {
+                assert_eq!(got, heap.get(*rid).unwrap());
+            }
+        }
+        assert!(heap.get_many(&[], 16).unwrap().is_empty());
+        drop(heap);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Cold `get_many` matches `get` across more than one data page,
+    /// including a deleted slot and a slot index past the directory.
+    #[test]
+    fn get_many_matches_get_on_a_cold_multipage_heap() {
+        let (mut heap, path) = temp_heap("get_many_multipage");
+        let schema = user_schema();
+        let mut rids = Vec::new();
+        let mut i = 0i64;
+        while heap.num_pages() < 3 {
+            let row = encode_row(
+                &schema,
+                &[Value::Str(format!("user_{i:04}")), Value::Int(i)],
+            );
+            rids.push(heap.insert(&row).unwrap());
+            i += 1;
+            assert!(i < 10_000, "rows never spanned a second data page");
+        }
+        assert!(rids.len() > 2, "a data page holds more than one row");
+        let deleted = rids[1];
+        heap.delete(deleted).unwrap();
+        let live_early = rids[0];
+        let live_late = *rids.last().unwrap();
+        assert_ne!(
+            live_early.page_id, live_late.page_id,
+            "the heap must cover two data pages"
+        );
+        let oversized = RowId {
+            page_id: live_late.page_id,
+            slot_index: u16::MAX,
+        };
+        heap.flush_all_dirty().unwrap();
+        drop(heap);
+
+        let heap = HeapFile::open(&path).unwrap();
+        assert!(heap.num_pages() >= 3);
+        let query = vec![live_late, deleted, live_early, oversized, live_late];
+        for depth in [1_usize, 16] {
+            let many = heap.get_many(&query, depth).unwrap();
+            assert_eq!(many.len(), query.len());
+            for (rid, got) in query.iter().zip(many) {
+                assert_eq!(
+                    got,
+                    heap.get(*rid).unwrap(),
+                    "mismatch at {rid:?} depth {depth}"
+                );
+            }
+        }
+        assert!(heap.get(deleted).unwrap().is_none());
+        assert!(heap.get(oversized).unwrap().is_none());
+        assert!(heap.get(live_early).unwrap().is_some());
+        assert!(heap.get(live_late).unwrap().is_some());
+        drop(heap);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A flushed heap spanning `pages` data pages, reopened so every row is
+    /// on disk. Returns the rids in insert order; `rids[3]` is deleted.
+    fn flushed_multipage_heap(
+        name: &str,
+        pages: u32,
+    ) -> (HeapFile, std::path::PathBuf, Vec<RowId>) {
+        let (mut heap, path) = temp_heap(name);
+        let schema = user_schema();
+        let mut rids = Vec::new();
+        let mut i = 0i64;
+        while heap.num_pages() < pages {
+            let row = encode_row(
+                &schema,
+                &[Value::Str(format!("user_{i:04}_{:060}", i)), Value::Int(i)],
+            );
+            rids.push(heap.insert(&row).unwrap());
+            i += 1;
+            assert!(i < 100_000, "rows never filled {pages} pages");
+        }
+        heap.delete(rids[3]).unwrap();
+        heap.flush_all_dirty().unwrap();
+        drop(heap);
+        (HeapFile::open(&path).unwrap(), path, rids)
+    }
+
+    /// Every disk page out of order, plus duplicates, a deleted row, a slot
+    /// past the directory and a page past the end of the file.
+    fn wide_query(heap: &HeapFile, rids: &[RowId]) -> Vec<RowId> {
+        let mut query: Vec<RowId> = rids.iter().rev().step_by(3).copied().collect();
+        query.extend([rids[3], rids[0], rids[0]]);
+        query.push(RowId {
+            page_id: rids[5].page_id,
+            slot_index: u16::MAX,
+        });
+        query.push(RowId {
+            page_id: u32::MAX - 1,
+            slot_index: 0,
+        });
+        let disk_pages: std::collections::BTreeSet<u32> = query
+            .iter()
+            .filter(|rid| rid.page_id < heap.num_pages())
+            .map(|rid| rid.page_id)
+            .collect();
+        assert!(
+            disk_pages.len() >= MIN_PARALLEL_PAGES,
+            "the batch must be wide enough for reader threads, got {} pages",
+            disk_pages.len()
+        );
+        query
+    }
+
+    /// The serial read (pages the OS caches), the cold read (the rest of the
+    /// batch on reader threads) and the mmap all give `get`'s answers.
+    #[test]
+    fn get_many_matches_get_when_serial_cold_or_mapped() {
+        let (mut heap, path, rids) = flushed_multipage_heap("get_many_paths", 12);
+        let query = wide_query(&heap, &rids);
+        let expected: Vec<_> = query.iter().map(|rid| heap.get(*rid).unwrap()).collect();
+        assert!(expected.iter().any(Option::is_none) && expected.iter().any(Option::is_some));
+        for cold in [false, true] {
+            testing::treat_page_reads_as_cold(cold);
+            for depth in [1, 4, 16] {
+                let got = heap.get_many(&query, depth);
+                testing::treat_page_reads_as_cold(false);
+                assert_eq!(got.unwrap(), expected, "cold {cold} depth {depth}");
+                testing::treat_page_reads_as_cold(cold);
+            }
+        }
+        testing::treat_page_reads_as_cold(false);
+        heap.enable_mmap();
+        assert!(heap.mapped_page(rids[0].page_id).is_some());
+        assert_eq!(heap.get_many(&query, 16).unwrap(), expected, "mapped");
+        let mut visits = vec![0_u32; query.len()];
+        heap.visit_many(&query, 16, |position, _| {
+            visits[position] += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(visits.iter().all(|&n| n == 1), "one call per request");
+        drop(heap);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A page that fails its CRC fails the batch whether it is read on the
+    /// calling thread or by a reader thread, and an error from the visitor
+    /// stops the visit.
+    #[test]
+    fn get_many_refuses_a_corrupt_page_serial_or_cold() {
+        let (mut heap, path, rids) = flushed_multipage_heap("get_many_corrupt", 12);
+        let query = wide_query(&heap, &rids);
+        // The batch reads `query[0]`'s page first. Corrupt a later one so the
+        // cold path meets it on a reader thread.
+        let victim = rids[1].page_id;
+        assert_ne!(victim, query[0].page_id);
+        let mut bytes = heap.disk.read_page(victim).unwrap();
+        bytes[200] ^= 0x40;
+        heap.disk.write_page(victim, &bytes).unwrap();
+        for cold in [false, true] {
+            testing::treat_page_reads_as_cold(cold);
+            let got = heap.get_many(&query, 16);
+            testing::treat_page_reads_as_cold(false);
+            let error = got.expect_err("a corrupt page must fail the batch");
+            assert!(error.to_string().contains("CRC32"), "cold {cold}: {error}");
+        }
+        let last = *rids.last().unwrap();
+        assert_ne!(last.page_id, victim);
+        let mut calls = 0;
+        let error = heap
+            .visit_many(&[last, last], 1, |_, _| {
+                calls += 1;
+                Err(io::Error::other("stop"))
+            })
+            .expect_err("the visitor's error is returned");
+        assert_eq!((calls, error.to_string().as_str()), (1, "stop"));
+        drop(heap);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

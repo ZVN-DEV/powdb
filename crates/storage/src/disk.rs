@@ -1,4 +1,4 @@
-use crate::page::PAGE_SIZE;
+use crate::page::{Page, PAGE_SIZE};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -196,6 +196,19 @@ impl DiskManager {
         Ok(buf)
     }
 
+    /// Read `pages.len()` contiguous pages starting at `start_id` in one
+    /// positioned read.
+    ///
+    /// The offset is `start_id * PAGE_SIZE`, the same formula as
+    /// [`Self::read_page`]. The slots are contiguous `[u8; PAGE_SIZE]` values,
+    /// so the read is one `pages.len() * PAGE_SIZE` byte buffer which is
+    /// already split into pages. A short read is `UnexpectedEof`, from the
+    /// same helper `read_page` uses.
+    fn read_contiguous_into(&self, start_id: u32, pages: &mut [[u8; PAGE_SIZE]]) -> io::Result<()> {
+        let offset = start_id as u64 * PAGE_SIZE as u64;
+        read_exact_at(&self.file, pages.as_flattened_mut(), offset)
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         if self.read_only {
             // Nothing was written, so there is nothing to sync. Returning Ok
@@ -225,6 +238,179 @@ impl DiskManager {
     }
 }
 
+/// Read and verify every requested page, preserving request order and duplicates.
+///
+/// `depth` must be nonzero. Depth one is a serial loop; higher depths split
+/// the request into at most `depth` slices, read by the calling thread plus up
+/// to `depth - 1` scoped threads sharing the positioned-I/O disk handle. If the
+/// OS refuses a thread, the calling thread reads the slices nobody took. Each
+/// thread groups its slice into maximal runs of ids where each id is exactly
+/// one greater than the previous. A longer run is one positioned read of
+/// `run_len * PAGE_SIZE` bytes; a single page stays [`DiskManager::read_page`].
+/// A gap, a duplicate, or a decreasing id is not coalesced. This is opt-in and
+/// does not change [`DiskManager::read_page`] or heap point reads. Checksums
+/// follow [`Page::verify_bytes`]'s validate-if-present policy: the check does
+/// not copy the page. Any read, verification, or worker error fails the whole
+/// batch. No partial output is returned. Callers must keep the underlying file
+/// quiescent if they need the batch to represent one consistent snapshot.
+pub fn read_pages_verified(
+    disk: &DiskManager,
+    page_ids: &[u32],
+    depth: usize,
+) -> io::Result<Vec<[u8; PAGE_SIZE]>> {
+    read_pages_in_chunks(page_ids, depth, &|ids, output| {
+        verify_contiguous_runs(disk, ids, output)
+    })
+}
+
+// The reader seam lets tests count actual calls, including repeated ids, without
+// adding counters or branches to DiskManager's one-page path. It stays one call
+// per id. Coalescing lives in `verify_contiguous_runs`, not here.
+#[cfg(test)]
+fn read_pages_with(
+    page_ids: &[u32],
+    depth: usize,
+    read: &(impl Fn(u32) -> io::Result<[u8; PAGE_SIZE]> + Sync),
+) -> io::Result<Vec<[u8; PAGE_SIZE]>> {
+    read_pages_in_chunks(page_ids, depth, &|ids, output| {
+        for (&page_id, slot) in ids.iter().zip(output) {
+            *slot = read(page_id)?;
+        }
+        Ok(())
+    })
+}
+
+fn read_pages_in_chunks(
+    page_ids: &[u32],
+    depth: usize,
+    fill: &(impl Fn(&[u32], &mut [[u8; PAGE_SIZE]]) -> io::Result<()> + Sync),
+) -> io::Result<Vec<[u8; PAGE_SIZE]>> {
+    if depth == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "page read depth must be nonzero",
+        ));
+    }
+    if page_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pages = vec![[0; PAGE_SIZE]; page_ids.len()];
+    if depth == 1 {
+        fill(page_ids, &mut pages)?;
+        return Ok(pages);
+    }
+    let chunk_size = page_ids.len().div_ceil(depth.min(page_ids.len()));
+    // Chunks sit in a shared queue rather than being handed to a thread at
+    // spawn time. `Scope::spawn` panics when the OS refuses a thread, and the
+    // release profile aborts on panic, so a refused spawn would kill the
+    // process in the middle of a read query. Here a refused spawn only stops
+    // spawning: the calling thread drains every chunk no worker took.
+    let mut queue: Vec<(&[u32], &mut [[u8; PAGE_SIZE]])> = page_ids
+        .chunks(chunk_size)
+        .zip(pages.chunks_mut(chunk_size))
+        .collect();
+    queue.reverse();
+    let workers = queue.len() - 1;
+    let queue = std::sync::Mutex::new(queue);
+    let drain = || -> io::Result<()> {
+        loop {
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Some((ids, output)) = next else {
+                return Ok(());
+            };
+            if let Err(error) = fill(ids, output) {
+                // The batch has failed. Leave nothing for the others to read.
+                queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return Err(error);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut joins = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            match spawn_page_reader(scope, drain) {
+                Ok(join) => joins.push(join),
+                Err(_) => break,
+            }
+        }
+        let mut result = drain();
+        // Join every worker even on error so no unjoined panic escapes scope.
+        for join in joins {
+            let worker = join
+                .join()
+                .map_err(|_| io::Error::other("page reader thread panicked"))
+                .and_then(|result| result);
+            if result.is_ok() {
+                result = worker;
+            }
+        }
+        result
+    })?;
+    Ok(pages)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: make [`spawn_page_reader`] report the OS refusing a thread.
+    static REFUSE_PAGE_READER_SPAWNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Start one batch reader thread. An `Err` means the OS refused the thread.
+fn spawn_page_reader<'scope, F>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: F,
+) -> io::Result<std::thread::ScopedJoinHandle<'scope, io::Result<()>>>
+where
+    F: FnOnce() -> io::Result<()> + Send + 'scope,
+{
+    #[cfg(test)]
+    if REFUSE_PAGE_READER_SPAWNS.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "injected thread spawn refusal",
+        ));
+    }
+    std::thread::Builder::new()
+        .name("powdb-page-read".into())
+        .spawn_scoped(scope, work)
+}
+
+// Maximal runs: each id is exactly one greater than the previous. A gap, a
+// duplicate, or a decrease starts a new run. `checked_add` refuses a wrap
+// from `u32::MAX` to 0, which is not contiguous on disk.
+fn verify_contiguous_runs(
+    disk: &DiskManager,
+    ids: &[u32],
+    output: &mut [[u8; PAGE_SIZE]],
+) -> io::Result<()> {
+    debug_assert_eq!(ids.len(), output.len());
+    let mut filled = 0;
+    for run in ids.chunk_by(|prev, next| prev.checked_add(1) == Some(*next)) {
+        debug_assert!(!run.is_empty());
+        let start_id = run[0];
+        let slots = &mut output[filled..filled + run.len()];
+        filled += run.len();
+        if run.len() == 1 {
+            let bytes = disk.read_page(start_id)?;
+            Page::verify_bytes(&bytes).map_err(io::Error::from)?;
+            slots[0] = bytes;
+        } else {
+            disk.read_contiguous_into(start_id, slots)?;
+            for page in slots.iter() {
+                Page::verify_bytes(page).map_err(io::Error::from)?;
+            }
+        }
+    }
+    debug_assert_eq!(filled, ids.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +419,105 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("powdb_test_{name}_{}", std::process::id()))
+    }
+
+    fn batch_fixture() -> (tempfile::TempDir, DiskManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = DiskManager::create(&dir.path().join("batch.heap")).unwrap();
+        for _ in 0..9 {
+            let id = disk.allocate_page().unwrap();
+            let mut page = Page::new(id, PageType::Data);
+            page.insert(&id.to_le_bytes()).unwrap();
+            page.stamp_checksum();
+            disk.write_page(id, page.as_bytes()).unwrap();
+        }
+        (dir, disk)
+    }
+
+    #[test]
+    fn batch_preserves_serial_order_at_depth_one_and_four() {
+        let (_dir, disk) = batch_fixture();
+        let ids = [8, 0, 5, 2, 1, 7, 3, 6, 4, 0, 8];
+        let expected: Vec<_> = ids.iter().map(|&id| disk.read_page(id).unwrap()).collect();
+        for depth in [1, 4, 100] {
+            assert_eq!(read_pages_verified(&disk, &ids, depth).unwrap(), expected);
+            assert!(read_pages_verified(&disk, &[], depth).unwrap().is_empty());
+        }
+        assert_eq!(
+            read_pages_verified(&disk, &ids, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn batch_contiguous_and_gapped_match_serial_reads() {
+        let (_dir, disk) = batch_fixture();
+        let contiguous = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        // Gap before 4, duplicate 5, then a decreasing id. None of those join.
+        let gapped = [0, 1, 2, 4, 5, 5, 8, 3];
+        for ids in [&contiguous[..], &gapped[..]] {
+            let expected: Vec<_> = ids.iter().map(|&id| disk.read_page(id).unwrap()).collect();
+            for depth in [1, 4] {
+                assert_eq!(read_pages_verified(&disk, ids, depth).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_refuses_corrupt_or_missing_pages() {
+        let (_dir, mut disk) = batch_fixture();
+        let mut bytes = disk.read_page(2).unwrap();
+        bytes[100] ^= 1;
+        disk.write_page(2, &bytes).unwrap();
+        for depth in [1, 4] {
+            assert!(read_pages_verified(&disk, &[0, 2, 1], depth).is_err());
+            // Page 2 sits in the middle of one contiguous run, not a one-page read.
+            assert!(read_pages_verified(&disk, &[0, 1, 2, 3], depth).is_err());
+            assert_eq!(
+                read_pages_verified(&disk, &[0, 99, 1], depth)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    /// A refused thread spawn must not panic (the release profile aborts on
+    /// panic). The calling thread reads every slice instead.
+    #[test]
+    fn batch_completes_on_the_calling_thread_when_spawns_are_refused() {
+        let (_dir, mut disk) = batch_fixture();
+        let ids = [8, 0, 5, 2, 1, 7, 3, 6, 4, 0, 8];
+        let expected: Vec<_> = ids.iter().map(|&id| disk.read_page(id).unwrap()).collect();
+        REFUSE_PAGE_READER_SPAWNS.with(|refuse| refuse.set(true));
+        let healthy = read_pages_verified(&disk, &ids, 4);
+        let mut bytes = disk.read_page(5).unwrap();
+        bytes[100] ^= 1;
+        disk.write_page(5, &bytes).unwrap();
+        let corrupt = read_pages_verified(&disk, &ids, 16);
+        REFUSE_PAGE_READER_SPAWNS.with(|refuse| refuse.set(false));
+        assert_eq!(healthy.unwrap(), expected);
+        assert!(corrupt.is_err(), "a corrupt page still fails the batch");
+    }
+
+    #[test]
+    fn batch_reads_duplicate_ids_for_every_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, disk) = batch_fixture();
+        let ids = [2, 2, 0, 2, 0, 2, 0];
+        for depth in [1, 4] {
+            let calls: [_; 9] = std::array::from_fn(|_| AtomicUsize::new(0));
+            let pages = read_pages_with(&ids, depth, &|id| {
+                calls[id as usize].fetch_add(1, Ordering::Relaxed);
+                let bytes = disk.read_page(id)?;
+                Page::from_bytes_verified(&bytes).map_err(io::Error::from)?;
+                Ok(bytes)
+            })
+            .unwrap();
+            assert_eq!(pages.len(), ids.len());
+            assert_eq!(calls[2].load(Ordering::Relaxed), 4);
+            assert_eq!(calls[0].load(Ordering::Relaxed), 3);
+        }
     }
 
     #[test]
