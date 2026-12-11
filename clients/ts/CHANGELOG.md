@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-11
+
+No wire-protocol change: `destroy()` and `closeOnAbort` stop a query by
+closing its connection, which the server already treats as a cancel. Engine
+upgrade notes for this release (`like` backslash escapes, overflow integrity)
+are in the [repository CHANGELOG](https://github.com/ZVN-DEV/powdb/blob/main/CHANGELOG.md).
+
 ### Added
 
 - `client.destroy(reason?)` closes the connection at once, without the

@@ -3,6 +3,19 @@
 Every PowDB release ships to the following registries and platforms.
 When cutting a release, follow the checklist at the bottom.
 
+> **Next release: v0.30.0 (unreleased).** A minor release because one query
+> result changes: a backslash in a `like` pattern now escapes the next `%`, `_`
+> or backslash, so a pattern that relied on a lone backslash matching itself
+> must double it. A full scan over a corrupt overflow chain now fails with the
+> overflow error instead of reading the row as empty, while projections and
+> numeric aggregates read only the overflow values they need. Index files past
+> 512 MiB reopen, stored-column indexes can be dropped, multi-row index reads
+> batch their page reads, and `@zvndev/powdb-client` can stop a running query.
+> Wire and disk formats and default durability are unchanged. Required
+> final-head CI, publication and live checks still gate release completion. The
+> install pins below remain on the verified published release until every
+> channel passes live smoke checks.
+
 > **Current release: v0.29.2.** Bounded integer membership avoids repeated
 > decoding, and inline scans reuse immutable row metadata. Fresh unchanged
 > performance gates, required CI, fuzzing, patch API checks and all-platform
@@ -338,8 +351,6 @@ The steps, in order (stop the bleeding at the installs first, then annotate):
     loses the "Latest" badge. NEVER delete the tag: publish.yml's tag-match
     guard and the cross-version compat CI leg both depend on released tags
     being immutable history.
-
-[ ] Fly example (if it was deployed): redeploy the previous good version.
 
 [ ] Annotate: add the version to the yanked-versions note at the top of this
     file (the v0.4.x block is the template), and give CHANGELOG.md's entry

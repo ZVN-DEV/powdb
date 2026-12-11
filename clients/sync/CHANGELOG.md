@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-11
+
+No sync API or replication-format changes. The version and exact peer pins track
+the engine minor release, wire client, and embedded addon. Engine upgrade notes
+(`like` backslash escapes, overflow integrity) are in the
+[repository CHANGELOG](https://github.com/ZVN-DEV/powdb/blob/main/CHANGELOG.md).
+
 ## 0.29.2 - 2026-11-06
 
 No sync API or replication-format changes. The version and exact peer pins track

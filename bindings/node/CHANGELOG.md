@@ -9,8 +9,16 @@ engine versions move together.
 
 ## Unreleased
 
+## 0.30.0 - 2026-12-11
+
 ### Changed
 
+- The bundled engine is PowDB 0.30.0. A backslash in a `like` pattern now
+  escapes the next `%`, `_` or backslash, so a pattern that relied on a
+  backslash matching itself must double it, and a full scan over a corrupt
+  overflow chain now fails instead of reading the row as empty. See the
+  upgrade notes in the [repository
+  CHANGELOG](https://github.com/ZVN-DEV/powdb/blob/main/CHANGELOG.md).
 - Built with `@napi-rs/cli` 3.12. Its generated binding exports
   `__napiBindingTarget` (`'native'` for the prebuilt addon), which
   `index.d.ts` now declares. The package entry re-exports it by name, so an

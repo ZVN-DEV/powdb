@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-11
+
+This minor release makes `like` escapes work, makes overflow integrity checks
+follow the values a query actually reads, reopens index files past 512 MiB,
+adds dropping a stored-column index, batches the page reads of multi-row index
+lookups, and lets the TypeScript client stop a running query. The wire and
+disk formats and the default durability are unchanged, and a data directory
+written by 0.29.x opens without migration. It is a minor rather than a patch
+because a `like` pattern containing a backslash can now return different rows
+or an error. Read the upgrade notes below before upgrading.
+
+### Upgrade notes
+
+- **`like` backslash escapes change results.** A backslash in a PowQL `like`
+  or SQL `LIKE` pattern now escapes the next `%`, `_` or backslash. In 0.29.x
+  a backslash was compared as plain text. A pattern that relied on a backslash
+  matching itself must now carry two backslashes in the pattern. A string
+  literal takes its own escapes first, so in query text that is four
+  backslashes; `docs/SQL.md` shows how the two layers combine. A backslash
+  before any other character, or a trailing lone backslash, is now refused
+  with an `invalid LIKE pattern` error instead of matching. A literal pattern
+  is refused before any row is read. A pattern read from a column is refused
+  when a row supplies one, and the statement fails without changing anything.
+  SQL `LIKE ... ESCAPE` accepts only the backslash. Patterns without a
+  backslash behave exactly as before.
+- **Corrupt overflow values now fail where they are read.** On a table with
+  spilled values, a full scan, a filter or sort without a projection, the
+  generic executor and the heap scan that rebuilds a missing column index
+  when a table opens now fail with `overflow chain corrupt` when a row's
+  overflow chain will not reassemble. In 0.29.x these paths read every column
+  of that row as empty and returned wrong answers with no error. In the other
+  direction, projections, `order ... limit` and integer or float aggregates
+  now read only the overflow values they need, so corruption in a column the
+  query does not read no longer fails it. A query that starts failing after
+  the upgrade is reading a row that was already corrupt. `powdb-cli verify`
+  on a stopped copy of the data directory finds such rows before you upgrade
+  (see `docs/offline-verification.md`).
+
 ### Performance
 
 - Ordered pages over a matching unique integer index stop traversal after the
@@ -116,6 +154,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written and never answered, so a caller can tell a write that may have been
   applied from one that never left the client. Neither the client nor `Pool`
   ever resends such a request. No wire-protocol change.
+
+### Documentation
+
+- `docs/STABILITY.md` lists composite (multi-column) indexes and composite
+  uniqueness as not supported yet, so a uniqueness rule across two columns
+  must be enforced by the application.
+- The yank runbook in `RELEASES.md` no longer has a step for redeploying a
+  hosted example.
+
+### Release tooling
+
+- The Docker image builds with Rust 1.100.1 (was 1.95) on refreshed, digest
+  pinned base images. Rust dependencies, the Node addon's napi crates and
+  `@napi-rs/cli`, and the pinned GitHub Actions moved to their newest
+  semver-compatible versions. The minimum supported Rust version stays 1.93.
+
+Release validation and measurement scope are recorded in the
+[release preflight](https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-12-11-v0.30.0-preflight.md).
 
 ## [0.29.2] - 2026-11-06
 
@@ -4214,7 +4270,8 @@ Initial release of PowDB — a from-scratch database engine with PowQL query lan
      `TS client x.y.z` headings are npm releases with no git tag, so they
      have no compare link. -->
 
-[Unreleased]: https://github.com/ZVN-DEV/powdb/compare/v0.29.2...HEAD
+[Unreleased]: https://github.com/ZVN-DEV/powdb/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/ZVN-DEV/powdb/compare/v0.29.2...v0.30.0
 [0.29.2]: https://github.com/ZVN-DEV/powdb/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/ZVN-DEV/powdb/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/ZVN-DEV/powdb/compare/v0.28.0...v0.29.0
