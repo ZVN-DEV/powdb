@@ -17,6 +17,6 @@
   "images": {
     "postgres": "postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5",
     "mysql": "mysql:8.4.13@sha256:a81d043930e51745522bd5c430961cf8286f0a23f0a9a2a6e0108f7ea71b0902",
-    "powdb": "ghcr.io/zvn-dev/powdb:v0.29.2@sha256:33cfec92377ceef1621e988244001416d4517f290331b843ae5b023f1a6db1f4"
+    "powdb": "ghcr.io/zvn-dev/powdb:v0.30.0@sha256:627ebd5948dff7b9df75b3da6fa4354b0d33f658e969a8b845b61725b1a2df12"
   }
 }
