@@ -351,6 +351,7 @@ fn contains_grouped_having(plan: &PlanNode) -> bool {
         PlanNode::SeqScan { .. }
         | PlanNode::AliasScan { .. }
         | PlanNode::IndexScan { .. }
+        | PlanNode::IndexMultiScan { .. }
         | PlanNode::RangeScan { .. }
         | PlanNode::ExprIndexScan { .. }
         | PlanNode::ExprRangeScan { .. }
@@ -398,6 +399,11 @@ pub(crate) fn substitute_plan(plan: &mut PlanNode, literals: &[Literal], idx: &m
         PlanNode::AliasScan { .. } => {}
         PlanNode::IndexScan { key, .. } => {
             substitute_expr(key, literals, idx);
+        }
+        PlanNode::IndexMultiScan { keys, .. } => {
+            for key in keys {
+                substitute_expr(key, literals, idx);
+            }
         }
         PlanNode::RangeScan { start, end, .. } => {
             if let Some((expr, _)) = start {
@@ -722,6 +728,11 @@ fn count_plan(plan: &PlanNode, n: &mut usize) {
         PlanNode::SeqScan { .. } => {}
         PlanNode::AliasScan { .. } => {}
         PlanNode::IndexScan { key, .. } => count_expr(key, n),
+        PlanNode::IndexMultiScan { keys, .. } => {
+            for key in keys {
+                count_expr(key, n);
+            }
+        }
         PlanNode::RangeScan { start, end, .. } => {
             if let Some((expr, _)) = start {
                 count_expr(expr, n);
@@ -1617,6 +1628,11 @@ mod tests {
             PlanNode::SeqScan { .. } => {}
             PlanNode::AliasScan { .. } => {}
             PlanNode::IndexScan { key, .. } => collect_expr_literals(key, out),
+            PlanNode::IndexMultiScan { keys, .. } => {
+                for key in keys {
+                    collect_expr_literals(key, out);
+                }
+            }
             PlanNode::RangeScan { start, end, .. } => {
                 if let Some((expr, _)) = start {
                     collect_expr_literals(expr, out);

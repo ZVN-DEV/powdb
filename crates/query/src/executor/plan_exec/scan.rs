@@ -244,6 +244,137 @@ impl Engine {
         Ok(Some(QueryResult::Rows { columns, rows }))
     }
 
+    /// Execute a multi-key index probe (`IndexMultiScan`), optionally pushing a
+    /// plain-field projection down into `get_many_projected` so unselected
+    /// overflow columns are never read from disk or allocated. Materialized
+    /// rows are charged against the per-query memory budget per chunk.
+    ///
+    /// Returns `Ok(None)` when the index does not exist (caller falls back to
+    /// `Filter(SeqScan, InList)`) or when a requested projection contains a
+    /// computed expression (caller executes `IndexMultiScan` then generic
+    /// `Project`). Shared by mutable and read-only dispatchers.
+    pub(crate) fn execute_index_multi_scan(
+        &self,
+        table: &str,
+        column: &str,
+        keys: &[Expr],
+        projected_fields: Option<&[ProjectField]>,
+        force_key: Option<&'static str>,
+    ) -> Result<Option<QueryResult>, QueryError> {
+        if let Some(force_key) = force_key {
+            if self.generic_path_forced(force_key) {
+                return Ok(None);
+            }
+        }
+        let tbl = self
+            .catalog
+            .get_table(table)
+            .ok_or_else(|| QueryError::TableNotFound(table.to_string()))?;
+        if !tbl.has_index(column) {
+            return Ok(None);
+        }
+        let schema = tbl.schema();
+        let projection = match projected_fields {
+            Some(fields) => {
+                if !fields.iter().all(|f| matches!(f.expr, Expr::Field(_))) {
+                    return Ok(None);
+                }
+                let mut indices = Vec::with_capacity(fields.len());
+                let mut columns = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let Expr::Field(name) = &f.expr else {
+                        unreachable!("plain-field projection checked above");
+                    };
+                    let idx =
+                        schema
+                            .column_index(name)
+                            .ok_or_else(|| QueryError::ColumnNotFound {
+                                table: table.to_string(),
+                                column: name.clone(),
+                            })?;
+                    indices.push(idx);
+                    columns.push(
+                        f.alias
+                            .clone()
+                            .unwrap_or_else(|| projection_output_name(&f.expr)),
+                    );
+                }
+                Some((indices, columns))
+            }
+            None => None,
+        };
+
+        let mut cancel = CancelCheck::new();
+        let mut rids: Vec<RowId> = Vec::with_capacity(keys.len());
+        for key in keys {
+            cancel.tick()?;
+            #[cfg(feature = "testing")]
+            crate::executor::work_stats::record_index_probe();
+            let key_value = literal_to_value(key)?;
+            rids.extend(tbl.index_lookup_all(column, &key_value));
+        }
+
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(rids.len());
+        let limit = self.query_memory_limit();
+        let chunk_size = if tbl.has_overflow_rows() { 64 } else { 4_096 };
+        for chunk in rids.chunks(chunk_size) {
+            for _ in chunk {
+                cancel.tick()?;
+                #[cfg(feature = "testing")]
+                crate::executor::work_stats::record_heap_fetch();
+            }
+            let mut chunk_bytes = 0usize;
+            if let Some((proj_indices, _)) = &projection {
+                if chunk.len() == 1 {
+                    if let Some(row) = tbl
+                        .get_projected(chunk[0], proj_indices)
+                        .map_err(QueryError::from_storage_io)?
+                    {
+                        chunk_bytes =
+                            chunk_bytes.saturating_add(mem_budget::estimate_row_size(&row));
+                        mem_budget::charge(chunk_bytes, limit)?;
+                        rows.push(row);
+                    }
+                } else {
+                    let fetched = tbl
+                        .get_many_projected(chunk, proj_indices, 16)
+                        .map_err(QueryError::from_storage_io)?;
+                    for row in fetched.into_iter().flatten() {
+                        chunk_bytes =
+                            chunk_bytes.saturating_add(mem_budget::estimate_row_size(&row));
+                        rows.push(row);
+                    }
+                    if chunk_bytes > 0 {
+                        mem_budget::charge(chunk_bytes, limit)?;
+                    }
+                }
+            } else if chunk.len() == 1 {
+                if let Some(row) = tbl.get(chunk[0]).map_err(QueryError::from_storage_io)? {
+                    chunk_bytes = chunk_bytes.saturating_add(mem_budget::estimate_row_size(&row));
+                    mem_budget::charge(chunk_bytes, limit)?;
+                    rows.push(row);
+                }
+            } else {
+                let fetched = tbl
+                    .get_many(chunk, 16)
+                    .map_err(QueryError::from_storage_io)?;
+                for row in fetched.into_iter().flatten() {
+                    chunk_bytes = chunk_bytes.saturating_add(mem_budget::estimate_row_size(&row));
+                    rows.push(row);
+                }
+                if chunk_bytes > 0 {
+                    mem_budget::charge(chunk_bytes, limit)?;
+                }
+            }
+        }
+
+        let columns = match projection {
+            Some((_, columns)) => columns,
+            None => schema.columns.iter().map(|c| c.name.clone()).collect(),
+        };
+        Ok(Some(QueryResult::Rows { columns, rows }))
+    }
+
     /// Lane A residual-recheck fast path for `Filter(<equality index scan>)`.
     ///
     /// The index narrows the candidate rids; the residual predicate is then
@@ -282,6 +413,28 @@ impl Engine {
                 crate::executor::work_stats::record_index_probe();
                 let key_value = literal_to_value(key)?;
                 (table.as_str(), tbl.index_lookup_all(column, &key_value))
+            }
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                let Some(tbl) = self.catalog.get_table(table) else {
+                    return Ok(None);
+                };
+                if !tbl.has_index(column) {
+                    return Ok(None);
+                }
+                let mut rids = Vec::with_capacity(keys.len());
+                let mut cancel = CancelCheck::new();
+                for key in keys {
+                    cancel.tick()?;
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_index_probe();
+                    let key_value = literal_to_value(key)?;
+                    rids.extend(tbl.index_lookup_all(column, &key_value));
+                }
+                (table.as_str(), rids)
             }
             PlanNode::ExprIndexScan { table, path, key } => {
                 let Some(index) = resolve_expression_index(&self.catalog, table, path) else {
@@ -457,6 +610,23 @@ impl Engine {
                         BinOp::Eq,
                         Box::new(key.clone()),
                     ),
+                };
+                self.materialize_rows_with_provenance(&fallback)?
+            }
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                let fallback = PlanNode::Filter {
+                    input: Box::new(PlanNode::SeqScan {
+                        table: table.clone(),
+                    }),
+                    predicate: Expr::InList {
+                        expr: Box::new(Expr::Field(column.clone())),
+                        list: keys.clone(),
+                        negated: false,
+                    },
                 };
                 self.materialize_rows_with_provenance(&fallback)?
             }

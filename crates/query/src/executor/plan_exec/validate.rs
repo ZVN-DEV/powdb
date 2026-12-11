@@ -136,6 +136,7 @@ pub(super) fn collect_scan_columns<'a>(
     match plan {
         PlanNode::SeqScan { table }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. } => {
             if let Some(schema) = catalog.schema(table) {
                 out.reserve(schema.columns.len());
@@ -516,6 +517,7 @@ fn check_scanned_tables_exist(catalog: &Catalog, plan: &PlanNode) -> Result<(), 
         PlanNode::SeqScan { table }
         | PlanNode::AliasScan { table, .. }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
@@ -605,6 +607,7 @@ fn collect_join_scope_columns<'a>(
         PlanNode::Union { .. } => {}
         PlanNode::SeqScan { .. }
         | PlanNode::IndexScan { .. }
+        | PlanNode::IndexMultiScan { .. }
         | PlanNode::RangeScan { .. }
         | PlanNode::AliasScan { .. } => collect_scan_columns(catalog, plan, out),
         PlanNode::NestedLoopJoin { left, right, .. } => {

@@ -753,9 +753,6 @@ fn lower_indexed_membership(
     }
     let memory_limit = mem_budget::remaining(memory_limit);
     let tbl = catalog.get_table(table)?;
-    if tbl.has_overflow_rows() {
-        return None;
-    }
     let mut conjuncts = Vec::new();
     flatten_and(predicate, &mut conjuncts);
     if conjuncts.iter().any(|conjunct| {
@@ -765,7 +762,7 @@ fn lower_indexed_membership(
     }) {
         return None;
     }
-    for conjunct in conjuncts {
+    for (conjunct_idx, conjunct) in conjuncts.iter().enumerate() {
         let Expr::InList {
             expr,
             list,
@@ -777,7 +774,7 @@ fn lower_indexed_membership(
         let Expr::Field(column) = expr.as_ref() else {
             continue;
         };
-        if list.is_empty() || list.len() > 128 || !catalog.get_table(table)?.has_index(column) {
+        if list.is_empty() || list.len() > 128 || !tbl.has_index(column) {
             continue;
         }
         let col_type = column_type(catalog, table, column)?;
@@ -799,7 +796,7 @@ fn lower_indexed_membership(
             continue;
         }
         // Bound estimation itself, and leave broad membership on the scan
-        // path rather than multiplying intermediate row buffers in a union.
+        // path rather than chasing many random heap fetches.
         let stats = catalog.index_stats(table, column)?;
         let unique = catalog.is_index_unique(table, column) == Some(true);
         let mut estimated_rows = 0u64;
@@ -822,33 +819,36 @@ fn lower_indexed_membership(
                     .saturating_mul(std::mem::size_of::<Value>()),
             )
             .saturating_add(std::mem::size_of::<Vec<Value>>());
-        let depth = (usize::BITS - (keys.len() - 1).leading_zeros()) as usize;
         let materialization_bound = (estimated_rows as usize)
             .saturating_mul(row_bound)
-            .saturating_mul(depth + 4);
+            .saturating_mul(2);
         if materialization_bound > memory_limit / 4 {
             continue;
         }
-        fn probes(table: &str, column: &str, keys: &[Expr]) -> PlanNode {
-            if keys.len() == 1 {
-                return PlanNode::IndexScan {
-                    table: table.into(),
-                    column: column.into(),
-                    key: keys[0].clone(),
-                };
-            }
-            let mid = keys.len() / 2;
-            PlanNode::Union {
-                left: Box::new(probes(table, column, &keys[..mid])),
-                right: Box::new(probes(table, column, &keys[mid..])),
-                all: true,
+        // Distinct coerced keys address disjoint row sets. IndexMultiScan
+        // probes each key once, projects/reassembles overflow rows safely,
+        // and charges materialized bytes against the per-query memory budget.
+        let scan = PlanNode::IndexMultiScan {
+            table: table.into(),
+            column: column.clone(),
+            keys,
+        };
+        let mut residual = Vec::new();
+        for (i, other) in conjuncts.iter().enumerate() {
+            if i != conjunct_idx {
+                residual.push((*other).clone());
             }
         }
-        // Distinct coerced keys address disjoint row sets. Keep the original
-        // predicate as the final authority for residual and membership semantics.
+        if residual.is_empty() {
+            return Some(scan);
+        }
+        let residual_expr = residual
+            .into_iter()
+            .reduce(|acc, next| Expr::BinaryOp(Box::new(acc), BinOp::And, Box::new(next)))
+            .expect("residual is non-empty");
         return Some(PlanNode::Filter {
-            input: Box::new(probes(table, column, &keys)),
-            predicate: predicate.clone(),
+            input: Box::new(scan),
+            predicate: residual_expr,
         });
     }
     None
@@ -1327,6 +1327,49 @@ fn lower_unindexed_scans_impl(
                 ),
             }
         }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            if let Some(tbl) = catalog.get_table(table) {
+                if tbl.has_index(column) {
+                    if let Some(col_type) = column_type(catalog, table, column) {
+                        let mut coerced_keys = Vec::with_capacity(keys.len());
+                        let mut faithful = true;
+                        for key in keys {
+                            if let Some(coerced) =
+                                coerce_column_index_key(col_type, key, ProbeKind::Equality)
+                            {
+                                if !coerced_keys.contains(&coerced) {
+                                    coerced_keys.push(coerced);
+                                }
+                            } else {
+                                faithful = false;
+                                break;
+                            }
+                        }
+                        if faithful && !coerced_keys.is_empty() {
+                            return PlanNode::IndexMultiScan {
+                                table: table.clone(),
+                                column: column.clone(),
+                                keys: coerced_keys,
+                            };
+                        }
+                    }
+                }
+            }
+            PlanNode::Filter {
+                input: Box::new(PlanNode::SeqScan {
+                    table: table.clone(),
+                }),
+                predicate: Expr::InList {
+                    expr: Box::new(Expr::Field(column.clone())),
+                    list: keys.clone(),
+                    negated: false,
+                },
+            }
+        }
         // Leaf nodes: no children to recurse into.
         _ => plan.clone(),
     }
@@ -1414,6 +1457,7 @@ pub(crate) fn synthesize_range_predicate(
 pub(super) fn scan_table(scan: &PlanNode) -> Option<&str> {
     match scan {
         PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. } => Some(table),
@@ -1462,6 +1506,7 @@ fn collect_plan_qualifiers(plan: &PlanNode, qualifiers: &mut HashSet<String>) {
     match plan {
         PlanNode::SeqScan { table }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
@@ -1695,6 +1740,27 @@ pub(crate) fn format_plan_tree(catalog: &Catalog, plan: &PlanNode, depth: usize)
                     let unique = catalog.is_index_unique(table, column) == Some(true);
                     let est =
                         column_eq_est(catalog, table, column, key, unique, FULL_PROBE_CAP).rows;
+                    format!(
+                        "{base} est_rows={est} entries={} distinct={}",
+                        stats.total_entries, stats.distinct_keys
+                    )
+                }
+                None => base,
+            }
+        }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            let base = format!("{indent}IndexScan table={table} column={column} in_keys={keys:?}");
+            match catalog.index_stats(table, column) {
+                Some(stats) => {
+                    let unique = catalog.is_index_unique(table, column) == Some(true);
+                    let est: u64 = keys
+                        .iter()
+                        .map(|key| column_eq_est(catalog, table, column, key, unique, 256).rows)
+                        .fold(0u64, u64::saturating_add);
                     format!(
                         "{base} est_rows={est} entries={} distinct={}",
                         stats.total_entries, stats.distinct_keys

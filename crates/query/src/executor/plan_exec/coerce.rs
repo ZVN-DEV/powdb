@@ -276,6 +276,21 @@ fn coerce_plan(plan: &PlanNode, ctx: &TypedScope) -> Result<PlanNode, QueryError
             column: column.clone(),
             key: coerce_probe_key(ctx.catalog, table, column, key)?,
         },
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            let mut coerced = Vec::with_capacity(keys.len());
+            for key in keys {
+                coerced.push(coerce_probe_key(ctx.catalog, table, column, key)?);
+            }
+            PlanNode::IndexMultiScan {
+                table: table.clone(),
+                column: column.clone(),
+                keys: coerced,
+            }
+        }
         PlanNode::RangeScan {
             table,
             column,

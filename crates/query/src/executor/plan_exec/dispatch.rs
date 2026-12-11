@@ -149,7 +149,9 @@ impl Engine {
                 // re-checked with a partial decode, full rows only for matches.
                 if matches!(
                     input.as_ref(),
-                    PlanNode::IndexScan { .. } | PlanNode::ExprIndexScan { .. }
+                    PlanNode::IndexScan { .. }
+                        | PlanNode::IndexMultiScan { .. }
+                        | PlanNode::ExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.try_filter_index_residual_fast(input, predicate)? {
                         return Ok(result);
@@ -266,6 +268,25 @@ impl Engine {
                         | PlanNode::OrderedExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.execute_expression_index_plan(input, Some(fields))? {
+                        return Ok(result);
+                    }
+                }
+                if let PlanNode::IndexMultiScan {
+                    table,
+                    column,
+                    keys,
+                } = input.as_ref()
+                {
+                    if self.view_registry.is_dirty(table) {
+                        self.refresh_view(table)?;
+                    }
+                    if let Some(result) = self.execute_index_multi_scan(
+                        table,
+                        column,
+                        keys,
+                        Some(fields),
+                        Some("project-over-index-multi-scan"),
+                    )? {
                         return Ok(result);
                     }
                 }
@@ -2463,6 +2484,32 @@ impl Engine {
                     }
                 }
                 Ok(QueryResult::Rows { columns, rows })
+            }
+
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                if self.view_registry.is_dirty(table) {
+                    self.refresh_view(table)?;
+                }
+                if let Some(result) =
+                    self.execute_index_multi_scan(table, column, keys, None, None)?
+                {
+                    return Ok(result);
+                }
+                let fallback = PlanNode::Filter {
+                    input: Box::new(PlanNode::SeqScan {
+                        table: table.clone(),
+                    }),
+                    predicate: Expr::InList {
+                        expr: Box::new(Expr::Field(column.clone())),
+                        list: keys.clone(),
+                        negated: false,
+                    },
+                };
+                self.dispatch_mut(&fallback)
             }
 
             PlanNode::RangeScan {

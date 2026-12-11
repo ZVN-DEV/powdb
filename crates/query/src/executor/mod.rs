@@ -324,6 +324,7 @@ fn plan_reads_dirty_view(plan: &PlanNode, views: &ViewRegistry) -> bool {
         PlanNode::SeqScan { table }
         | PlanNode::AliasScan { table, .. }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
@@ -469,6 +470,7 @@ fn collect_dirty_scanned_views(plan: &PlanNode, views: &ViewRegistry, out: &mut 
         PlanNode::SeqScan { table }
         | PlanNode::AliasScan { table, .. }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
@@ -1882,6 +1884,32 @@ impl Engine {
                 Ok(QueryResult::Rows { columns, rows })
             }
 
+            PlanNode::IndexMultiScan {
+                table,
+                column,
+                keys,
+            } => {
+                if self.view_registry.is_dirty(table) {
+                    return Err(QueryError::ReadonlyNeedsWrite);
+                }
+                if let Some(result) =
+                    self.execute_index_multi_scan(table, column, keys, None, None)?
+                {
+                    return Ok(result);
+                }
+                let fallback = PlanNode::Filter {
+                    input: Box::new(PlanNode::SeqScan {
+                        table: table.clone(),
+                    }),
+                    predicate: Expr::InList {
+                        expr: Box::new(Expr::Field(column.clone())),
+                        list: keys.clone(),
+                        negated: false,
+                    },
+                };
+                self.dispatch_readonly(&fallback)
+            }
+
             PlanNode::RangeScan {
                 table,
                 column,
@@ -2113,7 +2141,9 @@ impl Engine {
                 // (mirrors the mutable path). Pure `&self`, so it is shared.
                 if matches!(
                     input.as_ref(),
-                    PlanNode::IndexScan { .. } | PlanNode::ExprIndexScan { .. }
+                    PlanNode::IndexScan { .. }
+                        | PlanNode::IndexMultiScan { .. }
+                        | PlanNode::ExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.try_filter_index_residual_fast(input, predicate)? {
                         return Ok(result);
@@ -2219,6 +2249,25 @@ impl Engine {
                         | PlanNode::OrderedExprIndexScan { .. }
                 ) {
                     if let Some(result) = self.execute_expression_index_plan(input, Some(fields))? {
+                        return Ok(result);
+                    }
+                }
+                if let PlanNode::IndexMultiScan {
+                    table,
+                    column,
+                    keys,
+                } = input.as_ref()
+                {
+                    if self.view_registry.is_dirty(table) {
+                        return Err(QueryError::ReadonlyNeedsWrite);
+                    }
+                    if let Some(result) = self.execute_index_multi_scan(
+                        table,
+                        column,
+                        keys,
+                        Some(fields),
+                        Some("readonly:project-over-index-multi-scan"),
+                    )? {
                         return Ok(result);
                     }
                 }
@@ -2873,6 +2922,7 @@ impl Engine {
         match plan {
             PlanNode::SeqScan { table }
             | PlanNode::IndexScan { table, .. }
+            | PlanNode::IndexMultiScan { table, .. }
             | PlanNode::RangeScan { table, .. }
             | PlanNode::ExprIndexScan { table, .. }
             | PlanNode::ExprRangeScan { table, .. }
