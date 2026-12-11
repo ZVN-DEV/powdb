@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Aliased parent scans (`Note as t0 filter t0.user_id = ...`), including
+  parents of nested projections and link traversals, now lower onto column,
+  range, expression, and `IN`-list indexes while preserving alias scoping via
+  `PlanNode::Alias` instead of falling back to full table scans. Conjunction
+  lowering now ranks equality, range, expression-index, and `IN`-list
+  candidates by a unified bounded work estimate (including downstream
+  `ORDER BY` / `LIMIT` work) using O(log N + constant leaf) B-tree counts and
+  positional rank fallback, so selective ranges beat hot equalities regardless
+  of predicate order and estimation never walks the whole table.
+- Indexed `IN`-list probes now execute via `PlanNode::IndexMultiScan` on tables
+  that contain overflow rows as well as clean tables, pushing plain-field
+  projections through `Table::get_projected` / `get_many_projected` so
+  unselected overflow chains are never read and enforcing the per-query memory
+  budget per fetched chunk.
+- Indexed point lookups (`IndexScan` and plain-field `Project(IndexScan)`) now
+  use a zero-allocation ASCII canonicalizer, generation-guarded
+  `PointIndexFast` cache metadata (including plan-cache lookup before parsing
+  on read-only hits), single-pass plan validation, zero-copy single-pass inline
+  row decoding, and a bounded sharded CRC-verified clean-page read cache
+  (`CleanPageCache`, 128 MiB catalog default, lazily allocated and invalidated
+  lock-free on writes, `discard_dirty`, and rollbacks).
+
+### Added
+
+- `EXPLAIN` now reports the access path (`IndexProbe(...)` or `SeqScan(...)`)
+  selected for each nested projection child block using bounded index
+  statistics.
+
 ## [0.30.0] - 2026-12-11
 
 This minor release makes `like` escapes work, makes overflow integrity checks
