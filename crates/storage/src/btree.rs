@@ -2037,9 +2037,27 @@ impl BTree {
         &self,
         start: Bound<&Value>,
         end: Bound<&Value>,
+        checkpoint: impl FnMut() -> Result<(), E>,
+        visit: impl FnMut(&Value, RowId) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        self.try_for_each_range_skip(start, end, 0, checkpoint, visit)
+    }
+
+    /// Visit a range in ascending key order, skipping the first `skip` matching
+    /// entries without passing them to `visit`.
+    ///
+    /// Whole leaves that fall completely inside the skipped prefix are bypassed
+    /// in O(1) without touching individual keys, keeping deep offsets cheap.
+    /// `checkpoint` still runs before every visited tree node.
+    pub fn try_for_each_range_skip<E>(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        skip: usize,
         mut checkpoint: impl FnMut() -> Result<(), E>,
         mut visit: impl FnMut(&Value, RowId) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
+        let mut remaining_skip = skip;
         let mut node_id = self.root;
         loop {
             checkpoint()?;
@@ -2059,19 +2077,56 @@ impl BTree {
                     values,
                     next_leaf,
                 } => {
-                    let first = match start {
-                        Bound::Included(value) => keys.partition_point(|key| key < value),
-                        Bound::Excluded(value) => keys.partition_point(|key| key <= value),
-                        Bound::Unbounded => 0,
-                    };
-                    for index in first..keys.len() {
-                        let key = &keys[index];
-                        let past_end = match end {
-                            Bound::Included(value) => key > value,
-                            Bound::Excluded(value) => key >= value,
-                            Bound::Unbounded => false,
+                    if !keys.is_empty() {
+                        let first = match start {
+                            Bound::Unbounded => 0,
+                            Bound::Included(value) => {
+                                if &keys[0] >= value {
+                                    0
+                                } else {
+                                    keys.partition_point(|key| key < value)
+                                }
+                            }
+                            Bound::Excluded(value) => {
+                                if &keys[0] > value {
+                                    0
+                                } else {
+                                    keys.partition_point(|key| key <= value)
+                                }
+                            }
                         };
-                        if past_end || visit(key, values[index])?.is_break() {
+                        let last_excl = match end {
+                            Bound::Unbounded => keys.len(),
+                            Bound::Included(value) => {
+                                if &keys[keys.len() - 1] <= value {
+                                    keys.len()
+                                } else {
+                                    keys.partition_point(|key| key <= value)
+                                }
+                            }
+                            Bound::Excluded(value) => {
+                                if &keys[keys.len() - 1] < value {
+                                    keys.len()
+                                } else {
+                                    keys.partition_point(|key| key < value)
+                                }
+                            }
+                        };
+                        if first < last_excl {
+                            let avail = last_excl - first;
+                            if remaining_skip >= avail {
+                                remaining_skip -= avail;
+                            } else {
+                                let begin = first + remaining_skip;
+                                remaining_skip = 0;
+                                for index in begin..last_excl {
+                                    if visit(&keys[index], values[index])?.is_break() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        if last_excl < keys.len() {
                             return Ok(());
                         }
                     }
@@ -2082,6 +2137,206 @@ impl BTree {
                 }
             }
         }
+    }
+
+    /// Visit a range in descending key order, skipping the first `skip`
+    /// matching entries without passing them to `visit`.
+    ///
+    /// Bounds apply to the stored keys. Uses O(tree height) stack space and
+    /// skips whole leaves whose entries all fall within `skip`. `checkpoint`
+    /// runs before every visited tree node.
+    pub fn try_for_each_range_rev<E>(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        skip: usize,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(&Value, RowId) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        let mut remaining_skip = skip;
+        let _ = self.visit_range_rev_node(
+            self.root,
+            start,
+            end,
+            &mut remaining_skip,
+            &mut checkpoint,
+            &mut visit,
+        )?;
+        Ok(())
+    }
+
+    fn visit_range_rev_node<E>(
+        &self,
+        node_id: usize,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        remaining_skip: &mut usize,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+        visit: &mut impl FnMut(&Value, RowId) -> Result<ControlFlow<()>, E>,
+    ) -> Result<ControlFlow<()>, E> {
+        checkpoint()?;
+        match &self.nodes[node_id] {
+            Node::Internal { keys, children } => {
+                if children.is_empty() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let lo_child = match start {
+                    Bound::Unbounded => 0,
+                    Bound::Included(value) => keys.partition_point(|sep| sep < value),
+                    Bound::Excluded(value) => keys.partition_point(|sep| sep <= value),
+                };
+                let hi_child = match end {
+                    Bound::Unbounded => children.len() - 1,
+                    Bound::Included(value) => keys.partition_point(|sep| sep <= value),
+                    Bound::Excluded(value) => keys.partition_point(|sep| sep < value),
+                };
+                if lo_child > hi_child {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                for child_idx in (lo_child..=hi_child).rev() {
+                    if self
+                        .visit_range_rev_node(
+                            children[child_idx],
+                            start,
+                            end,
+                            remaining_skip,
+                            checkpoint,
+                            visit,
+                        )?
+                        .is_break()
+                    {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            }
+            Node::Leaf { keys, values, .. } => {
+                if keys.is_empty() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let lo = match start {
+                    Bound::Unbounded => 0,
+                    Bound::Included(value) => {
+                        if &keys[0] >= value {
+                            0
+                        } else {
+                            keys.partition_point(|key| key < value)
+                        }
+                    }
+                    Bound::Excluded(value) => {
+                        if &keys[0] > value {
+                            0
+                        } else {
+                            keys.partition_point(|key| key <= value)
+                        }
+                    }
+                };
+                if lo == keys.len() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                let hi = match end {
+                    Bound::Unbounded => keys.len(),
+                    Bound::Included(value) => {
+                        if &keys[keys.len() - 1] <= value {
+                            keys.len()
+                        } else {
+                            keys.partition_point(|key| key <= value)
+                        }
+                    }
+                    Bound::Excluded(value) => {
+                        if &keys[keys.len() - 1] < value {
+                            keys.len()
+                        } else {
+                            keys.partition_point(|key| key < value)
+                        }
+                    }
+                };
+                if hi <= lo {
+                    return Ok(if lo > 0 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    });
+                }
+                let avail = hi - lo;
+                if *remaining_skip >= avail {
+                    *remaining_skip -= avail;
+                    return Ok(if lo > 0 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    });
+                }
+                let rev_hi = hi - *remaining_skip;
+                *remaining_skip = 0;
+                for index in (lo..rev_hi).rev() {
+                    if visit(&keys[index], values[index])?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+                Ok(if lo > 0 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            }
+        }
+    }
+
+    fn composite_bounds(start: Bound<&Value>, end: Bound<&Value>) -> (Bound<Value>, Bound<Value>) {
+        let lo = match start {
+            Bound::Included(value) => Bound::Included(Self::make_prefix_start(value)),
+            Bound::Excluded(value) => Bound::Excluded(Self::make_prefix_end(value)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let hi = match end {
+            Bound::Included(value) => Bound::Included(Self::make_prefix_end(value)),
+            Bound::Excluded(value) => Bound::Excluded(Self::make_prefix_start(value)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        (lo, hi)
+    }
+
+    /// Visit a non-unique composite index range in ascending `(column_value,
+    /// rid)` order, skipping the first `skip` matching entries.
+    ///
+    /// Callers must only invoke this on order-preserving composite key types
+    /// (`Int`, `DateTime`, `Float`, `Bool`, v3 `Str`, `Uuid`); `Bytes` and
+    /// `Json` are length-prefixed in composite keys and are not ordered by
+    /// `Value::Ord`. Each visit receives the encoded value-prefix bytes
+    /// (excluding the trailing 8-byte rid) and the row's `RowId`.
+    pub fn try_for_each_composite_range_skip<E>(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        skip: usize,
+        checkpoint: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(&[u8], RowId) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        let (lo, hi) = Self::composite_bounds(start, end);
+        self.try_for_each_range_skip(lo.as_ref(), hi.as_ref(), skip, checkpoint, |key, rid| {
+            visit(composite_prefix_bytes(key), rid)
+        })
+    }
+
+    /// Visit a non-unique composite index range in descending `(column_value,
+    /// rid)` order.
+    ///
+    /// Entries sharing an equal column value arrive in descending `RowId`
+    /// order; callers needing stable ascending `RowId` tie-breaking group by
+    /// the borrowed prefix bytes and flush each group backwards. See
+    /// [`Self::try_for_each_composite_range_skip`] for type requirements.
+    pub fn try_for_each_composite_range_rev<E>(
+        &self,
+        start: Bound<&Value>,
+        end: Bound<&Value>,
+        checkpoint: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(&[u8], RowId) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        let (lo, hi) = Self::composite_bounds(start, end);
+        self.try_for_each_range_rev(lo.as_ref(), hi.as_ref(), 0, checkpoint, |key, rid| {
+            visit(composite_prefix_bytes(key), rid)
+        })
     }
 
     /// Range scan: returns all (key, rid) pairs where start <= key <= end.
@@ -4898,6 +5153,187 @@ mod tests {
     }
 
     #[test]
+    fn range_skip_and_rev_match_reference_across_bounds_offsets_and_deletions() {
+        let mut bt = temp_btree_v2("range_skip_rev");
+        let n = 1_200i64;
+        // Insert in scrambled order so splits occur across multiple leaves.
+        for i in 0..n {
+            let k = (i * 7919) % n;
+            bt.insert_int(
+                k,
+                RowId {
+                    page_id: (k / 100) as u32,
+                    slot_index: (k % 100) as u16,
+                },
+            );
+        }
+        // Delete a wide band covering multiple full leaves to produce empty leaves.
+        let mut deleted = std::collections::HashSet::new();
+        for k in 300..750 {
+            assert!(bt.delete_int(k));
+            deleted.insert(k);
+        }
+        let all_live: Vec<(i64, RowId)> = (0..n)
+            .filter(|k| !deleted.contains(k))
+            .map(|k| {
+                (
+                    k,
+                    RowId {
+                        page_id: (k / 100) as u32,
+                        slot_index: (k % 100) as u16,
+                    },
+                )
+            })
+            .collect();
+
+        let bounds = [
+            Bound::Unbounded,
+            Bound::Included(Value::Int(0)),
+            Bound::Excluded(Value::Int(0)),
+            Bound::Included(Value::Int(299)),
+            Bound::Excluded(Value::Int(299)),
+            Bound::Included(Value::Int(500)),
+            Bound::Excluded(Value::Int(500)),
+            Bound::Included(Value::Int(750)),
+            Bound::Excluded(Value::Int(750)),
+            Bound::Included(Value::Int(1199)),
+            Bound::Excluded(Value::Int(1199)),
+            Bound::Included(Value::Int(2000)),
+        ];
+        let skips = [0usize, 1, 7, 130, 350, 749, 750, 2000];
+
+        let matches_range = |k: i64, start: Bound<&Value>, end: Bound<&Value>| -> bool {
+            let ok_lo = match start {
+                Bound::Unbounded => true,
+                Bound::Included(Value::Int(s)) => k >= *s,
+                Bound::Excluded(Value::Int(s)) => k > *s,
+                _ => unreachable!(),
+            };
+            let ok_hi = match end {
+                Bound::Unbounded => true,
+                Bound::Included(Value::Int(e)) => k <= *e,
+                Bound::Excluded(Value::Int(e)) => k < *e,
+                _ => unreachable!(),
+            };
+            ok_lo && ok_hi
+        };
+
+        for start in &bounds {
+            for end in &bounds {
+                let expected_asc: Vec<RowId> = all_live
+                    .iter()
+                    .filter(|(k, _)| matches_range(*k, start.as_ref(), end.as_ref()))
+                    .map(|(_, rid)| *rid)
+                    .collect();
+                let mut expected_desc = expected_asc.clone();
+                expected_desc.reverse();
+
+                for &skip in &skips {
+                    let mut got_asc = Vec::new();
+                    bt.try_for_each_range_skip(
+                        start.as_ref(),
+                        end.as_ref(),
+                        skip,
+                        || Ok::<(), ()>(()),
+                        |_k, rid| {
+                            got_asc.push(rid);
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )
+                    .unwrap();
+                    let want_asc: Vec<RowId> = expected_asc.iter().skip(skip).copied().collect();
+                    assert_eq!(
+                        got_asc, want_asc,
+                        "asc mismatch start={start:?} end={end:?} skip={skip}"
+                    );
+
+                    let mut got_desc = Vec::new();
+                    bt.try_for_each_range_rev(
+                        start.as_ref(),
+                        end.as_ref(),
+                        skip,
+                        || Ok::<(), ()>(()),
+                        |_k, rid| {
+                            got_desc.push(rid);
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )
+                    .unwrap();
+                    let want_desc: Vec<RowId> = expected_desc.iter().skip(skip).copied().collect();
+                    assert_eq!(
+                        got_desc, want_desc,
+                        "desc mismatch start={start:?} end={end:?} skip={skip}"
+                    );
+                }
+
+                // Early Break after 5 items on both asc and desc.
+                let mut got_asc_5 = Vec::new();
+                bt.try_for_each_range_skip(
+                    start.as_ref(),
+                    end.as_ref(),
+                    3,
+                    || Ok::<(), ()>(()),
+                    |_k, rid| {
+                        got_asc_5.push(rid);
+                        Ok(if got_asc_5.len() == 5 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        })
+                    },
+                )
+                .unwrap();
+                let want_asc_5: Vec<RowId> = expected_asc.iter().skip(3).take(5).copied().collect();
+                assert_eq!(got_asc_5, want_asc_5);
+
+                let mut got_desc_5 = Vec::new();
+                bt.try_for_each_range_rev(
+                    start.as_ref(),
+                    end.as_ref(),
+                    3,
+                    || Ok::<(), ()>(()),
+                    |_k, rid| {
+                        got_desc_5.push(rid);
+                        Ok(if got_desc_5.len() == 5 {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        })
+                    },
+                )
+                .unwrap();
+                let want_desc_5: Vec<RowId> =
+                    expected_desc.iter().skip(3).take(5).copied().collect();
+                assert_eq!(got_desc_5, want_desc_5);
+            }
+        }
+
+        // Checkpoint error must abort reverse walk immediately.
+        let mut checkpoints = 0usize;
+        let mut visited = 0usize;
+        let err = bt.try_for_each_range_rev(
+            Bound::Unbounded,
+            Bound::Unbounded,
+            0,
+            || {
+                checkpoints += 1;
+                if checkpoints >= 3 {
+                    Err("cancelled")
+                } else {
+                    Ok(())
+                }
+            },
+            |_k, _rid| {
+                visited += 1;
+                Ok(ControlFlow::Continue(()))
+            },
+        );
+        assert_eq!(err, Err("cancelled"));
+        assert!(visited < all_live.len());
+        cleanup(&bt);
+    }
+
+    #[test]
     fn test_non_unique_insert_many_sorted_after_deletes_and_reopen() {
         let mut bt_batch = temp_btree_v2("ins_many_comp_batch");
         bt_batch.format_version = BTREE_VERSION;
@@ -5003,6 +5439,140 @@ mod tests {
         let s = bt.stats();
         bt.recount();
         assert_eq!(s, bt.stats());
+        cleanup(&bt);
+    }
+
+    #[test]
+    fn composite_range_skip_and_rev_match_reference_with_ties_and_nuls() {
+        let path = std::env::temp_dir()
+            .join(format!("powdb_btree_comp_range_{}.idx", std::process::id(),));
+        let _ = std::fs::remove_file(&path);
+        let mut bt = BTree::create_non_unique(&path).unwrap();
+
+        let keys = ["", "\0", "A", "A\0", "A\0\0", "AA", "B", "C"];
+        let mut expected: Vec<(String, RowId)> = Vec::new();
+        for (ki, &k) in keys.iter().enumerate() {
+            // Multiple duplicates per key, enough to span leaves across the tree.
+            for rep in 0..80u32 {
+                let rid = RowId {
+                    page_id: rep,
+                    slot_index: ki as u16,
+                };
+                bt.insert_non_unique(Value::Str(k.to_string()), rid);
+                expected.push((k.to_string(), rid));
+            }
+        }
+        expected.sort_by(|(lk, lr), (rk, rr)| {
+            lk.cmp(rk)
+                .then_with(|| (lr.page_id, lr.slot_index).cmp(&(rr.page_id, rr.slot_index)))
+        });
+
+        let bounds = [
+            Bound::Unbounded,
+            Bound::Included(Value::Str("".into())),
+            Bound::Excluded(Value::Str("".into())),
+            Bound::Included(Value::Str("A".into())),
+            Bound::Excluded(Value::Str("A".into())),
+            Bound::Included(Value::Str("A\0".into())),
+            Bound::Excluded(Value::Str("A\0".into())),
+            Bound::Included(Value::Str("B".into())),
+            Bound::Excluded(Value::Str("B".into())),
+        ];
+
+        for start in &bounds {
+            for end in &bounds {
+                let want_asc: Vec<RowId> = expected
+                    .iter()
+                    .filter(|(k, _)| {
+                        let ok_lo = match start {
+                            Bound::Unbounded => true,
+                            Bound::Included(Value::Str(s)) => k >= s,
+                            Bound::Excluded(Value::Str(s)) => k > s,
+                            _ => unreachable!(),
+                        };
+                        let ok_hi = match end {
+                            Bound::Unbounded => true,
+                            Bound::Included(Value::Str(e)) => k <= e,
+                            Bound::Excluded(Value::Str(e)) => k < e,
+                            _ => unreachable!(),
+                        };
+                        ok_lo && ok_hi
+                    })
+                    .map(|(_, rid)| *rid)
+                    .collect();
+
+                for skip in [0usize, 5, 160, 400] {
+                    let mut got_asc = Vec::new();
+                    bt.try_for_each_composite_range_skip(
+                        start.as_ref(),
+                        end.as_ref(),
+                        skip,
+                        || Ok::<(), ()>(()),
+                        |_prefix, rid| {
+                            got_asc.push(rid);
+                            Ok(ControlFlow::Continue(()))
+                        },
+                    )
+                    .unwrap();
+                    let expected_slice: Vec<RowId> = want_asc.iter().skip(skip).copied().collect();
+                    assert_eq!(
+                        got_asc, expected_slice,
+                        "composite asc start={start:?} end={end:?} skip={skip}"
+                    );
+                }
+
+                // Reverse walk yields descending (key, rid); grouping by prefix
+                // and reversing each group must recover descending key + ascending rid.
+                let mut want_desc_stable: Vec<(String, RowId)> = expected
+                    .iter()
+                    .filter(|(k, _)| {
+                        let ok_lo = match start {
+                            Bound::Unbounded => true,
+                            Bound::Included(Value::Str(s)) => k >= s,
+                            Bound::Excluded(Value::Str(s)) => k > s,
+                            _ => unreachable!(),
+                        };
+                        let ok_hi = match end {
+                            Bound::Unbounded => true,
+                            Bound::Included(Value::Str(e)) => k <= e,
+                            Bound::Excluded(Value::Str(e)) => k < e,
+                            _ => unreachable!(),
+                        };
+                        ok_lo && ok_hi
+                    })
+                    .cloned()
+                    .collect();
+                want_desc_stable.sort_by(|(lk, lr), (rk, rr)| {
+                    rk.cmp(lk)
+                        .then_with(|| (lr.page_id, lr.slot_index).cmp(&(rr.page_id, rr.slot_index)))
+                });
+                let want_desc_rids: Vec<RowId> =
+                    want_desc_stable.into_iter().map(|(_, rid)| rid).collect();
+
+                let mut got_desc_rids = Vec::new();
+                let mut cur_prefix: Option<Vec<u8>> = None;
+                let mut group: Vec<RowId> = Vec::new();
+                bt.try_for_each_composite_range_rev(
+                    start.as_ref(),
+                    end.as_ref(),
+                    || Ok::<(), ()>(()),
+                    |prefix, rid| {
+                        if cur_prefix.as_deref() != Some(prefix) {
+                            got_desc_rids.extend(group.drain(..).rev());
+                            cur_prefix = Some(prefix.to_vec());
+                        }
+                        group.push(rid);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                got_desc_rids.extend(group.drain(..).rev());
+                assert_eq!(
+                    got_desc_rids, want_desc_rids,
+                    "composite desc start={start:?} end={end:?}"
+                );
+            }
+        }
         cleanup(&bt);
     }
 }

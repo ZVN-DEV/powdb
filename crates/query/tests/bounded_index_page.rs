@@ -255,10 +255,180 @@ fn integer_extremes_and_non_unique_or_missing_indexes() {
                 vec![Value::Int(2)]
             ]
         );
-        assert_eq!(
-            work.index_entries, 0,
-            "nonunique and unindexed paths must decline"
-        );
+        if indexed {
+            assert_eq!(
+                work.index_entries, 3,
+                "nonunique index should serve bounded ordered page"
+            );
+            assert_eq!(work.seq_rows, 0);
+        } else {
+            assert_eq!(
+                work.index_entries, 0,
+                "unindexed path must decline bounded index page"
+            );
+        }
         parity(&mut engine, query);
     }
+}
+
+#[test]
+fn descending_offsets_nonunique_ties_and_types_match_generic_with_bounded_work() {
+    let dir = tempfile::tempdir().expect("temporary database");
+    let mut engine = Engine::new(dir.path()).expect("open");
+    engine
+        .execute_powql(
+            "type Item { required unique id: int, required ts: datetime, required grp: int, \
+             required name: str, required score: float, required flag: bool, opt_k: int }",
+        )
+        .expect("schema");
+    for (col, unique) in [
+        ("ts", false),
+        ("grp", false),
+        ("name", false),
+        ("score", false),
+        ("flag", false),
+        ("opt_k", false),
+    ] {
+        engine
+            .catalog_mut()
+            .create_index_unique("Item", col, unique)
+            .expect("index");
+    }
+    let n = 1_200i64;
+    for i in 0..n {
+        let ts = 1_700_000_000_000_000 + ((i * 7919) % n) * 1_000;
+        let grp = i % 25; // 48 rows per group (ties!)
+        let name = format!("item_{:04}", (i * 31) % 200);
+        let score = match i % 5 {
+            0 => -0.0,
+            1 => 0.0,
+            2 => -10.5 + (i as f64) * 0.01,
+            3 => 5.25 + (i as f64) * 0.01,
+            _ => 0.5,
+        };
+        let flag = i % 2 == 0;
+        let opt_k = if i % 4 == 0 {
+            Value::Empty
+        } else {
+            Value::Int((i * 13) % 500)
+        };
+        engine
+            .catalog_mut()
+            .get_table_mut("Item")
+            .expect("table")
+            .insert(&vec![
+                Value::Int(i),
+                Value::DateTime(ts),
+                Value::Int(grp),
+                Value::Str(name),
+                Value::Float(score),
+                Value::Bool(flag),
+                opt_k,
+            ])
+            .expect("row");
+    }
+    engine.catalog_mut().checkpoint().expect("checkpoint");
+
+    // Unique ascending & descending with offsets (including deep offset).
+    for query in [
+        "Item order .id limit 10 offset 20",
+        "Item order .id limit 10 offset 600",
+        "Item order .id desc limit 10",
+        "Item order .id desc limit 10 offset 600",
+        "Item order .id desc limit 10 offset 5000",
+        // Non-unique DateTime descending (distinct values).
+        "Item order .ts desc limit 10",
+        "Item order .ts desc limit 10 offset 50",
+        "Item order .ts limit 10 offset 50",
+        // Non-unique Int with heavy ties, both directions + offsets cutting inside tie groups.
+        "Item order .grp desc limit 10",
+        "Item order .grp desc limit 15 offset 40",
+        "Item order .grp limit 15 offset 40",
+        // Non-unique Str & Float & Bool.
+        "Item order .name limit 12 offset 30 { .id, .name }",
+        "Item order .name desc limit 12 offset 30 { .id, .name }",
+        "Item order .score limit 10 offset 5 { .id, .score }",
+        "Item order .score desc limit 10 offset 5 { .id, .score }",
+        "Item order .flag desc limit 10 offset 595 { .id, .flag }",
+        // Computed projection over bounded index page.
+        "Item order .id desc limit 8 offset 15 { dbl: .id * 2, .name }",
+        // Nullable column within non-null prefix (eligible) and past it (declines to include NULLs).
+        "Item order .opt_k limit 10 { .id, .opt_k }",
+        "Item order .opt_k desc limit 10 offset 20 { .id, .opt_k }",
+        "Item order .opt_k limit 1000 { .id, .opt_k }",
+        "Item order .opt_k desc limit 50 offset 880 { .id, .opt_k }",
+        // RangeScan + residual filter applied during index walk.
+        "Item filter .id >= 100 and .grp = 3 order .id limit 5 offset 2 { .id, .grp }",
+        "Item filter .id >= 100 and .grp = 3 order .id desc limit 5 offset 2 { .id, .grp }",
+        "Item filter .grp >= 10 and .flag = true order .grp desc limit 10 offset 15 { .id, .grp }",
+        "Item filter .grp >= 10 and .flag = true order .grp limit 10 offset 15 { .id, .grp }",
+    ] {
+        parity(&mut engine, query);
+    }
+
+    // Verify bounded work on deep offset unique index page.
+    let (res, work) =
+        capture_query_work(|| engine.execute_powql("Item order .id limit 10 offset 600"));
+    assert_eq!(rows(res.unwrap()).1.len(), 10);
+    assert_eq!(work.seq_rows, 0);
+    assert_eq!(work.index_entries, 10);
+    assert_eq!(work.heap_fetches, 10);
+
+    // A non-unique DateTime index declines: literal writes store Int-tagged
+    // composite keys that sort apart from DateTime-tagged ones, and update /
+    // delete leave them behind (see `index_order_matches_value_ord`).
+    let (res, work) = capture_query_work(|| engine.execute_powql("Item order .ts desc limit 10"));
+    assert_eq!(rows(res.unwrap()).1.len(), 10);
+    assert_eq!(
+        work.index_entries, 0,
+        "non-unique datetime index must decline index early-stop"
+    );
+
+    // Verify bounded work on a descending non-unique index page: one 48-row
+    // tie group plus the first entry of the next group.
+    let (res, work) = capture_query_work(|| engine.execute_powql("Item order .grp desc limit 10"));
+    assert_eq!(rows(res.unwrap()).1.len(), 10);
+    assert_eq!(work.seq_rows, 0);
+    assert!(
+        work.index_entries <= 50,
+        "expected ~49 entries, got {work:?}"
+    );
+    assert_eq!(work.heap_fetches, 10);
+
+    // Verify leading-key-only multi-key ORDER BY declines index early-stop.
+    let (res, work) =
+        capture_query_work(|| engine.execute_powql("Item order .grp desc, .id desc limit 10"));
+    assert_eq!(rows(res.unwrap()).1.len(), 10);
+    assert_eq!(
+        work.index_entries, 0,
+        "multi-key ORDER BY must not use single-column index early-stop"
+    );
+    parity(&mut engine, "Item order .grp desc, .id desc limit 10");
+
+    // Verify non-unique Bytes index declines (length-prefixed composite order != Value::Ord).
+    engine
+        .execute_powql("type Bin { required id: int, required b: bytes }")
+        .unwrap();
+    engine
+        .catalog_mut()
+        .create_index_unique("Bin", "b", false)
+        .unwrap();
+    for (id, bytes) in [(1, vec![0xFFu8]), (2, vec![0x01, 0x02]), (3, vec![0x01])] {
+        engine
+            .catalog_mut()
+            .get_table_mut("Bin")
+            .unwrap()
+            .insert(&vec![Value::Int(id), Value::Bytes(bytes)])
+            .unwrap();
+    }
+    let (res, work) = capture_query_work(|| engine.execute_powql("Bin order .b limit 2 { .id }"));
+    assert_eq!(
+        rows(res.unwrap()).1,
+        vec![vec![Value::Int(3)], vec![Value::Int(2)]]
+    );
+    assert_eq!(
+        work.index_entries, 0,
+        "non-unique bytes index must decline index early-stop"
+    );
+    parity(&mut engine, "Bin order .b limit 2 { .id }");
 }
