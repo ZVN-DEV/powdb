@@ -84,11 +84,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   differ from earlier releases. The query still fails.
 - `powdb-server`: another connection can now read a committed autocommit
   write while its WAL `fdatasync` is still running in nearly every case,
-  against about 44% of writes before, because group commit releases the
-  engine before the shared fsync. The writer's acknowledgement still waits
-  for the fsync. A write read that way has already reached the OS, so only
-  an OS crash or power loss in that window can lose it, never a process
-  crash.
+  because group commit releases the engine before the shared fsync. In a
+  16-writer, 16-reader test, readers saw about 44% of writes before the
+  writer's acknowledgement before this change, and nearly all of them now.
+  The writer's acknowledgement still waits for the fsync. A write read that
+  way has already reached the OS, so only an OS crash or power loss in that
+  window can lose it, never a process crash.
 
 ### Fixed
 
