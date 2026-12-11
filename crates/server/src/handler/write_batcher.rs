@@ -23,7 +23,7 @@
 //! the queue when `TxGate` is immediately free and pay zero batching delay.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -53,13 +53,6 @@ const MAX_WRITE_BATCH: usize = 64;
 /// Maximum number of point-DML statements executed inline on the async worker
 /// before falling back to the blocking pool.
 const MAX_INLINE_WRITE_BATCH: usize = 32;
-
-/// Maximum number of executed write waves staged behind an in-flight
-/// `fdatasync` on [`SyncSettler`]. Allowing up to 4 staged inline waves lets
-/// writers arriving during one `fdatasync` execute without stalling and ride
-/// the very next `fdatasync` together, while bounding reader interruptions
-/// during disk stalls.
-const MAX_STAGED_SYNC_BATCHES: usize = 4;
 
 const STATE_QUEUED: u8 = 0;
 const STATE_CLAIMED: u8 = 1;
@@ -175,32 +168,56 @@ fn settle_sync_batch_list(pending: &mut Vec<SyncBatch>) {
 }
 
 fn spawn_sync_settler(
-    staged: Arc<AtomicUsize>,
+    sync_in_flight: Arc<AtomicBool>,
     slot_free: Arc<Notify>,
 ) -> std::io::Result<SyncSettler> {
     let (tx, rx) = mpsc::channel::<SyncBatch>();
     let handle = std::thread::Builder::new()
         .name("powdb-wal-sync".into())
         .spawn(move || {
-            let mut pending: Vec<SyncBatch> = Vec::with_capacity(MAX_STAGED_SYNC_BATCHES);
+            let mut pending: Vec<SyncBatch> = Vec::with_capacity(4);
             while let Ok(first) = rx.recv() {
                 pending.clear();
                 pending.push(first);
                 while let Ok(more) = rx.try_recv() {
                     pending.push(more);
                 }
-                // Release staging slots BEFORE running `fdatasync` so the next
-                // write wave can execute inline in parallel with this disk sync.
-                staged.fetch_sub(pending.len(), Ordering::AcqRel);
-                slot_free.notify_one();
-
                 settle_sync_batch_list(&mut pending);
+
+                // Clear `sync_in_flight` AFTER `fdatasync` completes so the
+                // next write wave's WAL `write(2)` never contends on the
+                // kernel inode lock (`i_rwsem`/`vnode_lock`) while holding
+                // `TxGate` and `engine.write()`.
+                sync_in_flight.store(false, Ordering::Release);
+                slot_free.notify_one();
             }
         })?;
     Ok(SyncSettler {
         tx: Some(tx),
         handle: Some(handle),
     })
+}
+
+/// RAII guard marking `WriteBatcher` as actively acquiring or holding `TxGate`.
+/// While set, inline unique-index readers wait on `reader_wave_ready` instead
+/// of pre-allocating semaphore permits while queued on Tokio workers, so the
+/// next write wave drains at most the readers actively executing on CPU cores.
+struct GateBusyGuard<'a> {
+    batcher: &'a WriteBatcher,
+}
+
+impl<'a> GateBusyGuard<'a> {
+    fn enter(batcher: &'a WriteBatcher) -> Self {
+        batcher.gate_busy.store(true, Ordering::Release);
+        Self { batcher }
+    }
+}
+
+impl Drop for GateBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.batcher.gate_busy.store(false, Ordering::Release);
+        self.batcher.reader_wave_ready.notify_waiters();
+    }
 }
 
 struct WriteJob {
@@ -232,8 +249,10 @@ pub(super) struct WriteBatcher {
     active: AtomicBool,
     abandon_notify: Notify,
     sync_settler: Mutex<Option<SyncSettler>>,
-    staged_sync_batches: Arc<AtomicUsize>,
+    sync_in_flight: Arc<AtomicBool>,
     sync_slot_free: Arc<Notify>,
+    gate_busy: AtomicBool,
+    reader_wave_ready: Notify,
 }
 
 impl Drop for WriteBatcher {
@@ -259,9 +278,21 @@ impl WriteBatcher {
             active: AtomicBool::new(false),
             abandon_notify: Notify::new(),
             sync_settler: Mutex::new(None),
-            staged_sync_batches: Arc::new(AtomicUsize::new(0)),
+            sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_slot_free: Arc::new(Notify::new()),
+            gate_busy: AtomicBool::new(false),
+            reader_wave_ready: Notify::new(),
         }
+    }
+
+    #[inline]
+    pub(super) fn is_gate_busy(&self) -> bool {
+        self.gate_busy.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn reader_wave_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.reader_wave_ready.notified()
     }
 
     fn submit_sync_batch(&self, outcomes: WriteOutcomes, ticket: Option<WalDurabilityTicket>) {
@@ -276,15 +307,20 @@ impl WriteBatcher {
             let mut slot = self.sync_settler.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 match spawn_sync_settler(
-                    Arc::clone(&self.staged_sync_batches),
+                    Arc::clone(&self.sync_in_flight),
                     Arc::clone(&self.sync_slot_free),
                 ) {
                     Ok(settler) => *slot = Some(settler),
                     Err(_) => {
                         drop(slot);
+                        let in_flight = Arc::clone(&self.sync_in_flight);
+                        let slot_free = Arc::clone(&self.sync_slot_free);
+                        in_flight.store(true, Ordering::Release);
                         tokio::task::spawn_blocking(move || {
                             let mut one = vec![batch];
                             settle_sync_batch_list(&mut one);
+                            in_flight.store(false, Ordering::Release);
+                            slot_free.notify_one();
                         });
                         return;
                     }
@@ -292,22 +328,36 @@ impl WriteBatcher {
             }
             slot.as_ref().and_then(|s| s.tx.clone())
         };
+        self.sync_in_flight.store(true, Ordering::Release);
         if let Some(tx) = tx {
-            self.staged_sync_batches.fetch_add(1, Ordering::AcqRel);
             if let Err(mpsc::SendError(returned)) = tx.send(batch) {
-                self.staged_sync_batches.fetch_sub(1, Ordering::AcqRel);
-                self.sync_slot_free.notify_one();
+                let in_flight = Arc::clone(&self.sync_in_flight);
+                let slot_free = Arc::clone(&self.sync_slot_free);
                 tokio::task::spawn_blocking(move || {
                     let mut one = vec![returned];
                     settle_sync_batch_list(&mut one);
+                    in_flight.store(false, Ordering::Release);
+                    slot_free.notify_one();
                 });
             }
         } else {
+            let in_flight = Arc::clone(&self.sync_in_flight);
+            let slot_free = Arc::clone(&self.sync_slot_free);
             tokio::task::spawn_blocking(move || {
                 let mut one = vec![batch];
                 settle_sync_batch_list(&mut one);
+                in_flight.store(false, Ordering::Release);
+                slot_free.notify_one();
             });
         }
+    }
+
+    /// Cheap lock-free check used by the uncontended direct fast path so new
+    /// writes do not jump ahead of an active batch queue or an in-flight WAL
+    /// `fdatasync`.
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) || self.sync_in_flight.load(Ordering::Acquire)
     }
 
     /// Execute an uncontended non-pipelined point DML inline on the Tokio
@@ -377,13 +427,19 @@ impl WriteBatcher {
                 eng.execute_statement(stmt)
             })
         };
-        drop(permit);
 
         let (res, exceeded_timeout, termination) = match ticket {
-            None => (res, false, None),
+            None => {
+                drop(permit);
+                (res, false, None)
+            }
             Some(ticket) => {
                 let (reply_tx, mut reply_rx) = oneshot::channel();
+                // Mark `sync_in_flight` BEFORE dropping `permit` so the next
+                // writer waits for `fdatasync` instead of colliding on the
+                // WAL inode lock.
                 self.submit_sync_batch(vec![(reply_tx, res)], Some(ticket));
+                drop(permit);
 
                 let deadline_sleep =
                     tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline));
@@ -462,13 +518,6 @@ impl WriteBatcher {
             metrics.record_query(start.elapsed(), query_outcome);
         }
         Ok((message, None, termination))
-    }
-
-    /// Cheap lock-free check used by the uncontended direct fast path so new
-    /// writes do not jump ahead of an already-active batch queue.
-    #[inline]
-    pub(super) fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
     }
 
     fn enqueue(self: &Arc<Self>, tx_gate: &TxGate, job: WriteJob) {
@@ -776,15 +825,16 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             }
         }
 
-        // If the sync settler already has `MAX_STAGED_SYNC_BATCHES` waves
-        // queued behind an in-flight `fdatasync`, wait for a slot BEFORE
-        // acquiring `TxGate` so readers run uninterrupted and arriving writes
-        // coalesce quietly into the next wave.
-        while batcher.staged_sync_batches.load(Ordering::Acquire) >= MAX_STAGED_SYNC_BATCHES {
+        // Wait for any in-flight `fdatasync` on `SyncSettler` to finish BEFORE
+        // acquiring `TxGate`. This keeps readers completely unblocked during
+        // disk sync, lets arriving writes coalesce into one wave, and ensures
+        // the next wave's WAL `write(2)` never blocks on the kernel inode lock
+        // (`i_rwsem`/`vnode_lock`) while holding `TxGate` and `engine.write()`.
+        while batcher.sync_in_flight.load(Ordering::Acquire) {
             let slot_notified = batcher.sync_slot_free.notified();
             tokio::pin!(slot_notified);
             slot_notified.as_mut().enable();
-            if batcher.staged_sync_batches.load(Ordering::Acquire) < MAX_STAGED_SYNC_BATCHES {
+            if !batcher.sync_in_flight.load(Ordering::Acquire) {
                 break;
             }
             let abandon_notified = batcher.abandon_notify.notified();
@@ -810,6 +860,7 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             }
         }
 
+        let gate_guard = GateBusyGuard::enter(&batcher);
         let permit = {
             let acquire_fut = tx_gate.clone().acquire_many_owned(tx_gate.permit_count());
             tokio::pin!(acquire_fut);
@@ -880,16 +931,16 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
 
         if batch.is_empty() {
             drop(permit);
+            drop(gate_guard);
             continue;
         }
 
         // Fast path: when every statement in the batch is a bounded single-row
         // point DML and `engine.try_write()` succeeds without blocking, execute
-        // inline on the Tokio worker under `run_with_deferred_durability`, drop
-        // `engine.write()` and `TxGate` immediately, and hand the durability
-        // ticket to the dedicated `SyncSettler` thread. This removes the
-        // `spawn_blocking` wakeup from the critical path while holding `TxGate`
-        // and overlaps the next wave with the disk sync.
+        // inline on the Tokio worker under `run_with_deferred_durability`, hand
+        // the durability ticket to `SyncSettler` (marking `sync_in_flight`
+        // before waking readers), and immediately release `TxGate` so readers
+        // proceed in parallel with `fdatasync`.
         let defer_single_ticket = batch.len() == 1 && batch[0].defer_single_ticket;
         if !defer_single_ticket && batch.len() <= MAX_INLINE_WRITE_BATCH {
             let engine = Arc::clone(&batch[0].engine);
@@ -909,14 +960,16 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
                         out
                     });
                     drop(eng);
-                    drop(permit);
                     batcher.submit_sync_batch(outcomes, ticket);
+                    drop(permit);
+                    drop(gate_guard);
                     continue;
                 }
                 Ok(eng) => drop(eng),
                 Err(std::sync::TryLockError::WouldBlock) => {}
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     drop(permit);
+                    drop(gate_guard);
                     for job in batch {
                         let _ = job
                             .reply_tx
@@ -930,10 +983,19 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
         // Fallback path for bulk DML, overflow tables, views, near-checkpoint
         // batches, pipelined single-ticket deferral, or write-lock contention.
         let (exec_done_tx, exec_done_rx) = oneshot::channel::<()>();
+        let sync_in_flight = Arc::clone(&batcher.sync_in_flight);
+        let sync_slot_free = Arc::clone(&batcher.sync_slot_free);
         tokio::task::spawn_blocking(move || {
-            execute_write_batch_blocking(batch, permit, exec_done_tx);
+            execute_write_batch_blocking(
+                batch,
+                permit,
+                exec_done_tx,
+                sync_in_flight,
+                sync_slot_free,
+            );
         });
         let _ = exec_done_rx.await;
+        drop(gate_guard);
     }
 }
 
@@ -941,6 +1003,8 @@ fn execute_write_batch_blocking(
     batch: Vec<WriteJob>,
     permit: OwnedSemaphorePermit,
     exec_done_tx: oneshot::Sender<()>,
+    sync_in_flight: Arc<AtomicBool>,
+    sync_slot_free: Arc<Notify>,
 ) {
     let batch_len = batch.len();
     let defer_single_ticket = batch_len == 1 && batch[0].defer_single_ticket;
@@ -965,6 +1029,10 @@ fn execute_write_batch_blocking(
         ),
     };
 
+    let will_sync = !defer_single_ticket && ticket.is_some();
+    if will_sync {
+        sync_in_flight.store(true, Ordering::Release);
+    }
     // Release TxGate immediately now that `engine.write()` is dropped so
     // waiting readers run in parallel with our covering `fdatasync`.
     drop(permit);
@@ -990,5 +1058,9 @@ fn execute_write_batch_blocking(
             res
         };
         let _ = reply_tx.send(BatchWriteOutcome::Settled(final_res));
+    }
+    if will_sync {
+        sync_in_flight.store(false, Ordering::Release);
+        sync_slot_free.notify_one();
     }
 }

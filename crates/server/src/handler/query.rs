@@ -79,6 +79,61 @@ enum InlineReadOutcome {
     Fallback(Box<powdb_query::ast::Statement>, OwnedSemaphorePermit),
 }
 
+/// Acquire a reader permit for an inline point lookup without pre-allocating
+/// semaphore permits to queued tasks while `WriteBatcher` holds `TxGate`.
+///
+/// When `WriteBatcher` releases `TxGate`, waking dozens of readers via a fair
+/// semaphore hands out permits to every sleeping task at once, forcing the
+/// next write wave to wait for every woken task to be scheduled and finish.
+/// Waiting on `reader_wave_ready` while `WriteBatcher` holds the gate means
+/// inline readers only hold a permit during their ~2 us active execution on a
+/// worker thread, so the next write wave drains at most the few active cores.
+#[allow(clippy::result_large_err)]
+async fn acquire_inline_reader_permit(
+    tx_gate: &TxGate,
+    tx_wait_timeout: Duration,
+    metrics: &Arc<Metrics>,
+) -> Result<OwnedSemaphorePermit, Message> {
+    use std::sync::atomic::Ordering;
+
+    let mut deadline: Option<Instant> = None;
+    loop {
+        if tx_gate.reader_bypass.load(Ordering::Relaxed) {
+            if let Ok(permit) = tx_gate.open_tx_readers.clone().try_acquire_owned() {
+                if tx_gate.reader_bypass.load(Ordering::Acquire) {
+                    return Ok(permit);
+                }
+            }
+        }
+        if let Ok(permit) = tx_gate.try_acquire_many_owned(1) {
+            return Ok(permit);
+        }
+        let notified = tx_gate.write_batcher.reader_wave_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !tx_gate.write_batcher.is_gate_busy() {
+            let remaining = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => tx_wait_timeout,
+            };
+            return acquire_autocommit_permit(tx_gate, AdmissionMode::Reader, remaining, metrics)
+                .await;
+        }
+        let dl = *deadline.get_or_insert_with(|| Instant::now() + tx_wait_timeout);
+        let remaining = dl.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+            metrics.inc_tx_gate_timeout();
+            return Err(error_response(
+                format!(
+                    "transaction gate timeout after {}ms waiting for concurrent transaction to complete",
+                    tx_wait_timeout.as_millis()
+                ),
+                ErrorClass::Timeout,
+            ));
+        }
+    }
+}
+
 /// Execute a bounded unique-index equality lookup inline on the Tokio worker
 /// when `engine.try_read()` succeeds immediately without blocking, avoiding
 /// `spawn_blocking` thread-pool wakeups, timer-wheel registrations, and
@@ -96,13 +151,10 @@ async fn try_execute_inline_unique_read(
     metrics: &Arc<Metrics>,
     start: Instant,
 ) -> InlineReadOutcome {
-    let permit =
-        match acquire_autocommit_permit(tx_gate, AdmissionMode::Reader, tx_wait_timeout, metrics)
-            .await
-        {
-            Ok(permit) => permit,
-            Err(response) => return InlineReadOutcome::Done(response, None, None),
-        };
+    let permit = match acquire_inline_reader_permit(tx_gate, tx_wait_timeout, metrics).await {
+        Ok(permit) => permit,
+        Err(response) => return InlineReadOutcome::Done(response, None, None),
+    };
     let timeout_ms = query_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
     if Instant::now() >= query_deadline {
         drop(permit);
