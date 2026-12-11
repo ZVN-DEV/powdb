@@ -114,6 +114,7 @@ None of these feed the gate or the baseline. Each prints its own numbers.
 | `phase0-read-baseline` | Starts a real TCP server and reports remote read latency plus 1, 2, 5 and 10 client scaling. |
 | `expression-index-release-gate` | Fixed-seed proof for JSON-path indexes and bounded ordered expression-index scans. Emits JSON and enforces relative speedup gates in release builds. |
 | `compound_join_scaling` | Join scaling driver. |
+| `lane-bench` | Paired per-lane harness: ordered reads and paging, grouped aggregates, nested and indexed access, writes with default durability, and a 50-client mixed load through `powdb-server`. Runs a control engine and the candidate on the same fixtures in alternating rounds and keeps every sample, errors included. Run it through `lane-bench.yml`; see `docs/benchmarks/2026-12-11-v0.30.0-baseline.md`. |
 
 Run any of them in release mode:
 

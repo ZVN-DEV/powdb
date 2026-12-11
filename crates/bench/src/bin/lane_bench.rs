@@ -79,6 +79,9 @@ const WIDE_BODY: usize = 900;
 const POINT_LOOKUPS: usize = 20_000;
 const WRITE_OPS: usize = 500;
 const OVERFLOW_VALUE_BYTES: usize = 5_000;
+/// Budget for the one untimed reference run of a query that exceeds the
+/// default budget on every timed run (see `run_read_workload`).
+const REFERENCE_BUDGET_BYTES: usize = 4 << 30;
 
 // ───── Small utilities ──────────────────────────────────────────────────────
 
@@ -583,6 +586,7 @@ fn run_read_workload(engine: &mut Engine, w: &ReadWorkload, opts: &MeasureOpts) 
     // One untimed warmup run per workload (plan cache, page cache).
     let _ = engine.execute_powql(&(w.query)(opts.round * 1000));
     let started = Instant::now();
+    let mut only_budget_errors = true;
     for iter in 0..opts.iters {
         let key = opts.round * opts.iters + iter;
         let query = (w.query)(key);
@@ -608,10 +612,46 @@ fn run_read_workload(engine: &mut Engine, w: &ReadWorkload, opts: &MeasureOpts) 
                 sample["error"] = json!(truncate(&msg, 300));
             }
         }
+        if sample["outcome"] == "ok" || sample["error_kind"] != "memory_budget" {
+            only_budget_errors = false;
+        }
         emit(sample);
         if started.elapsed().as_millis() > opts.max_workload_ms {
             break;
         }
+    }
+    // Reference answer for a query this engine cannot finish within the
+    // default budget: rerun it once, untimed, with a much larger budget. A
+    // candidate that newly completes the query is checked against this
+    // answer (`answers_match`), since the control has no in-budget answer to
+    // compare with. Round 0 only, to bound the cost.
+    if only_budget_errors && opts.round == 0 {
+        let original = engine.query_memory_limit();
+        engine.set_query_memory_limit(REFERENCE_BUDGET_BYTES);
+        let query = (w.query)(opts.round * opts.iters);
+        let t = Instant::now();
+        let result = engine.execute_powql(&query);
+        let ns = t.elapsed().as_nanos() as f64;
+        engine.set_query_memory_limit(original);
+        let mut sample = json!({
+            "fixture": opts.fixture, "lane": w.lane, "workload": w.name, "metric": "ns",
+            "better": "lower", "round": opts.round, "iter": 0, "value": ns,
+            "outcome": "reference", "reference_budget_bytes": REFERENCE_BUDGET_BYTES,
+            "query": truncate(&query, 400),
+        });
+        match result {
+            Ok(r) => {
+                let (rows, fp) = fingerprint(&r, w.ordered);
+                sample["rows"] = json!(rows);
+                sample["fingerprint"] = json!(fp);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                sample["error_kind"] = json!(error_kind(&msg));
+                sample["error"] = json!(truncate(&msg, 300));
+            }
+        }
+        emit(sample);
     }
 }
 
@@ -1403,7 +1443,14 @@ fn summarize(samples: &[Json], roles: &[&str]) -> Vec<Json> {
         let mut medians: BTreeMap<&str, f64> = BTreeMap::new();
         let mut fingerprints: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for role in roles {
-            let rs: Vec<&&Json> = group.iter().filter(|s| s["role"] == *role).collect();
+            let refs: Vec<&&Json> = group
+                .iter()
+                .filter(|s| s["role"] == *role && s["outcome"] == "reference")
+                .collect();
+            let rs: Vec<&&Json> = group
+                .iter()
+                .filter(|s| s["role"] == *role && s["outcome"] != "reference")
+                .collect();
             let ok: Vec<f64> = rs
                 .iter()
                 .filter(|s| s["outcome"] == "ok")
@@ -1421,7 +1468,11 @@ fn summarize(samples: &[Json], roles: &[&str]) -> Vec<Json> {
                     )
                     .or_default() += 1;
             }
-            for s in rs.iter().filter(|s| s["outcome"] == "ok") {
+            for s in rs
+                .iter()
+                .filter(|s| s["outcome"] == "ok")
+                .chain(refs.iter())
+            {
                 if let Some(fp) = s["fingerprint"].as_str() {
                     // Keyed by iteration so differing per-iteration keys are
                     // compared like for like across roles.
@@ -1449,6 +1500,8 @@ fn summarize(samples: &[Json], roles: &[&str]) -> Vec<Json> {
                     "p75": if srt.is_empty() { json!(null) } else { json!(percentile(&srt, 75.0)) },
                     "spread_pct": spread,
                     "error_example": rs.iter().find(|s| s["outcome"] != "ok").map(|s| s["error"].clone()),
+                    "reference_ns": refs.iter().find(|s| s["fingerprint"].is_string()).and_then(|s| s["value"].as_f64()),
+                    "reference_error": refs.iter().find_map(|s| s["error"].as_str()),
                 }),
             );
         }
