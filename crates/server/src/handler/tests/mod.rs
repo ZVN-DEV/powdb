@@ -5,6 +5,7 @@
 mod auth;
 mod errors;
 mod gate;
+mod inline_rollback;
 mod query;
 mod sync;
 mod transaction;

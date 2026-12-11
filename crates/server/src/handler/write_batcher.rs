@@ -92,8 +92,14 @@ fn unique_eq_filter_column(filter: Option<&Expr>) -> Option<&str> {
 }
 
 /// True when `stmt` is a bounded single-row DML operation that can safely run
-/// inline on a Tokio worker under `run_with_deferred_durability` (no full scan,
-/// no overflow I/O, no `fdatasync`).
+/// inline on a Tokio worker under `run_with_deferred_durability`: no full scan,
+/// no overflow I/O and no `fdatasync` on the success path.
+///
+/// A statement that FAILS after opening its statement transaction is rolled
+/// back by truncating and syncing the WAL and reopening the catalog, which is
+/// not bounded. Inline callers therefore run the statement under
+/// [`offload_inline_blocking_section`], which moves that rollback off the
+/// worker's task queue.
 fn is_inline_point_dml(stmt: &Statement, eng: &Engine) -> bool {
     match stmt {
         Statement::Insert(ins) => {
@@ -122,6 +128,32 @@ fn is_inline_point_dml(stmt: &Statement, eng: &Engine) -> bool {
                     .is_some_and(|col| eng.catalog().is_index_unique(&d.source, col) == Some(true))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of blocking sections this thread offloaded through
+    /// [`offload_inline_blocking_section`].
+    pub(super) static INLINE_OFFLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`powdb_query::blocking`] hook for statements executed inline on a Tokio
+/// worker. The executor routes long blocking sections (a failed statement's
+/// rollback) through it, and on the multi-threaded runtime they run under
+/// `block_in_place`, so the worker hands its queued tasks to another thread
+/// instead of stalling unrelated connections behind the rollback. Anywhere
+/// else (a current-thread runtime in tests, no runtime) it runs the section
+/// directly.
+pub(super) fn offload_inline_blocking_section(section: &mut dyn FnMut()) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    #[cfg(test)]
+    INLINE_OFFLOADS.with(|calls| calls.set(calls.get() + 1));
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(section);
+        }
+        _ => section(),
     }
 }
 
@@ -424,6 +456,8 @@ impl WriteBatcher {
 
             eng.run_with_deferred_durability(|eng| {
                 let _cancel_guard = powdb_query::cancel::install(Arc::clone(&cancel));
+                let _blocking_guard =
+                    powdb_query::blocking::install(offload_inline_blocking_section);
                 eng.execute_statement(stmt)
             })
         };
@@ -951,6 +985,8 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
                 {
                     let batch_len = batch.len();
                     let (outcomes, ticket) = eng.run_with_deferred_durability(|eng| {
+                        let _blocking_guard =
+                            powdb_query::blocking::install(offload_inline_blocking_section);
                         let mut out = Vec::with_capacity(batch_len);
                         for job in batch {
                             let _cancel_guard = powdb_query::cancel::install(job.cancel);

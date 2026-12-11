@@ -152,8 +152,13 @@ impl Engine {
                     Ok(result)
                 }
                 Err(error) => {
-                    if let Err(rollback_error) = self.rollback_transaction_preserving_wal_archive()
-                    {
+                    // The rollback truncates and syncs the WAL and reopens the
+                    // catalog. When the server runs this statement inline on an
+                    // async worker it installs a hook that moves the worker's
+                    // other tasks elsewhere for the duration.
+                    let rolled_back =
+                        crate::blocking::run(|| self.rollback_transaction_preserving_wal_archive());
+                    if let Err(rollback_error) = rolled_back {
                         tracing::error!(%rollback_error, "failed statement could not be rolled back");
                         self.poison_live_state();
                         return Err(QueryError::EnginePoisoned);
