@@ -707,3 +707,66 @@ fn overflow_v2_rows_work_for_unreferenced_and_referenced_spilled_columns() {
         assert_matches_generic_exact(&mut engine, query);
     }
 }
+
+#[test]
+fn lazy_fault_expressions_in_group_by_match_generic() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path()).unwrap();
+    engine
+        .execute_powql("type Faulty { k: int, x: int }")
+        .unwrap();
+
+    // Empty table: runtime-fault-capable group key / aggregate / HAVING must
+    // never evaluate when zero rows enter the group-by.
+    for query in [
+        "Faulty group (1 / (1 - 1)) { n: count(*) }",
+        "Faulty group (9223372036854775807 + 1) { n: count(*) }",
+        "Faulty group 1 { s: sum(1 / (1 - 1)) }",
+        "Faulty group 1 { n: count(*) } having (1 / (1 - 1)) = 1",
+    ] {
+        let rows = assert_matches_generic_exact(&mut engine, query);
+        assert!(rows.is_empty(), "{query} on empty table returned {rows:?}");
+    }
+
+    engine
+        .execute_powql("insert Faulty { k := 1, x := 2 }, { k := 1, x := 0 }, { k := 2, x := 5 }")
+        .unwrap();
+
+    // Filtered-out input: still zero rows, so no fault may fire.
+    for query in [
+        "Faulty filter .k > 100 group (1 / (1 - 1)) { n: count(*) }",
+        "Faulty filter .k > 100 group (9223372036854775807 + 1) { n: count(*) }",
+        "Faulty filter .k > 100 group 1 { s: sum(1 / (1 - 1)) }",
+        "Faulty filter .k > 100 group 1 { n: count(*) } having (1 / (1 - 1)) = 1",
+        "Faulty filter .x != 0 group .k { .k, s: sum(100 / .x) }",
+        "Faulty filter .x != 0 group (100 / .x) { n: count(*) }",
+        "Faulty filter .x != 0 group 1 { n: count(*) }",
+    ] {
+        assert_matches_generic_exact(&mut engine, query);
+    }
+
+    // Surviving row triggers the arithmetic fault on streaming RW, streaming RO,
+    // and forced-generic.
+    for query in [
+        "Faulty group (1 / (1 - 1)) { n: count(*) }",
+        "Faulty group (9223372036854775807 + 1) { n: count(*) }",
+        "Faulty filter .x = 0 group .k { .k, s: sum(100 / .x) }",
+        "Faulty group 1 { n: count(*) } having (1 / (1 - 1)) = 1",
+    ] {
+        engine.set_force_generic_path(true);
+        let generic_err = engine.execute_powql(query).unwrap_err();
+        engine.set_force_generic_path(false);
+        let fast_rw_err = engine.execute_powql(query).unwrap_err();
+        let fast_ro_err = engine.execute_powql_readonly(query).unwrap_err();
+        assert_eq!(
+            fast_rw_err.to_string(),
+            generic_err.to_string(),
+            "fast rw vs generic for `{query}`"
+        );
+        assert_eq!(
+            fast_ro_err.to_string(),
+            generic_err.to_string(),
+            "fast ro vs generic for `{query}`"
+        );
+    }
+}

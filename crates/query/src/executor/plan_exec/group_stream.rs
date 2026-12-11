@@ -1573,25 +1573,13 @@ fn try_build_inline_filter(
     }
 }
 
+/// Only pure, deterministic, fault-free literals qualify for `KeyStrategy::Constant`.
+/// Compound constant expressions (such as `1 / 0` or `now()`) fall through to
+/// `KeyStrategy::MultiOrExpr` so empty/filtered-out inputs never trigger lazy
+/// faults and non-deterministic functions evaluate per surviving row just like
+/// the generic executor.
 fn expr_is_constant(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null => true,
-        Expr::UnaryOp(_, inner) | Expr::Cast(inner, _) => expr_is_constant(inner),
-        Expr::BinaryOp(l, _, r) | Expr::Coalesce(l, r) => {
-            expr_is_constant(l) && expr_is_constant(r)
-        }
-        Expr::ScalarFunc(_, args) => args.iter().all(expr_is_constant),
-        Expr::InList { expr, list, .. } => {
-            expr_is_constant(expr) && list.iter().all(expr_is_constant)
-        }
-        Expr::Case { whens, else_expr } => {
-            whens
-                .iter()
-                .all(|(w, t)| expr_is_constant(w) && expr_is_constant(t))
-                && else_expr.as_ref().is_none_or(|e| expr_is_constant(e))
-        }
-        _ => false,
-    }
+    matches!(expr, Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null)
 }
 
 /// Collect every column index referenced anywhere inside `expr`, including
@@ -1835,7 +1823,7 @@ struct StreamCtx<'a> {
 
 /// Strategy for grouping keys during streaming execution.
 enum KeyStrategy {
-    Constant(Vec<Value>),
+    Constant,
     SingleInt { col: usize, is_datetime: bool },
     SingleFloat { col: usize },
     SingleBool { col: usize },
@@ -2094,8 +2082,7 @@ impl Engine {
             .collect();
 
         let key_strategy = if is_const_group {
-            let const_vals = keys.iter().map(|k| eval_expr(&k.expr, &[], &[])).collect();
-            KeyStrategy::Constant(const_vals)
+            KeyStrategy::Constant
         } else if keys.len() == 1 {
             if let Some(col) = key_indices[0] {
                 match schema.columns[col].type_id {
@@ -2266,30 +2253,24 @@ impl Engine {
             .all(|plan| matches!(plan, AggPlan::CountAll));
 
         match strategy {
-            KeyStrategy::Constant(const_keys) => {
+            KeyStrategy::Constant => {
                 if let Some(fixed_plans) = ctx.fixed_plans.as_deref() {
-                    return self.stream_constant_fixed::<HAS_OVERFLOW>(
-                        &ctx,
-                        const_keys,
-                        fixed_plans,
-                    );
+                    return self.stream_constant_fixed::<HAS_OVERFLOW>(&ctx, fixed_plans);
                 }
                 if ctx.agg_plans.len() == 1 {
                     match ctx.agg_plans[0] {
                         AggPlan::MaxStr { col } => {
-                            return self.stream_constant_extreme_str::<HAS_OVERFLOW>(
-                                &ctx, const_keys, col, false,
-                            );
+                            return self
+                                .stream_constant_extreme_str::<HAS_OVERFLOW>(&ctx, col, false);
                         }
                         AggPlan::MinStr { col } => {
-                            return self.stream_constant_extreme_str::<HAS_OVERFLOW>(
-                                &ctx, const_keys, col, true,
-                            );
+                            return self
+                                .stream_constant_extreme_str::<HAS_OVERFLOW>(&ctx, col, true);
                         }
                         _ => {}
                     }
                 }
-                self.stream_constant_group::<HAS_OVERFLOW>(&ctx, const_keys)
+                self.stream_constant_group::<HAS_OVERFLOW>(&ctx)
             }
             KeyStrategy::SingleInt { col, is_datetime } => {
                 if count_all_only {
@@ -2334,7 +2315,6 @@ impl Engine {
     fn stream_constant_fixed<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
-        const_keys: Vec<Value>,
         fixed_plans: &[FixedAggPlan],
     ) -> Result<QueryResult, QueryError> {
         let mut accs: Vec<FixedAcc> = fixed_plans.iter().map(FixedAggPlan::new_acc).collect();
@@ -2348,8 +2328,10 @@ impl Engine {
 
         let mut rows = Vec::new();
         if seen {
-            let mut row = Vec::with_capacity(const_keys.len() + fixed_plans.len());
-            row.extend(const_keys);
+            let mut row = Vec::with_capacity(ctx.keys.len() + fixed_plans.len());
+            for key in ctx.keys {
+                row.push(eval_expr(&key.expr, &[], &[]));
+            }
             for (plan, acc) in fixed_plans.iter().zip(accs) {
                 row.push(plan.finalize(acc)?);
             }
@@ -2373,7 +2355,6 @@ impl Engine {
     fn stream_constant_extreme_str<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
-        const_keys: Vec<Value>,
         col: usize,
         is_min: bool,
     ) -> Result<QueryResult, QueryError> {
@@ -2408,8 +2389,10 @@ impl Engine {
 
         let mut rows = Vec::new();
         if seen {
-            let mut row = Vec::with_capacity(const_keys.len() + 1);
-            row.extend(const_keys);
+            let mut row = Vec::with_capacity(ctx.keys.len() + 1);
+            for key in ctx.keys {
+                row.push(eval_expr(&key.expr, &[], &[]));
+            }
             let val = match best {
                 None => Value::Empty,
                 Some(bytes) => {
@@ -2440,7 +2423,6 @@ impl Engine {
     fn stream_constant_group<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
-        const_keys: Vec<Value>,
     ) -> Result<QueryResult, QueryError> {
         let mut accs: Vec<TypedAcc> = ctx.agg_plans.iter().map(AggPlan::new_acc).collect();
         let mut seen = false;
@@ -2462,8 +2444,10 @@ impl Engine {
 
         let mut rows = Vec::new();
         if seen {
-            let mut row = Vec::with_capacity(const_keys.len() + ctx.agg_plans.len());
-            row.extend(const_keys);
+            let mut row = Vec::with_capacity(ctx.keys.len() + ctx.agg_plans.len());
+            for key in ctx.keys {
+                row.push(eval_expr(&key.expr, &[], &[]));
+            }
             for (plan, acc) in ctx.agg_plans.iter().zip(accs) {
                 row.push(finalize_acc(plan, acc)?);
             }
