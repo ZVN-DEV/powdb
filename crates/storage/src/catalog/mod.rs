@@ -1,6 +1,6 @@
 use crate::btree::{BTree, IndexStats};
 use crate::error::StorageError;
-use crate::heap::{DirtyPageBudget, HeapFile};
+use crate::heap::{DirtyPageBudget, HeapFile, RedoOutcome};
 use crate::page::{UpdateFit, OVERFLOW_CHAIN_END, OVERFLOW_PAYLOAD_CAP};
 use crate::row::{encode_row_into, encode_row_v2_into, plan_spill, OverflowStub, MAX_VALUE_SIZE};
 use crate::stored_json_path::{StoredJsonPathSegmentV1, StoredJsonPathV1};
@@ -271,24 +271,103 @@ fn with_replay_table(table: &str, error: io::Error) -> io::Error {
     }
 }
 
-/// For each row a committed Delete record names, the index of the last such
-/// record in `records`. Replay consults it when an Update record finds its
-/// row already deleted on the page, to tell a page that reached disk after a
-/// later delete (expected) from a page that does not match the log (refused).
-fn committed_delete_positions(
+/// A replay refusal for a row record: the page does not match the log.
+fn replay_refusal(table: &str, rid: RowId, why: &str) -> io::Error {
+    StorageError::WalReplay(format!(
+        "table '{table}': replay: page {} slot {}: {why}; the heap does not match the write-ahead log",
+        rid.page_id, rid.slot_index
+    ))
+    .into()
+}
+
+/// Where the last committed write of one row sits in the replayed log.
+#[derive(Debug, Clone, Copy)]
+struct LastWrites {
+    /// Index of the last committed Update or Delete record naming the row.
+    write: usize,
+    /// Index of the last committed Delete record naming the row.
+    delete: Option<usize>,
+}
+
+/// For each row a committed Update or Delete record names, where its last
+/// such records sit in `records`.
+///
+/// A page can reach disk holding changes newer than its LSN: every writer
+/// stamps now, but data directories written before this fix have such pages,
+/// and so does a page replay itself held back (see `HeldPage`). Redoing an
+/// older record onto that page can find its row deleted, its slot holding a
+/// later version, or no room for an older and larger version. Each is
+/// expected exactly when a later committed write of the same row is still to
+/// come: that write sets the row's final state, so the older record has
+/// nothing left to contribute. Without one, the page does not match the log.
+fn committed_row_writes(
     records: &[WalRecord],
     committed: &[bool],
-) -> FxHashMap<(String, RowId), usize> {
-    let mut positions = FxHashMap::default();
+) -> FxHashMap<(String, RowId), LastWrites> {
+    let mut positions: FxHashMap<(String, RowId), LastWrites> = FxHashMap::default();
     for (index, rec) in records.iter().enumerate() {
-        if rec.record_type != WalRecordType::Delete || !committed[index] {
+        let is_delete = match rec.record_type {
+            WalRecordType::Update => false,
+            WalRecordType::Delete => true,
+            _ => continue,
+        };
+        if !committed[index] {
             continue;
         }
         if let Some((table, rid, _)) = decode_wal_payload(&rec.data) {
-            positions.insert((table, rid), index);
+            let entry = positions.entry((table, rid)).or_insert(LastWrites {
+                write: index,
+                delete: None,
+            });
+            entry.write = index;
+            if is_delete {
+                entry.delete = Some(index);
+            }
         }
     }
     positions
+}
+
+/// A data page replay may not stamp past `cap` yet, because an Update record
+/// at `cap + 1` is still waiting to be applied (see `DeferredUpdate`). If the
+/// page reached disk carrying a later LSN and the process died, the next
+/// recovery would skip that record and lose the update.
+#[derive(Debug, Clone, Copy)]
+struct HeldPage {
+    cap: u64,
+    /// The highest LSN replay applied to the page, stamped once released.
+    seen: u64,
+}
+
+/// An Update record that is the last committed write of its row but did not
+/// fit when replay reached it. That happens on a page that reached disk
+/// holding newer, larger versions of other rows than the ones the record was
+/// logged next to. Every later record of the page brings those rows back to
+/// their logged versions, and the page held the final versions of all its
+/// rows at runtime, so the update fits once the rest of the log is applied.
+#[derive(Debug)]
+struct DeferredUpdate {
+    table: String,
+    rid: RowId,
+    bytes: Vec<u8>,
+}
+
+/// Stamp a page replay just applied a record to, unless it is held.
+fn stamp_replayed_page(
+    heap: &mut HeapFile,
+    held: &mut FxHashMap<String, FxHashMap<u32, HeldPage>>,
+    table: &str,
+    page_id: u32,
+    lsn: u64,
+) -> io::Result<()> {
+    if let Some(page) = held
+        .get_mut(table)
+        .and_then(|pages| pages.get_mut(&page_id))
+    {
+        page.seen = page.seen.max(lsn);
+        return heap.set_page_lsn(page_id, lsn.min(page.cap));
+    }
+    heap.set_page_lsn(page_id, lsn)
 }
 
 type WalArchiveCallback<'a> = &'a mut dyn FnMut(&Path, &[WalRecord]) -> io::Result<()>;
@@ -930,6 +1009,59 @@ impl Catalog {
         Ok(())
     }
 
+    /// Apply the Update records replay deferred (see `DeferredUpdate`), in
+    /// log order, then stamp the pages it held. `table` limits this to one
+    /// table, ahead of a DDL record that rewrites it. Returns how many were
+    /// applied. An update that still does not fit means the page does not
+    /// match the log.
+    fn settle_deferred_updates(
+        &mut self,
+        deferred: &mut Vec<DeferredUpdate>,
+        held: &mut FxHashMap<String, FxHashMap<u32, HeldPage>>,
+        table: Option<&str>,
+    ) -> io::Result<usize> {
+        let mut applied = 0usize;
+        let mut kept = Vec::new();
+        for update in deferred.drain(..) {
+            if table.is_some_and(|name| name != update.table) {
+                kept.push(update);
+                continue;
+            }
+            let Some(slot) = self.name_to_slot.get(&update.table).copied() else {
+                continue;
+            };
+            let outcome = self.tables[slot]
+                .heap
+                .redo_update(update.rid, &update.bytes)
+                .map_err(|error| with_replay_table(&update.table, error))?;
+            if outcome != RedoOutcome::Applied {
+                return Err(replay_refusal(
+                    &update.table,
+                    update.rid,
+                    "the last update of the row does not fit even after the rest of the log",
+                ));
+            }
+            applied += 1;
+        }
+        *deferred = kept;
+        let names: Vec<String> = match table {
+            Some(name) => vec![name.to_string()],
+            None => held.keys().cloned().collect(),
+        };
+        for name in names {
+            let Some(pages) = held.remove(&name) else {
+                continue;
+            };
+            let Some(slot) = self.name_to_slot.get(&name).copied() else {
+                continue;
+            };
+            for (page_id, page) in pages {
+                self.tables[slot].heap.set_page_lsn(page_id, page.seen)?;
+            }
+        }
+        Ok(applied)
+    }
+
     fn replay_records(&mut self, records: &[WalRecord]) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -1043,9 +1175,12 @@ impl Catalog {
                 first_dropped = Some((index, why));
             }
         };
-        // Built on first use only: where the last committed Delete of each
-        // row sits in this log. See the Update arm.
-        let mut later_deletes: Option<FxHashMap<(String, RowId), usize>> = None;
+        // Built on first use only: where the last committed writes of each
+        // row sit in this log. See `committed_row_writes`.
+        let mut later_writes: Option<FxHashMap<(String, RowId), LastWrites>> = None;
+        let mut superseded = 0usize;
+        let mut deferred: Vec<DeferredUpdate> = Vec::new();
+        let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
         for (index, rec) in records.iter().enumerate() {
             if has_boundaries
                 && !committed_row_records[index]
@@ -1088,14 +1223,55 @@ impl Catalog {
                             //
                             // Every Insert stamps its page as soon as the row
                             // lands, so a page that already holds this slot
-                            // carries this LSN and was skipped above. Finding
-                            // the slot taken here means the heap does not
-                            // match the log, and `insert_at` refuses.
-                            tbl.heap
-                                .insert_at(rid, &row_bytes)
-                                .map_err(|error| with_replay_table(&table_name, error))?;
-                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
-                            replayed_inserts += 1;
+                            // normally carries this LSN and was skipped above.
+                            // The exception is a page replay held below this
+                            // LSN and that reached disk anyway: the slot is
+                            // there, and a later write of the row (which
+                            // replay will redo) explains whatever it holds.
+                            // Anything else is a heap that does not match the
+                            // log.
+                            let why = match tbl
+                                .heap
+                                .redo_insert(rid, &row_bytes)
+                                .map_err(|error| with_replay_table(&table_name, error))?
+                            {
+                                RedoOutcome::Applied => {
+                                    stamp_replayed_page(
+                                        &mut tbl.heap,
+                                        &mut held,
+                                        &table_name,
+                                        rid.page_id,
+                                        rec.lsn,
+                                    )?;
+                                    replayed_inserts += 1;
+                                    continue;
+                                }
+                                RedoOutcome::NoRoom => {
+                                    "the row does not fit on the page even after compaction"
+                                }
+                                outcome => {
+                                    let writes = later_writes.get_or_insert_with(|| {
+                                        committed_row_writes(records, &committed_row_records)
+                                    });
+                                    let later = writes.get(&(table_name.clone(), rid));
+                                    let explained = if outcome == RedoOutcome::Deleted {
+                                        later.and_then(|w| w.delete).is_some_and(|at| at > index)
+                                    } else {
+                                        later.is_some_and(|w| w.write > index)
+                                    };
+                                    if explained {
+                                        superseded += 1;
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    if outcome == RedoOutcome::Deleted {
+                                        "the slot is already deleted"
+                                    } else {
+                                        "the slot already holds a different row"
+                                    }
+                                }
+                            };
+                            return Err(replay_refusal(&table_name, rid, why));
                         } else {
                             note_dropped(index, "insert for a table this catalog does not have");
                         }
@@ -1123,37 +1299,67 @@ impl Catalog {
                             // place or not at all. Relocating it here put the
                             // row in a slot a later Insert record needed, and
                             // that committed row was lost (ENG-9339).
-                            let applied = tbl
+                            let outcome = tbl
                                 .heap
                                 .redo_update(rid, &row_bytes)
                                 .map_err(|error| with_replay_table(&table_name, error))?;
-                            if !applied {
-                                // The slot is deleted. Pages can reach disk
-                                // between statements carrying changes whose
-                                // records never stamped them (the bulk delete
-                                // and in-place patch paths), so a page that
-                                // already holds a later delete of this row is
-                                // expected, and that delete is in this log.
-                                // Anything else is a heap that does not match
-                                // the log.
-                                let deletes = later_deletes.get_or_insert_with(|| {
-                                    committed_delete_positions(records, &committed_row_records)
-                                });
-                                let explained = deletes
-                                    .get(&(table_name.clone(), rid))
-                                    .is_some_and(|&at| at > index);
-                                if !explained {
-                                    return Err(StorageError::WalReplay(format!(
-                                        "table '{table_name}': replay: page {} slot {}: an update names a deleted row and no later delete in the log explains it; the heap does not match the write-ahead log",
-                                        rid.page_id, rid.slot_index
-                                    ))
-                                    .into());
+                            if outcome == RedoOutcome::Applied {
+                                stamp_replayed_page(
+                                    &mut tbl.heap,
+                                    &mut held,
+                                    &table_name,
+                                    rid.page_id,
+                                    rec.lsn,
+                                )?;
+                                replayed_updates += 1;
+                                continue;
+                            }
+                            // The row is deleted, or this older version does
+                            // not fit: the page reached disk holding changes
+                            // newer than this record (see
+                            // `committed_row_writes`).
+                            let writes = later_writes.get_or_insert_with(|| {
+                                committed_row_writes(records, &committed_row_records)
+                            });
+                            let later = writes.get(&(table_name.clone(), rid)).copied();
+                            if outcome == RedoOutcome::Deleted {
+                                if !later.and_then(|w| w.delete).is_some_and(|at| at > index) {
+                                    return Err(replay_refusal(
+                                        &table_name,
+                                        rid,
+                                        "an update names a deleted row and no later delete in the log explains it",
+                                    ));
                                 }
+                                superseded += 1;
                                 skipped += 1;
                                 continue;
                             }
-                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
-                            replayed_updates += 1;
+                            if later.is_some_and(|w| w.write > index) {
+                                superseded += 1;
+                                skipped += 1;
+                                continue;
+                            }
+                            // The row's final version. It fits once the rest
+                            // of the log has brought the page's other rows to
+                            // their logged versions: apply it then, and keep
+                            // the page's LSN below it until it is applied.
+                            let page = held
+                                .entry(table_name.clone())
+                                .or_default()
+                                .entry(rid.page_id)
+                                .or_insert(HeldPage {
+                                    cap: u64::MAX,
+                                    seen: 0,
+                                });
+                            if rec.lsn > 0 {
+                                page.cap = page.cap.min(rec.lsn - 1);
+                                page.seen = page.seen.max(rec.lsn);
+                            }
+                            deferred.push(DeferredUpdate {
+                                table: table_name,
+                                rid,
+                                bytes: row_bytes,
+                            });
                         } else {
                             note_dropped(index, "update for a table this catalog does not have");
                         }
@@ -1182,7 +1388,13 @@ impl Catalog {
                             tbl.heap
                                 .redo_delete(rid)
                                 .map_err(|error| with_replay_table(&table_name, error))?;
-                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
+                            stamp_replayed_page(
+                                &mut tbl.heap,
+                                &mut held,
+                                &table_name,
+                                rid.page_id,
+                                rec.lsn,
+                            )?;
                             replayed_deletes += 1;
                         } else {
                             note_dropped(index, "delete for a table this catalog does not have");
@@ -1278,6 +1490,9 @@ impl Catalog {
                 WalRecordType::DdlDropTable => {
                     saw_ddl = true;
                     if let Some((table_name, _)) = decode_ddl_table_name(&rec.data) {
+                        // Nothing held for this table matters once it is gone.
+                        deferred.retain(|update| update.table != table_name);
+                        held.remove(&table_name);
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             let heap_path = self.data_dir.join(format!("{table_name}.heap"));
                             if heap_path.exists() {
@@ -1310,6 +1525,13 @@ impl Catalog {
                 WalRecordType::DdlAddColumn => {
                     saw_ddl = true;
                     if let Some((table_name, col)) = decode_ddl_alter_add_column(&rec.data) {
+                        // The rewrite below re-encodes every row and stamps
+                        // every page: anything held for the table goes first.
+                        replayed_updates += self.settle_deferred_updates(
+                            &mut deferred,
+                            &mut held,
+                            Some(&table_name),
+                        )?;
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             let tbl = &mut self.tables[slot];
                             if !tbl.schema.columns.iter().any(|c| c.name == col.name) {
@@ -1347,6 +1569,12 @@ impl Catalog {
                 WalRecordType::DdlDropColumn => {
                     saw_ddl = true;
                     if let Some((table_name, col_name)) = decode_ddl_alter_drop_column(&rec.data) {
+                        // As for an added column.
+                        replayed_updates += self.settle_deferred_updates(
+                            &mut deferred,
+                            &mut held,
+                            Some(&table_name),
+                        )?;
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             {
                                 let tbl = &mut self.tables[slot];
@@ -1397,6 +1625,8 @@ impl Catalog {
                 }
             }
         }
+        let deferred_updates = deferred.len();
+        replayed_updates += self.settle_deferred_updates(&mut deferred, &mut held, None)?;
         if let Some((index, why)) = first_dropped {
             warn!(
                 dropped,
@@ -1410,6 +1640,8 @@ impl Catalog {
             updates = replayed_updates,
             deletes = replayed_deletes,
             skipped = skipped,
+            superseded = superseded,
+            deferred_updates = deferred_updates,
             skipped_uncommitted = skipped_uncommitted,
             dropped = dropped,
             "WAL record apply complete (commit-boundary + LSN idempotent)"
@@ -2647,6 +2879,15 @@ impl Catalog {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
         let count = self.tables[slot].delete_many(rids)?;
+        // Stamp every page this touched with the batch's last LSN, like
+        // every other writer. These pages used to reach disk holding deletes
+        // newer than their LSN, and replay then redid older records onto
+        // them (ENG-9339).
+        let mut pages: Vec<u32> = rids.iter().map(|rid| rid.page_id).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let lsn = self.wal.last_appended_lsn();
+        self.tables[slot].heap.stamp_written_pages(&pages, lsn)?;
         self.free_overflow_chain(slot, old_pages);
         Ok(count)
     }
@@ -2725,9 +2966,15 @@ impl Catalog {
         // the only things we append inside the hook.
         let name_bytes = table.as_bytes();
         let mut append_error: Option<io::Error> = None;
+        // The pages this deletes from, to stamp once the scan is done (the
+        // scan holds the heap, so the hook cannot).
+        let mut touched: Vec<u32> = Vec::new();
         let count = tbl.scan_delete_matching_with_hook(pred, |rid, row_bytes| {
             if append_error.is_some() {
                 return;
+            }
+            if touched.last() != Some(&rid.page_id) {
+                touched.push(rid.page_id);
             }
             let mut payload: Vec<u8> =
                 Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
@@ -2751,6 +2998,9 @@ impl Catalog {
         if let Some(error) = append_error {
             return Err(error);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&touched, wal.last_appended_lsn())?;
         if autocommit && count > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -2791,9 +3041,13 @@ impl Catalog {
         let tbl = &mut tables[slot];
         let name_bytes = table.as_bytes();
         let mut append_error: Option<io::Error> = None;
+        let mut touched: Vec<u32> = Vec::new();
         let result = tbl.scan_patch_matching_with_hook(pred, try_mutate, |rid, row_bytes| {
             if append_error.is_some() {
                 return;
+            }
+            if touched.last() != Some(&rid.page_id) {
+                touched.push(rid.page_id);
             }
             let mut payload: Vec<u8> =
                 Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
@@ -2812,6 +3066,9 @@ impl Catalog {
         if let Some(error) = append_error {
             return Err(error);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&touched, wal.last_appended_lsn())?;
         if autocommit && result.0 > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -3031,6 +3288,11 @@ impl Catalog {
         let table_name = tbl.schema.table_name.clone();
         let tx_id = self.next_tx();
         self.wal_log(tx_id, WalRecordType::Update, &table_name, rid, &new_bytes)?;
+        // Stamp like every other writer: see `delete_many`.
+        let lsn = self.wal.last_appended_lsn();
+        self.tables[slot]
+            .heap
+            .stamp_written_pages(&[rid.page_id], lsn)?;
         Ok(true)
     }
 
@@ -3092,6 +3354,11 @@ impl Catalog {
         let table_name = tbl.schema.table_name.clone();
         let tx_id = self.next_tx();
         self.wal_log(tx_id, WalRecordType::Update, &table_name, rid, &new_bytes)?;
+        // Stamp like every other writer: see `delete_many`.
+        let lsn = self.wal.last_appended_lsn();
+        self.tables[slot]
+            .heap
+            .stamp_written_pages(&[rid.page_id], lsn)?;
         Ok(true)
     }
 
