@@ -64,9 +64,10 @@ fn failed_cached_insert_leaves_no_row() {
     }
     // Fault injection: occupy the view registry's temp path with a directory,
     // so persisting the clean -> dirty transition fails (as ENOSPC/EIO would).
-    let tmp = d
-        .path()
-        .join(format!("{}.tmp", powdb_storage::data_dir::VIEW_REGISTRY_FILE));
+    let tmp = d.path().join(format!(
+        "{}.tmp",
+        powdb_storage::data_dir::VIEW_REGISTRY_FILE
+    ));
     std::fs::create_dir(&tmp).unwrap();
     let r = ex(&mut e, "insert S { id := 3, v := 7 }");
     std::fs::remove_dir(&tmp).unwrap();
@@ -97,7 +98,11 @@ fn failed_cached_insert_leaves_no_row() {
 fn cached_insert_errors_leave_no_row_and_abort_explicit_transactions() {
     let d = tempfile::tempdir().unwrap();
     let mut e = Engine::new(d.path()).unwrap();
-    ex(&mut e, "type U { required unique id: int, required v: int }").unwrap();
+    ex(
+        &mut e,
+        "type U { required unique id: int, required v: int }",
+    )
+    .unwrap();
     ex(&mut e, "insert U { id := 1, v := 1 }").unwrap(); // primes the cache
     ex(&mut e, "insert U { id := 2, v := 2 }").unwrap(); // cache hit
 

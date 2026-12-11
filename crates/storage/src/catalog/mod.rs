@@ -2542,53 +2542,44 @@ impl Catalog {
             }
             let mut rids = Vec::with_capacity(rows.len());
             let mut scratch = Vec::new();
+            // Set when an overflow (spill) row ends the batched prefix.
+            let mut switched_to_per_row = false;
             let loop_res: io::Result<()> = (|| {
                 for values in rows {
                     let _ = tbl.preflight_insert(values)?;
                     if crate::row::v1_encoded_len(tbl.row_layout(), values)
-                        <= crate::page::MAX_ROW_DATA_SIZE
+                        > crate::page::MAX_ROW_DATA_SIZE
                     {
-                        crate::row::encode_row_into_with_layout(
-                            &tbl.schema,
-                            tbl.row_layout(),
-                            values,
-                            &mut scratch,
-                        );
-                        let rid = tbl.insert_encoded_checked_unique_only(values, &scratch)?;
-                        rids.push(rid);
-                    } else {
-                        // Overflow spill row: flush any pending batch first via
-                        // regular `insert` (already maintains all indexes).
-                        if !rids.is_empty() {
-                            let start = rids.len();
-                            let _ = start;
-                        }
-                        let rid = tbl.insert(values)?;
-                        // Already inserted into non-unique indexes; fall back
-                        // to finishing any remaining rows via `insert` after
-                        // maintaining the prefix we deferred.
-                        let _ = rid;
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "switch_to_per_row",
-                        ));
+                        // Overflow spill row: the regular `insert` writes it
+                        // with every index maintained. It and the rows after
+                        // it go one by one, below.
+                        tbl.insert(values)?;
+                        switched_to_per_row = true;
+                        return Ok(());
                     }
+                    crate::row::encode_row_into_with_layout(
+                        &tbl.schema,
+                        tbl.row_layout(),
+                        values,
+                        &mut scratch,
+                    );
+                    let rid = tbl.insert_encoded_checked_unique_only(values, &scratch)?;
+                    rids.push(rid);
                 }
                 Ok(())
             })();
-            if let Err(ref e) = loop_res {
-                if e.kind() == io::ErrorKind::Interrupted {
-                    let done = rids.len();
-                    tbl.maintain_non_unique_indexes_batch(&rows[..done], &rids);
-                    // Row at `done` was already inserted by `tbl.insert(values)?`.
-                    for values in &rows[done + 1..] {
-                        tbl.insert(values)?;
-                    }
-                    return Ok(());
+            // The batched prefix is in the heap and its unique indexes either
+            // way; add its deferred non-unique entries before anything else.
+            let done = rids.len();
+            tbl.maintain_non_unique_indexes_batch(&rows[..done], &rids);
+            loop_res?;
+            if switched_to_per_row {
+                // Row `done` is the spill row, already inserted above.
+                for values in &rows[done + 1..] {
+                    tbl.insert(values)?;
                 }
             }
-            tbl.maintain_non_unique_indexes_batch(&rows[..rids.len()], &rids);
-            return loop_res;
+            return Ok(());
         }
         let tx_id = self.next_tx();
         let autocommit = self.active_tx_id.is_none();
