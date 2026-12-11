@@ -13,8 +13,14 @@
 //! A refusal at open then fell through to `Drop for Catalog`, whose checkpoint
 //! flushed the half-replayed heap and truncated the log: the next open
 //! succeeded without every record after the refused one.
+//!
+//! Replaying the drop and create records also rebuilt the new instance from
+//! the create record alone. Index creation writes no log record, so the new
+//! instance came back without its indexes (F3).
 
 use powdb_storage::catalog::Catalog;
+use powdb_storage::pj1::parse_json_text;
+use powdb_storage::stored_json_path::{StoredJsonPathSegmentV1, StoredJsonPathV1};
 use powdb_storage::types::{ColumnDef, RowId, Schema, TypeId, Value};
 use powdb_storage::wal::{Wal, WalRecordType};
 use std::path::Path;
@@ -376,4 +382,226 @@ fn a_refused_rollback_keeps_the_log_and_every_later_open_refuses() {
         assert_eq!(reopened, refused, "open {attempt} must refuse the same way");
     }
     assert_eq!(wal_len(dir.path()), logged);
+}
+
+fn docs_schema() -> Schema {
+    Schema {
+        table_name: "docs".into(),
+        columns: vec![
+            ColumnDef {
+                name: "id".into(),
+                type_id: TypeId::Int,
+                required: true,
+                position: 0,
+            },
+            ColumnDef {
+                name: "data".into(),
+                type_id: TypeId::Json,
+                required: false,
+                position: 1,
+            },
+        ],
+    }
+}
+
+fn doc(id: i64, author: &str) -> Vec<Value> {
+    let json = format!(r#"{{"author":"{author}"}}"#);
+    vec![
+        Value::Int(id),
+        Value::Json(parse_json_text(&json).unwrap().into_boxed_slice()),
+    ]
+}
+
+/// Both tables checkpointed with rows, then dropped and re-created with a
+/// unique and a plain column index on `users` and an expression index on
+/// `docs`, then one committed row each. Nothing after the drops is
+/// checkpointed. Returns the catalog still open and the expression index id.
+fn recreate_with_indexes(dir: &Path) -> (Catalog, u64) {
+    let mut cat = Catalog::create(dir).unwrap();
+    cat.create_table(schema("users")).unwrap();
+    cat.create_table(docs_schema()).unwrap();
+    for id in 0..5 {
+        cat.insert("users", &row(id)).unwrap();
+        cat.insert("docs", &doc(id, "Old")).unwrap();
+    }
+    cat.commit_autocommit().unwrap();
+    cat.checkpoint().unwrap();
+    cat.drop_table("users").unwrap();
+    cat.drop_table("docs").unwrap();
+    cat.create_table(schema("users")).unwrap();
+    cat.create_table(docs_schema()).unwrap();
+    cat.create_index_unique("users", "id", true).unwrap();
+    cat.create_index("users", "name").unwrap();
+    let path = StoredJsonPathV1::new("data", vec![StoredJsonPathSegmentV1::Key("author".into())]);
+    let expression = cat
+        .create_expression_index_metadata("docs", 1, path.canonical_text(), path, false)
+        .unwrap();
+    cat.insert("users", &row(1000)).unwrap();
+    cat.insert("docs", &doc(1000, "Ada")).unwrap();
+    cat.commit_autocommit().unwrap();
+    (cat, expression)
+}
+
+/// Every index of the re-created tables is there, and answers from the
+/// recovered heap.
+fn assert_recreated_indexes(cat: &mut Catalog, expression: u64) {
+    assert_eq!(ids(cat), vec![1000]);
+    assert_eq!(ids_in(cat, "docs"), vec![1000]);
+    assert!(
+        cat.has_index("users", "id"),
+        "unique index on users.id is gone"
+    );
+    assert!(
+        cat.has_index("users", "name"),
+        "index on users.name is gone"
+    );
+    assert_eq!(
+        cat.expression_index_metadata("docs")
+            .unwrap()
+            .iter()
+            .map(|meta| meta.index_id)
+            .collect::<Vec<_>>(),
+        vec![expression],
+        "expression index on docs is gone"
+    );
+    assert!(cat
+        .index_lookup("users", "id", &Value::Int(1000))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        cat.expression_index_lookup_all("docs", expression, &Value::Str("Ada".into()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        cat.insert("users", &row(1000)).is_err(),
+        "the unique index on users.id must still refuse a duplicate"
+    );
+}
+
+/// The review's repro: kill -9 after drop + re-create + create index.
+#[test]
+fn crash_after_drop_and_recreate_keeps_the_new_tables_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema("users")).unwrap();
+        cat.insert("users", &row(1)).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.drop_table("users").unwrap();
+        cat.create_table(schema("users")).unwrap();
+        cat.create_index_unique("users", "id", true).unwrap();
+        cat.insert("users", &row(1000)).unwrap();
+        cat.commit_autocommit().unwrap();
+        assert!(cat.has_index("users", "id"));
+        std::mem::forget(cat); // kill -9
+    }
+    let mut cat = Catalog::open(dir.path()).expect("reopen");
+    assert_eq!(ids(&cat), vec![1000]);
+    let indexed = cat.has_index("users", "id");
+    let duplicate = cat.insert("users", &row(1000));
+    assert!(
+        indexed && duplicate.is_err(),
+        "the unique index on users.id must survive recovery (indexed={indexed}, duplicate insert ok={})",
+        duplicate.is_ok()
+    );
+}
+
+/// Column and expression indexes, after a crash and after a second crash
+/// during the first recovery's aftermath.
+#[test]
+fn crash_after_drop_and_recreate_keeps_every_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cat, expression) = recreate_with_indexes(dir.path());
+    std::mem::forget(cat); // kill -9
+    let mut cat = Catalog::open(dir.path()).expect("reopen");
+    assert_recreated_indexes(&mut cat, expression);
+    std::mem::forget(cat); // kill -9 again
+    let mut cat = Catalog::open(dir.path()).expect("second reopen");
+    assert_recreated_indexes(&mut cat, expression);
+}
+
+/// No crash: a ROLLBACK replays the same log and used to drop the indexes
+/// from the live handle.
+#[test]
+fn rollback_after_drop_and_recreate_keeps_every_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cat, expression) = recreate_with_indexes(dir.path());
+    cat.begin_transaction().unwrap();
+    cat.insert("users", &row(1001)).unwrap();
+    cat.rollback_to_last_sync().expect("rollback");
+    assert_recreated_indexes(&mut cat, expression);
+}
+
+/// An ALTER after the re-create: the catalog holds the altered schema and
+/// the indexes, and the rows written on either side of the ALTER survive.
+#[test]
+fn crash_after_drop_recreate_and_add_column_keeps_rows_and_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema("users")).unwrap();
+        for id in 0..5 {
+            cat.insert("users", &row(id)).unwrap();
+        }
+        cat.commit_autocommit().unwrap();
+        cat.checkpoint().unwrap();
+        cat.drop_table("users").unwrap();
+        cat.create_table(schema("users")).unwrap();
+        cat.create_index_unique("users", "id", true).unwrap();
+        cat.insert("users", &row(1000)).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.alter_table_add_column(
+            "users",
+            ColumnDef {
+                name: "extra".into(),
+                type_id: TypeId::Int,
+                required: false,
+                position: 2,
+            },
+        )
+        .unwrap();
+        let mut late = row(1001);
+        late.push(Value::Int(7));
+        cat.insert("users", &late).unwrap();
+        cat.commit_autocommit().unwrap();
+        std::mem::forget(cat); // kill -9
+    }
+    let mut cat = Catalog::open(dir.path()).expect("reopen");
+    assert_eq!(ids(&cat), vec![1000, 1001]);
+    assert!(cat.has_index("users", "id"));
+    let mut duplicate = row(1001);
+    duplicate.push(Value::Empty);
+    assert!(cat.insert("users", &duplicate).is_err());
+}
+
+/// A table dropped, re-created and dropped again within one log is gone
+/// after recovery, files included.
+#[test]
+fn crash_after_drop_recreate_and_drop_again_leaves_no_table() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema("users")).unwrap();
+        cat.create_table(schema("other")).unwrap();
+        cat.insert("users", &row(1)).unwrap();
+        cat.insert("other", &row(1)).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.checkpoint().unwrap();
+        cat.drop_table("users").unwrap();
+        cat.create_table(schema("users")).unwrap();
+        cat.create_index_unique("users", "id", true).unwrap();
+        cat.insert("users", &row(1000)).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.drop_table("users").unwrap();
+        cat.insert("other", &row(2)).unwrap();
+        cat.commit_autocommit().unwrap();
+        std::mem::forget(cat); // kill -9
+    }
+    let cat = Catalog::open(dir.path()).expect("reopen");
+    assert!(cat.scan("users").is_err(), "users must stay dropped");
+    assert_eq!(ids_in(&cat, "other"), vec![1, 2]);
+    assert!(!dir.path().join("users.heap").exists());
+    assert!(!dir.path().join("users_id.idx").exists());
 }

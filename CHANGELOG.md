@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is fixed. Recovery also keeps a dropped table's files until the catalog
   without that table is on disk, so a recovery that stops part way can be
   retried.
+- After a table was dropped and created again under the same name, a crash
+  or a rollback before the next checkpoint brought the new table back without
+  its indexes, so a unique index stopped refusing duplicates. Index creation
+  writes no log record, and recovery rebuilt the new table from its logged
+  create alone. Recovery now keeps the table the catalog already describes,
+  with every index it lists, and replays only the new table's rows onto it.
 - A row that was updated and later removed by a bulk delete could come back
   after a crash or a rollback, when its page had reached disk before the log
   was checkpointed (ENG-9339).

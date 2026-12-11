@@ -368,38 +368,63 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 }
 
 /// Which records of a replayed log describe a table instance that does not
-/// survive to the end of the log. `None` when the log drops no table.
+/// survive to the end of the log, or one the catalog already describes.
+/// `None` when no record qualifies, which is every log without DDL.
 ///
 /// DDL does not checkpoint, so one log can hold the row records of a table,
 /// `DdlDropTable`, `DdlCreateTable` of the same name and the row records of
 /// the new instance. Both instances use the same heap file name and the same
 /// RowIds, so replaying the first instance's records onto the second's heap
-/// finds slots and pages it never had. A row, overflow or ALTER record for a
-/// table that a later `DdlDropTable` in the log removes is moot: the drop
-/// discards that heap whatever it holds.
-fn moot_table_records(records: &[WalRecord]) -> Option<Vec<bool>> {
+/// finds slots and pages it never had.
+///
+/// - A row, overflow or ALTER record for a table that a later `DdlDropTable`
+///   in the log removes is moot: the drop discards that heap whatever it
+///   holds. This holds for recovery and for an applied stream alike.
+/// - On recovery (`catalog_is_current`), every DDL statement rewrote the
+///   catalog file after logging itself. So when the catalog names a table
+///   whose last create or drop record in the log is a create, it already
+///   describes that last instance, and its heap file is that instance's
+///   heap. The catalog also lists every index created on the instance,
+///   which no log record carries. Its create and drop records are moot as
+///   well, and its rows replay onto its own heap like any other table's.
+///   Replaying them instead deleted that heap and its index files and
+///   rebuilt the table from the create record alone, without its indexes.
+fn moot_table_records(
+    records: &[WalRecord],
+    catalog_is_current: bool,
+    catalog_tables: &FxHashMap<String, usize>,
+) -> Option<Vec<bool>> {
     let mut last_drop: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut last_create: FxHashMap<&str, usize> = FxHashMap::default();
     for (index, rec) in records.iter().enumerate() {
-        if rec.record_type == WalRecordType::DdlDropTable {
-            if let Some(name) = wal_record_table_name(rec) {
-                last_drop.insert(name, index);
-            }
+        let lasts = match rec.record_type {
+            WalRecordType::DdlDropTable => &mut last_drop,
+            WalRecordType::DdlCreateTable if catalog_is_current => &mut last_create,
+            _ => continue,
+        };
+        if let Some(name) = wal_record_table_name(rec) {
+            lasts.insert(name, index);
         }
     }
-    if last_drop.is_empty() {
+    // The tables the catalog already holds as their last created instance.
+    last_create.retain(|name, created| {
+        catalog_tables.contains_key(*name)
+            && last_drop.get(name).is_none_or(|dropped| dropped < created)
+    });
+    if last_drop.is_empty() && last_create.is_empty() {
         return None;
     }
     let mut moot = vec![false; records.len()];
     for (index, rec) in records.iter().enumerate() {
-        if matches!(
-            rec.record_type,
-            WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable
-        ) {
+        let Some(name) = wal_record_table_name(rec) else {
             continue;
-        }
-        if let Some(name) = wal_record_table_name(rec) {
-            moot[index] = last_drop.get(name).is_some_and(|&dropped| dropped > index);
-        }
+        };
+        moot[index] = match rec.record_type {
+            WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable => {
+                last_create.contains_key(name)
+            }
+            _ => last_drop.get(name).is_some_and(|&dropped| dropped > index),
+        };
     }
     Some(moot)
 }
@@ -1067,7 +1092,7 @@ impl Catalog {
         if archive.is_none() {
             self.ensure_plain_wal_truncate_allowed(&records)?;
         }
-        self.replay_records(&records)?;
+        self.replay_records(&records, true)?;
         if let Some(archive) = archive.as_mut() {
             archive(&self.data_dir, &records)?;
         }
@@ -1086,7 +1111,7 @@ impl Catalog {
     pub fn apply_wal_records(&mut self, records: &[WalRecord]) -> io::Result<()> {
         self.ensure_no_active_transaction_for_checkpoint()?;
         self.ensure_no_pending_wal_records()?;
-        self.replay_records(records)
+        self.replay_records(records, false)
     }
 
     /// Sync callers use this before deciding an apply is a no-op. A replica with
@@ -1153,7 +1178,15 @@ impl Catalog {
         Ok(applied)
     }
 
-    fn replay_records(&mut self, records: &[WalRecord]) -> io::Result<()> {
+    /// `catalog_is_current` is true on recovery of this directory's own log,
+    /// whose catalog file every DDL statement rewrote after logging itself,
+    /// and false for records applied from elsewhere. See
+    /// `moot_table_records`.
+    fn replay_records(
+        &mut self,
+        records: &[WalRecord],
+        catalog_is_current: bool,
+    ) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1272,7 +1305,7 @@ impl Catalog {
         let mut superseded = 0usize;
         let mut deferred: Vec<DeferredUpdate> = Vec::new();
         let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
-        let moot = moot_table_records(records);
+        let moot = moot_table_records(records, catalog_is_current, &self.name_to_slot);
         let mut skipped_moot = 0usize;
         // Files of tables a drop record removed. See the DdlDropTable arm.
         let mut unlink_after_persist: Vec<PathBuf> = Vec::new();
@@ -1280,7 +1313,10 @@ impl Catalog {
             if moot.as_ref().is_some_and(|moot| moot[index]) {
                 saw_ddl |= matches!(
                     rec.record_type,
-                    WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn
+                    WalRecordType::DdlCreateTable
+                        | WalRecordType::DdlDropTable
+                        | WalRecordType::DdlAddColumn
+                        | WalRecordType::DdlDropColumn
                 );
                 skipped_moot += 1;
                 continue;
