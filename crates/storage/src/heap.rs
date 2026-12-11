@@ -7,10 +7,11 @@ use crate::page::{
 use crate::row::{row_is_v2, validate_row_format};
 use crate::types::RowId;
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const HEAP_MAGIC: &[u8; 5] = b"PHEAP";
 /// The heap superblock version a fresh heap is created with. A database that
@@ -229,6 +230,240 @@ impl DirtyPageBudget {
                 Ok(_) => return,
                 Err(actual) => charged = actual,
             }
+        }
+    }
+}
+
+/// Default shared cap for CRC-verified clean disk pages cached in memory
+/// across all heaps in a catalog: 128 MiB (32,768 pages). Allocated lazily per
+/// page actually read, so idle or small tables hold zero cache bytes.
+pub const DEFAULT_CLEAN_PAGE_BUDGET: usize = 128 * 1024 * 1024;
+
+const CLEAN_CACHE_SHARDS: usize = 32;
+
+/// Shared accounting for CRC-verified clean heap pages cached in RAM.
+pub struct CleanPageBudget {
+    pages: AtomicUsize,
+    limit_bytes: AtomicUsize,
+}
+
+impl Default for CleanPageBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_CLEAN_PAGE_BUDGET)
+    }
+}
+
+impl CleanPageBudget {
+    pub fn new(limit_bytes: usize) -> Self {
+        CleanPageBudget {
+            pages: AtomicUsize::new(0),
+            limit_bytes: AtomicUsize::new(limit_bytes),
+        }
+    }
+
+    #[inline]
+    fn limit_pages(&self) -> usize {
+        self.limit_bytes.load(Ordering::Relaxed) / PAGE_SIZE
+    }
+
+    pub fn charged_pages(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn try_charge_page(&self) -> bool {
+        let limit_pages = self.limit_pages();
+        if limit_pages == 0 {
+            return false;
+        }
+        let mut cur = self.pages.load(Ordering::Relaxed);
+        loop {
+            if cur >= limit_pages {
+                return false;
+            }
+            match self.pages.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn force_charge(&self, pages: usize) {
+        if pages > 0 {
+            self.pages.fetch_add(pages, Ordering::Relaxed);
+        }
+    }
+
+    fn release(&self, pages: usize) {
+        if pages == 0 {
+            return;
+        }
+        let mut charged = self.pages.load(Ordering::Relaxed);
+        loop {
+            match self.pages.compare_exchange_weak(
+                charged,
+                charged.saturating_sub(pages),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => charged = actual,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CleanShard {
+    pages: FxHashMap<u32, Box<[u8; PAGE_SIZE]>>,
+    ring: VecDeque<u32>,
+}
+
+/// Bounded, sharded, CRC-verified clean-page read cache for a [`HeapFile`].
+///
+/// Every page enters only after passing [`Page::verify_bytes`] on a disk read.
+/// Open never pre-populates the cache, `verify_integrity` bypasses it, and
+/// mutations / `discard_dirty` / statement rollbacks invalidate affected
+/// entries using lock-free `&mut` access (`RwLock::get_mut`).
+struct CleanPageCache {
+    shards: OnceLock<Box<[RwLock<CleanShard>; CLEAN_CACHE_SHARDS]>>,
+    local_pages: AtomicUsize,
+    budget: Arc<CleanPageBudget>,
+}
+
+impl CleanPageCache {
+    fn new(budget: Arc<CleanPageBudget>) -> Self {
+        CleanPageCache {
+            shards: OnceLock::new(),
+            local_pages: AtomicUsize::new(0),
+            budget,
+        }
+    }
+
+    #[inline]
+    fn shards(&self) -> &[RwLock<CleanShard>; CLEAN_CACHE_SHARDS] {
+        self.shards
+            .get_or_init(|| Box::new(std::array::from_fn(|_| RwLock::new(CleanShard::default()))))
+    }
+
+    #[inline]
+    fn with_page<R>(&self, page_id: u32, f: impl FnOnce(&[u8; PAGE_SIZE]) -> R) -> Option<R> {
+        if self.local_pages.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let shards = self.shards.get()?;
+        let shard = &shards[(page_id as usize) & (CLEAN_CACHE_SHARDS - 1)];
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        let page = guard.pages.get(&page_id)?;
+        Some(f(page))
+    }
+
+    fn insert(&self, page_id: u32, buf: [u8; PAGE_SIZE]) {
+        if self.budget.limit_pages() == 0 {
+            return;
+        }
+        let shard = &self.shards()[(page_id as usize) & (CLEAN_CACHE_SHARDS - 1)];
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        if guard.pages.contains_key(&page_id) {
+            return;
+        }
+        if self.budget.try_charge_page() {
+            guard.pages.insert(page_id, Box::new(buf));
+            guard.ring.push_back(page_id);
+            self.local_pages.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Budget full: evict oldest live page in this shard and reuse its 4KB
+        // allocation so steady-state replacement incurs zero allocator churn.
+        while let Some(victim_id) = guard.ring.pop_front() {
+            if let Some(mut slot) = guard.pages.remove(&victim_id) {
+                *slot = buf;
+                guard.pages.insert(page_id, slot);
+                guard.ring.push_back(page_id);
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self, page_id: u32) {
+        let local = self.local_pages.get_mut();
+        if *local == 0 {
+            return;
+        }
+        let Some(shards) = self.shards.get_mut() else {
+            return;
+        };
+        let shard = shards[(page_id as usize) & (CLEAN_CACHE_SHARDS - 1)]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard.pages.remove(&page_id).is_some() {
+            *local = local.saturating_sub(1);
+            self.budget.release(1);
+            if shard.ring.len() > shard.pages.len().saturating_mul(2).max(64) {
+                let pages = &shard.pages;
+                shard.ring.retain(|id| pages.contains_key(id));
+            }
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, page_id: u32) -> Option<Box<[u8; PAGE_SIZE]>> {
+        let local = self.local_pages.get_mut();
+        if *local == 0 {
+            return None;
+        }
+        let shards = self.shards.get_mut()?;
+        let shard = shards[(page_id as usize) & (CLEAN_CACHE_SHARDS - 1)]
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = shard.pages.remove(&page_id)?;
+        *local = local.saturating_sub(1);
+        self.budget.release(1);
+        if shard.ring.len() > shard.pages.len().saturating_mul(2).max(64) {
+            let pages = &shard.pages;
+            shard.ring.retain(|id| pages.contains_key(id));
+        }
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        let local = self.local_pages.get_mut();
+        if *local == 0 {
+            return;
+        }
+        if let Some(shards) = self.shards.get_mut() {
+            for shard_lock in shards.iter_mut() {
+                let shard = shard_lock.get_mut().unwrap_or_else(|e| e.into_inner());
+                shard.pages.clear();
+                shard.ring.clear();
+            }
+        }
+        self.budget.release(*local);
+        *local = 0;
+    }
+
+    fn set_budget(&mut self, budget: Arc<CleanPageBudget>) {
+        let held = *self.local_pages.get_mut();
+        if held > 0 {
+            self.budget.release(held);
+            budget.force_charge(held);
+        }
+        self.budget = budget;
+    }
+}
+
+impl Drop for CleanPageCache {
+    fn drop(&mut self) {
+        let held = *self.local_pages.get_mut();
+        if held > 0 {
+            self.budget.release(held);
+            *self.local_pages.get_mut() = 0;
         }
     }
 }
@@ -539,6 +774,9 @@ pub struct HeapFile {
     /// Cap on how much `dirty_buffer` may hold, shared with every other heap
     /// in the same catalog. See [`DirtyPageBudget`].
     dirty_budget: Arc<DirtyPageBudget>,
+    /// Bounded, sharded, CRC-verified clean-page read cache. Allocated lazily
+    /// on first disk read and invalidated lock-free on writes.
+    clean_cache: CleanPageCache,
     free_overflow_pages: Vec<u32>,
     heap_version: u16,
     statement_snapshot: Option<HeapStatementSnapshot>,
@@ -564,6 +802,7 @@ impl HeapFile {
             hot_page: None,
             dirty_buffer: FxHashMap::default(),
             dirty_budget: Arc::new(DirtyPageBudget::default()),
+            clean_cache: CleanPageCache::new(Arc::new(CleanPageBudget::default())),
             free_overflow_pages: Vec::new(),
             heap_version: HEAP_FORMAT_VERSION,
             statement_snapshot: None,
@@ -674,6 +913,7 @@ impl HeapFile {
             hot_page: None,
             dirty_buffer: FxHashMap::default(),
             dirty_budget: Arc::new(DirtyPageBudget::default()),
+            clean_cache: CleanPageCache::new(Arc::new(CleanPageBudget::default())),
             free_overflow_pages: Vec::new(),
             heap_version,
             statement_snapshot: None,
@@ -691,6 +931,12 @@ impl HeapFile {
         self.dirty_budget.release(held);
         budget.force_charge(held);
         self.dirty_budget = budget;
+    }
+
+    /// Join `budget`, the clean-page read cache cap shared by every heap in a
+    /// catalog. Called right after the heap is created or opened.
+    pub fn set_clean_budget(&mut self, budget: Arc<CleanPageBudget>) {
+        self.clean_cache.set_budget(budget);
     }
 
     /// Pages this heap is currently holding unflushed (test/diagnostic hook).
@@ -898,6 +1144,7 @@ impl HeapFile {
                 hot.page.stamp_checksum();
                 write_page_flushing(&mut self.disk, hot.page_id, hot.page.as_bytes())?;
                 hot.dirty = false;
+                self.clean_cache.invalidate(hot.page_id);
             }
         }
         if !self.dirty_buffer.is_empty() {
@@ -909,6 +1156,7 @@ impl HeapFile {
                 disk,
                 dirty_buffer,
                 dirty_budget,
+                clean_cache,
                 ..
             } = self;
             let page_ids: Vec<u32> = dirty_buffer.keys().copied().collect();
@@ -920,6 +1168,7 @@ impl HeapFile {
                 write_page_flushing(disk, page_id, page.as_bytes())?;
                 dirty_buffer.remove(&page_id);
                 dirty_budget.release(1);
+                clean_cache.invalidate(page_id);
             }
         }
         Ok(())
@@ -970,6 +1219,7 @@ impl HeapFile {
                 // not exceed it.
                 let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
                 if let Some(page) = Page::from_bytes(page_bytes) {
+                    self.clean_cache.invalidate(page_id);
                     self.hot_page = Some(HotPage {
                         page_id,
                         page,
@@ -977,6 +1227,17 @@ impl HeapFile {
                     });
                     return Ok(());
                 }
+            }
+        }
+
+        if let Some(cached) = self.clean_cache.take(page_id) {
+            if let Some(page) = Page::from_bytes(cached.as_slice()) {
+                self.hot_page = Some(HotPage {
+                    page_id,
+                    page,
+                    dirty: false,
+                });
+                return Ok(());
             }
         }
 
@@ -997,6 +1258,7 @@ impl HeapFile {
     /// The previous hot page, if any, is parked into the dirty buffer.
     fn install_fresh_hot(&mut self, page_id: u32, page: Page) -> io::Result<()> {
         self.park_hot_page()?;
+        self.clean_cache.invalidate(page_id);
         self.hot_page = Some(HotPage {
             page_id,
             page,
@@ -1161,6 +1423,7 @@ impl HeapFile {
             page.set_lsn(lsn);
         }
         page.stamp_checksum();
+        self.clean_cache.invalidate(page_id);
         self.disk.write_page(page_id, page.as_bytes())
     }
 
@@ -1330,6 +1593,7 @@ impl HeapFile {
         });
         self.dirty_budget
             .release(before_buffered.saturating_sub(self.dirty_buffer.len()));
+        self.clean_cache.clear();
         self.disable_mmap();
         if self.disk.num_pages() > original_num_pages {
             self.disk.truncate_pages(original_num_pages)?;
@@ -1614,6 +1878,7 @@ impl HeapFile {
                 let pid = self.disk.allocate_page()?;
                 let mut empty = Page::new(pid, PageType::Data);
                 empty.stamp_checksum();
+                self.clean_cache.invalidate(pid);
                 self.disk.write_page(pid, empty.as_bytes())?;
             }
         }
@@ -1710,92 +1975,44 @@ impl HeapFile {
         if rid.page_id >= self.disk.num_pages() {
             return Ok(None);
         }
+        let mut f = Some(f);
+        if let Some(res) = self.clean_cache.with_page(rid.page_id, |page_bytes| {
+            if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                return Ok(None);
+            }
+            match crate::page::slot_bytes_from_page(page_bytes, rid.slot_index) {
+                Some(row) => {
+                    validate_row_format(row)?;
+                    f.take().expect("called once")(row).map(Some)
+                }
+                None => Ok(None),
+            }
+        }) {
+            return res;
+        }
         let buf = self.disk.read_page(rid.page_id)?;
         Page::verify_bytes(&buf)?;
         if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
+            self.clean_cache.insert(rid.page_id, buf);
             return Ok(None);
         }
         match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
             Some(row) => {
                 validate_row_format(row)?;
-                f(row).map(Some)
+                let out = f.take().expect("called once")(row)?;
+                self.clean_cache.insert(rid.page_id, buf);
+                Ok(Some(out))
             }
-            None => Ok(None),
+            None => {
+                self.clean_cache.insert(rid.page_id, buf);
+                Ok(None)
+            }
         }
     }
 
     #[inline]
     pub fn get(&self, rid: RowId) -> io::Result<Option<Vec<u8>>> {
-        // Mission C: dirty hot page takes precedence over both mmap and
-        // disk — it holds writes that haven't landed yet.
-        if let Some(hot) = &self.hot_page {
-            if hot.page_id == rid.page_id {
-                return Ok(hot.page.get(rid.slot_index).map(|d| d.to_vec()));
-            }
-        }
-
-        // Mission C Phase 9: parked dirty page is also authoritative
-        // over mmap/disk.
-        if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
-            return Ok(page.get(rid.slot_index).map(|d| d.to_vec()));
-        }
-
-        // Fast path: mmap — read directly from mapped memory
-        if let Some((ptr, len)) = self.mmap_ptr {
-            let offset = rid.page_id as usize * PAGE_SIZE;
-            if offset + PAGE_SIZE <= len {
-                // SAFETY: `ptr` points to a valid read-only mmap of `len`
-                // bytes. We checked `offset + PAGE_SIZE <= len`, so the
-                // slice is within bounds. The mmap is `MAP_PRIVATE` and
-                // `PROT_READ`, and no concurrent writer can mutate the
-                // underlying file region while the RwLock read guard is
-                // held.
-                let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
-                // Bounds check: validate slot_index against the page's
-                // actual slot count to prevent OOB reads from stale/invalid
-                // RowIds. `slot_count_from_page` clamps a corrupt count to
-                // what the page can physically hold, and
-                // `slot_bytes_from_page` refuses a slot entry whose
-                // offset/length runs off the page, so neither a wild count
-                // nor a wild entry can underflow into an out-of-range slice
-                // (which in a release build with `panic = "abort"` would kill
-                // the process). This path deliberately does NOT verify the
-                // page CRC: that is the documented mmap performance tradeoff.
-                if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
-                    return Ok(None);
-                }
-                return Ok(
-                    crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
-                        .map(|row| row.to_vec()),
-                );
-            }
-        }
-
-        if rid.page_id >= self.disk.num_pages() {
-            // A rid past the end of the heap addresses a page that was never
-            // written. Absent, not an I/O failure.
-            return Ok(None);
-        }
-        let buf = self.disk.read_page(rid.page_id)?;
-        // The disk point-lookup path consults the CRC (validate-if-present)
-        // rather than trusting the bytes, so a corrupt page is refused
-        // instead of yielding garbage or panicking. The row is copied out of
-        // `buf`, so the check must not build a Page.
-        Page::verify_bytes(&buf)?;
-        // The CRC only covers pages this build (or a recent one) wrote. A
-        // legacy page has none, so the row header is the last thing standing
-        // between rotted bytes and a decoder that trusts the version.
-        // `slot_bytes_from_page` does not check the slot count itself.
-        if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
-            return Ok(None);
-        }
-        match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
-            Some(row) => {
-                validate_row_format(row)?;
-                Ok(Some(row.to_vec()))
-            }
-            None => Ok(None),
-        }
+        self.with_row_bytes_ref(rid, |row| Ok(row.to_vec()))
     }
 
     /// Read many rows, preserving order and duplicate ids.
@@ -1863,6 +2080,25 @@ impl HeapFile {
                 f(position, None)?;
                 continue;
             }
+            if !testing::page_reads_look_cold() {
+                if let Some(res) = self.clean_cache.with_page(rid.page_id, |page_bytes| {
+                    let row = if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                        None
+                    } else {
+                        match crate::page::slot_bytes_from_page(page_bytes, rid.slot_index) {
+                            Some(row) => {
+                                validate_row_format(row)?;
+                                Some(row)
+                            }
+                            None => None,
+                        }
+                    };
+                    f(position, row)
+                }) {
+                    res?;
+                    continue;
+                }
+            }
             disk.push(rid, position);
         }
         if disk.pages.is_empty() {
@@ -1877,12 +2113,14 @@ impl HeapFile {
                 || (may_go_parallel && testing::page_reads_look_cold());
             Page::verify_bytes(&page)?;
             disk.visit_page(group, &page, &mut f)?;
+            self.clean_cache.insert(disk.pages[group], page);
             if cold {
                 // The device is serving this batch. Read the rest together.
                 let rest = group + 1;
                 let fetched = read_pages_verified(&self.disk, &disk.pages[rest..], depth)?;
                 for (offset, page) in fetched.iter().enumerate() {
                     disk.visit_page(rest + offset, page, &mut f)?;
+                    self.clean_cache.insert(disk.pages[rest + offset], *page);
                 }
                 return Ok(());
             }
@@ -3020,6 +3258,8 @@ impl HeapFile {
         // Clear every buffered dirty page — they contain uncommitted writes.
         self.dirty_budget.release(self.dirty_buffer.len());
         self.dirty_buffer.clear();
+        // Clear clean read cache so subsequent reads re-verify disk pages.
+        self.clean_cache.clear();
         // Tear down the mmap so stale mappings don't confuse the next reader.
         self.disable_mmap();
     }
@@ -4732,6 +4972,92 @@ mod tests {
             libc::munmap(ptr, file_len);
         }
         drop(heap);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn clean_page_cache_invalidation_budget_and_concurrent_reads() {
+        let (mut heap, path) = temp_heap("clean_cache");
+        let budget = Arc::new(CleanPageBudget::new(4 * PAGE_SIZE));
+        heap.set_clean_budget(Arc::clone(&budget));
+
+        // Insert enough rows (~300 bytes each) to span > 12 distinct heap pages.
+        let mut rids = Vec::new();
+        for i in 0..200u32 {
+            let mut payload = format!("row-{i:04}-").into_bytes();
+            payload.resize(300, b'x');
+            let rid = heap.insert(&payload).unwrap();
+            rids.push((rid, payload));
+        }
+        heap.flush().unwrap();
+        // Open never populates clean cache; budget must still be 0.
+        drop(heap);
+        assert_eq!(budget.charged_pages(), 0);
+
+        let mut heap = HeapFile::open(&path).unwrap();
+        heap.set_clean_budget(Arc::clone(&budget));
+        assert_eq!(budget.charged_pages(), 0);
+
+        // Concurrent reads populate and hit the sharded cache without exceeding
+        // the 4-page budget.
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let heap_ref = &heap;
+                let rids_ref = &rids;
+                let budget_ref = &budget;
+                s.spawn(move || {
+                    for round in 0..3 {
+                        for (idx, (rid, expected)) in rids_ref.iter().enumerate() {
+                            if (idx + t + round) % 2 == 0 {
+                                let got = heap_ref.get(*rid).unwrap().unwrap();
+                                assert_eq!(&got, expected);
+                                assert!(
+                                    budget_ref.charged_pages() <= 4,
+                                    "clean cache exceeded budget: {}",
+                                    budget_ref.charged_pages()
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert!(budget.charged_pages() > 0 && budget.charged_pages() <= 4);
+
+        // Update and delete must invalidate cached pages so reads never see stale bytes.
+        let (target_rid, _) = rids[0];
+        let mut updated = b"updated-row-0".to_vec();
+        updated.resize(300, b'y');
+        let new_rid = heap.update(target_rid, &updated).unwrap();
+        heap.flush().unwrap();
+        assert_eq!(heap.get(new_rid).unwrap().unwrap(), updated);
+
+        let (del_rid, _) = rids[1];
+        let _ = heap.get(del_rid).unwrap();
+        heap.delete(del_rid).unwrap();
+        heap.flush().unwrap();
+        assert_eq!(heap.get(del_rid).unwrap(), None);
+
+        // Statement rollback must clear cached pages and restore prior bytes.
+        let (rb_rid, rb_orig) = &rids[2];
+        assert_eq!(&heap.get(*rb_rid).unwrap().unwrap(), rb_orig);
+        heap.begin_statement_snapshot();
+        let mut temp_val = b"temp-rb-val".to_vec();
+        temp_val.resize(300, b'z');
+        let _ = heap.update(*rb_rid, &temp_val).unwrap();
+        assert!(heap.rollback_statement_snapshot().unwrap());
+        assert_eq!(budget.charged_pages(), 0);
+        assert_eq!(&heap.get(*rb_rid).unwrap().unwrap(), rb_orig);
+
+        // discard_dirty must clear cached pages and release budget.
+        heap.discard_dirty();
+        assert_eq!(budget.charged_pages(), 0);
+
+        // Re-populate and drop: Drop must release every charged page back to 0.
+        let _ = heap.get(rids[3].0).unwrap();
+        assert!(budget.charged_pages() > 0);
+        drop(heap);
+        assert_eq!(budget.charged_pages(), 0);
         std::fs::remove_file(&path).ok();
     }
 }

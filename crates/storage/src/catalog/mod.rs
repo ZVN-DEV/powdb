@@ -1,6 +1,6 @@
 use crate::btree::{BTree, BoundedRangeEstimate, IndexStats};
 use crate::error::StorageError;
-use crate::heap::{DirtyPageBudget, HeapFile};
+use crate::heap::{CleanPageBudget, DirtyPageBudget, HeapFile};
 use crate::page::{UpdateFit, OVERFLOW_CHAIN_END, OVERFLOW_PAYLOAD_CAP};
 use crate::row::{encode_row_into, encode_row_v2_into, plan_spill, OverflowStub, MAX_VALUE_SIZE};
 use crate::stored_json_path::{StoredJsonPathSegmentV1, StoredJsonPathV1};
@@ -485,6 +485,8 @@ pub struct Catalog {
     /// explicit transaction that exceeds it is refused rather than allowed to
     /// grow the per-table dirty buffers until the process is OOM-killed.
     dirty_budget: Arc<DirtyPageBudget>,
+    /// Ceiling on CRC-verified clean disk pages cached in RAM across all tables.
+    clean_budget: Arc<CleanPageBudget>,
     /// True while a statement/transaction rollback memento is active inside
     /// every table heap.
     statement_snapshot_active: bool,
@@ -543,6 +545,7 @@ impl Catalog {
             structure_generation: next_structure_generation(),
             read_only: false,
             dirty_budget: Arc::new(DirtyPageBudget::default()),
+            clean_budget: Arc::new(CleanPageBudget::default()),
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
@@ -611,6 +614,7 @@ impl Catalog {
         let mut name_to_slot =
             FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         let dirty_budget = Arc::new(DirtyPageBudget::default());
+        let clean_budget = Arc::new(CleanPageBudget::default());
         for CatalogEntry {
             schema,
             indexed_cols,
@@ -628,6 +632,7 @@ impl Catalog {
             let mut table =
                 Table::open_with_indexes(schema, data_dir, &indexed_cols, &expression_metas)?;
             table.heap.set_dirty_budget(Arc::clone(&dirty_budget));
+            table.heap.set_clean_budget(Arc::clone(&clean_budget));
             table.set_defaults(defaults);
             table.set_auto_cols(auto_cols);
             name_to_slot.insert(name.clone(), tables.len());
@@ -687,6 +692,7 @@ impl Catalog {
             structure_generation: next_structure_generation(),
             read_only: false,
             dirty_budget,
+            clean_budget,
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
@@ -779,6 +785,7 @@ impl Catalog {
         let mut name_to_slot =
             FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         let dirty_budget = Arc::new(DirtyPageBudget::default());
+        let clean_budget = Arc::new(CleanPageBudget::default());
         for CatalogEntry {
             schema,
             indexed_cols,
@@ -795,6 +802,7 @@ impl Catalog {
                 &expression_metas,
             )?;
             table.heap.set_dirty_budget(Arc::clone(&dirty_budget));
+            table.heap.set_clean_budget(Arc::clone(&clean_budget));
             table.set_defaults(defaults);
             table.set_auto_cols(auto_cols);
             name_to_slot.insert(name.clone(), tables.len());
@@ -822,6 +830,7 @@ impl Catalog {
             structure_generation: next_structure_generation(),
             read_only: true,
             dirty_budget,
+            clean_budget,
             statement_snapshot_active: false,
             sync_poisoned: false,
             pending_wal_sync_mode: None,
@@ -1192,6 +1201,7 @@ impl Catalog {
                                     ))
                                 })?;
                             table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
+                            table.heap.set_clean_budget(Arc::clone(&self.clean_budget));
                             table.set_defaults(defaults);
                             table.set_auto_cols(auto_cols);
                             let slot = self.tables.len();
@@ -2186,6 +2196,7 @@ impl Catalog {
         }
         let mut table = Table::create(schema, &self.data_dir)?;
         table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
+        table.heap.set_clean_budget(Arc::clone(&self.clean_budget));
         table.set_defaults(defaults);
         table.set_auto_cols(auto_cols);
         let slot = self.tables.len();
