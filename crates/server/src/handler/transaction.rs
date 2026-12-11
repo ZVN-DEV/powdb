@@ -139,10 +139,19 @@ impl TxGate {
     }
 
     pub(super) fn try_acquire_many_owned(
-        self,
+        &self,
         permits: u32,
     ) -> Result<OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
-        self.semaphore.try_acquire_many_owned(permits)
+        Arc::clone(&self.semaphore).try_acquire_many_owned(permits)
+    }
+
+    pub(super) async fn acquire_many_owned_ref(
+        &self,
+        permits: u32,
+    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.semaphore)
+            .acquire_many_owned(permits)
+            .await
     }
 }
 
@@ -397,11 +406,11 @@ pub(super) async fn acquire_autocommit_permit(
     // the permits are already available. If a reader or writer is queued, the
     // try-acquire fails and we fall back to Tokio's fair semaphore queue, so a
     // waiting writer still cannot be bypassed by later readers.
-    if let Ok(permit) = tx_gate.clone().try_acquire_many_owned(permits) {
+    if let Ok(permit) = tx_gate.try_acquire_many_owned(permits) {
         return Ok(permit);
     }
 
-    let acquire = tx_gate.clone().acquire_many_owned(permits);
+    let acquire = tx_gate.acquire_many_owned_ref(permits);
     match tokio::time::timeout(tx_wait_timeout, acquire).await {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(_)) => Err(error_response(

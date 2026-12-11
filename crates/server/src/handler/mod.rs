@@ -52,8 +52,9 @@ use self::transaction::{
 };
 use self::wire::{
     flush_before_close, is_success_response, native_value_body_len, read_message_cancel_safe,
-    write_msg, write_msg_within, ConnectionTermination, FrameReadError, FrameStream,
-    InFlightReadAhead, WireResultMode, MAX_WIRE_PAYLOAD_SIZE, WRITE_TIMEOUT,
+    timeout_lazy, write_msg, write_msg_buf_within, write_msg_within, ConnectionTermination,
+    FrameReadError, FrameStream, InFlightReadAhead, WireResultMode, MAX_WIRE_PAYLOAD_SIZE,
+    WRITE_TIMEOUT,
 };
 
 /// Whether an I/O failure is just the peer going away.
@@ -390,6 +391,11 @@ async fn serve_connection<R, W>(
     // their original order here for normal pipelined processing afterwards.
     let mut wire_read_buffer = Vec::new();
     let mut pending_messages = InFlightReadAhead::default();
+    // Reusable per-connection buffers for query batches and wire replies so
+    // the common single-request round trip allocates zero framing scratch.
+    let mut responses: Vec<Message> = Vec::with_capacity(4);
+    let mut deferred_metrics: Vec<DeferredQueryMetric> = Vec::with_capacity(4);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(512);
     // A non-query frame decoded during read-ahead batching, carried over to
     // the next iteration of the main loop.
     let mut carry: Option<Message> = None;
@@ -448,8 +454,10 @@ async fn serve_connection<R, W>(
                 None => idle_timeout,
             };
             tokio::select! {
-                // Read next message with idle timeout.
-                result = tokio::time::timeout(
+                biased;
+                // Read next message with lazy idle timeout: completes on first
+                // poll without timer-wheel overhead when bytes are already ready.
+                result = timeout_lazy(
                     read_wait,
                     read_message_cancel_safe(
                         reader,
@@ -569,10 +577,16 @@ async fn serve_connection<R, W>(
                 }
             }
 
-            let mut responses: Vec<Message> = Vec::new();
+            responses.clear();
+            if responses.capacity() > 16 {
+                responses.shrink_to(16);
+            }
+            deferred_metrics.clear();
+            if deferred_metrics.capacity() > 16 {
+                deferred_metrics.shrink_to(16);
+            }
             let mut response_bytes: usize = 0;
             let mut last_ticket: Option<WalDurabilityTicket> = None;
-            let mut deferred_metrics: Vec<DeferredQueryMetric> = Vec::new();
             let mut fatal: Option<ConnectionTermination> = None;
             let mut current = msg;
             loop {
@@ -948,7 +962,7 @@ async fn serve_connection<R, W>(
             for r in &responses {
                 // Bounded by the transaction's remaining lifetime, not only by
                 // WRITE_TIMEOUT: this is the write side of the same budget.
-                if !write_msg_within(writer, r, tx_deadline).await {
+                if !write_msg_buf_within(writer, r, &mut write_buf, tx_deadline).await {
                     reap_after_stalled_write(
                         ReapContext {
                             engine: &engine,

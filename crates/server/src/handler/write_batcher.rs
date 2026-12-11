@@ -70,6 +70,7 @@ struct WriteJob {
     stmt: Statement,
     cancel: Arc<ExecCancel>,
     state: Arc<AtomicU8>,
+    defer_single_ticket: bool,
     reply_tx: oneshot::Sender<BatchWriteOutcome>,
 }
 
@@ -170,6 +171,7 @@ impl WriteBatcher {
         engine: Arc<RwLock<Engine>>,
         tx_gate: &TxGate,
         stmt: Statement,
+        defer_single_ticket: bool,
         result_mode: WireResultMode,
         query_timeout: Duration,
         query_deadline: Instant,
@@ -197,18 +199,28 @@ impl WriteBatcher {
                 stmt,
                 cancel: Arc::clone(&cancel),
                 state: Arc::clone(&job_state),
+                defer_single_ticket,
                 reply_tx,
             },
         );
 
         let _in_flight = metrics.in_flight_guard();
-        let tx_wait_sleep = tokio::time::sleep(tx_wait_timeout);
-        tokio::pin!(tx_wait_sleep);
-        let query_sleep =
-            tokio::time::sleep(query_deadline.saturating_duration_since(Instant::now()));
-        tokio::pin!(query_sleep);
+        // Share a single timer wheel registration between `tx_wait_timeout` and
+        // `query_deadline` (halving Tokio timer lock churn under high concurrency).
+        // If `tx_wait_deadline < query_deadline`, the timer starts at
+        // `tx_wait_deadline`; if the job was already claimed when it fires, we
+        // reset the same timer to `query_deadline`.
+        let tx_wait_deadline = start + tx_wait_timeout;
+        let mut tx_wait_armed = tx_wait_deadline < query_deadline;
+        let first_deadline = if tx_wait_armed {
+            tx_wait_deadline
+        } else {
+            query_deadline
+        };
+        let deadline_sleep =
+            tokio::time::sleep_until(tokio::time::Instant::from_std(first_deadline));
+        tokio::pin!(deadline_sleep);
 
-        let mut tx_wait_armed = true;
         let mut exceeded_timeout = false;
         let mut termination = None;
         let mut read_ahead_over_budget = false;
@@ -217,34 +229,38 @@ impl WriteBatcher {
             tokio::select! {
                 biased;
                 res = &mut reply_rx => break res,
-                _ = &mut tx_wait_sleep, if tx_wait_armed => {
-                    tx_wait_armed = false;
-                    if job_state
-                        .compare_exchange(
-                            STATE_QUEUED,
-                            STATE_ABANDONED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        self.abandon_notify.notify_waiters();
-                        metrics.inc_tx_gate_timeout();
-                        return (
-                            error_response(
-                                format!(
-                                    "transaction gate timeout after {}ms waiting for concurrent transaction to complete",
-                                    tx_wait_timeout.as_millis()
+                _ = &mut deadline_sleep => {
+                    if tx_wait_armed {
+                        tx_wait_armed = false;
+                        if job_state
+                            .compare_exchange(
+                                STATE_QUEUED,
+                                STATE_ABANDONED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            self.abandon_notify.notify_waiters();
+                            metrics.inc_tx_gate_timeout();
+                            return (
+                                error_response(
+                                    format!(
+                                        "transaction gate timeout after {}ms waiting for concurrent transaction to complete",
+                                        tx_wait_timeout.as_millis()
+                                    ),
+                                    ErrorClass::Timeout,
                                 ),
-                                ErrorClass::Timeout,
-                            ),
-                            None,
-                            None,
-                        );
+                                None,
+                                None,
+                            );
+                        }
+                        // Already claimed and executing; re-arm for query_deadline.
+                        deadline_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(query_deadline));
+                        continue;
                     }
-                    // Already claimed and executing; keep waiting under query_deadline.
-                }
-                _ = &mut query_sleep => {
                     exceeded_timeout = true;
                     if job_state
                         .compare_exchange(
@@ -476,23 +492,22 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             continue;
         }
 
-        let (exec_done_tx, exec_done_rx) = oneshot::channel::<()>();
-        tokio::task::spawn_blocking(move || {
-            execute_write_batch_blocking(batch, permit, exec_done_tx);
-        });
-        // Wait only until `engine.write()` and `permit` have been released —
-        // NOT for the off-lock `fdatasync`, so the next reader wave and any
-        // subsequent write wave overlap with disk sync.
-        let _ = exec_done_rx.await;
+        // Wait for the batch's execution AND its off-lock `fdatasync` to
+        // finish before acquiring `TxGate` for the next wave. `engine.write()`
+        // and `permit` are dropped BEFORE `fdatasync`, so readers run
+        // completely uninterrupted for the entire disk-sync window while any
+        // new writes coalesce quietly into the next batch instead of pausing
+        // readers repeatedly during a single fsync.
+        let _ = tokio::task::spawn_blocking(move || {
+            execute_write_batch_blocking(batch, permit);
+        })
+        .await;
     }
 }
 
-fn execute_write_batch_blocking(
-    batch: Vec<WriteJob>,
-    permit: OwnedSemaphorePermit,
-    exec_done_tx: oneshot::Sender<()>,
-) {
+fn execute_write_batch_blocking(batch: Vec<WriteJob>, permit: OwnedSemaphorePermit) {
     let batch_len = batch.len();
+    let defer_single_ticket = batch_len == 1 && batch[0].defer_single_ticket;
     let engine = Arc::clone(&batch[0].engine);
 
     let (outcomes, ticket) = match engine.write() {
@@ -517,9 +532,8 @@ fn execute_write_batch_blocking(
     // Release TxGate immediately now that `engine.write()` is dropped so
     // waiting readers run in parallel with our covering `fdatasync`.
     drop(permit);
-    let _ = exec_done_tx.send(());
 
-    if batch_len == 1 {
+    if defer_single_ticket {
         if let Some((reply_tx, res)) = outcomes.into_iter().next() {
             let _ = reply_tx.send(BatchWriteOutcome::Deferred(res, ticket));
         }
@@ -527,7 +541,7 @@ fn execute_write_batch_blocking(
     }
 
     // Settle the single shared durability claim BEFORE acknowledging ANY
-    // client in the coalesced batch.
+    // client in the batch.
     let sync_failed = match ticket {
         Some(t) => t.wait().is_err(),
         None => false,

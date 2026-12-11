@@ -7,6 +7,8 @@ use crate::protocol::{frame_payload_len, ErrorClass, Message};
 use powdb_query::result::QueryResult;
 use powdb_storage::types::Value;
 use std::collections::VecDeque;
+use std::future::Future;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
@@ -71,21 +73,71 @@ pub(super) fn write_budget(tx_deadline: Option<Instant>) -> Duration {
     }
 }
 
+/// Maximum retained capacity of a connection's reusable wire-encode buffer.
+const MAX_RETAINED_WRITE_BUF: usize = 64 * 1024;
+
+/// Like `tokio::time::timeout`, but polls `fut` once before registering a
+/// timer entry in Tokio's global timer wheel. Socket writes that fit in the
+/// kernel send buffer and reads with data already buffered complete on the
+/// first poll with zero timer-wheel contention.
+pub(super) async fn timeout_lazy<F: Future>(budget: Duration, fut: F) -> Result<F::Output, ()> {
+    tokio::pin!(fut);
+    let first = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(val) => Poll::Ready(Some(val)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await;
+    if let Some(val) = first {
+        return Ok(val);
+    }
+    if budget.is_zero() {
+        return Err(());
+    }
+    tokio::time::timeout(budget, fut).await.map_err(|_| ())
+}
+
 /// [`write_msg`] bounded by an explicit budget.
 pub(super) async fn write_msg_with_budget<W: AsyncWrite + Unpin>(
     writer: &mut BufWriter<W>,
     msg: &Message,
     budget: Duration,
 ) -> bool {
-    let write_fut = async {
-        if msg.write_to(writer).await.is_err() {
+    let mut scratch = Vec::new();
+    write_msg_with_buf_and_budget(writer, msg, &mut scratch, budget).await
+}
+
+/// Encode `msg` into `write_buf` and flush it to `writer` within `budget`,
+/// reusing `write_buf`'s allocation across replies on the same connection.
+pub(super) async fn write_msg_with_buf_and_budget<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    msg: &Message,
+    write_buf: &mut Vec<u8>,
+    budget: Duration,
+) -> bool {
+    msg.encode_into(write_buf);
+    let ok = timeout_lazy(budget, async {
+        if writer.write_all(write_buf).await.is_err() {
             return false;
         }
         writer.flush().await.is_ok()
-    };
-    tokio::time::timeout(budget, write_fut)
-        .await
-        .unwrap_or_default()
+    })
+    .await
+    .unwrap_or(false);
+    if write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
+        write_buf.clear();
+        write_buf.shrink_to(MAX_RETAINED_WRITE_BUF);
+    }
+    ok
+}
+
+/// [`write_msg_within`] reusing a connection-owned encoding buffer.
+pub(super) async fn write_msg_buf_within<W: AsyncWrite + Unpin>(
+    writer: &mut BufWriter<W>,
+    msg: &Message,
+    write_buf: &mut Vec<u8>,
+    tx_deadline: Option<Instant>,
+) -> bool {
+    write_msg_with_buf_and_budget(writer, msg, write_buf, write_budget(tx_deadline)).await
 }
 
 /// How long the connection may spend flushing what is left in its buffer on
