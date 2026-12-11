@@ -57,6 +57,18 @@ use self::wire::{
     WRITE_TIMEOUT,
 };
 
+/// Whether the server has been told to shut down.
+///
+/// Cheap enough to call before every frame: `has_changed` is one atomic load,
+/// and the value is read only once a new version or a closed sender (`main`
+/// drops the sender right after sending `true`) is visible.
+fn shutdown_requested(shutdown_rx: &watch::Receiver<bool>) -> bool {
+    match shutdown_rx.has_changed() {
+        Ok(false) => false,
+        Ok(true) | Err(_) => *shutdown_rx.borrow(),
+    }
+}
+
 /// Whether an I/O failure is just the peer going away.
 fn is_peer_gone_io(e: &std::io::Error) -> bool {
     matches!(
@@ -400,10 +412,13 @@ async fn serve_connection<R, W>(
     // the next iteration of the main loop.
     let mut carry: Option<Message> = None;
 
-    // Fixed for the engine's lifetime; cache once per connection so the async
+    // Fixed for the engine's lifetime; cached once per connection so the async
     // worker never blocks on `engine.read()` per query frame while a writer
-    // holds the write lock.
-    let engine_read_only = engine.read().map(|eng| eng.is_read_only()).unwrap_or(false);
+    // holds the write lock. Filled on the first query frame, not here: a
+    // fresh connection whose first frames are PINGs must not wait behind a
+    // long write (a failed statement's rollback, a bulk insert) for a flag it
+    // does not need.
+    let mut engine_read_only_cache: Option<bool> = None;
 
     // Wall-clock deadline for the explicit transaction this connection holds
     // the gate for, if any. Derived from `tx_permit` by `sync_tx_deadline`.
@@ -436,6 +451,20 @@ async fn serve_connection<R, W>(
                 .await;
                 break;
             }
+        }
+
+        // Shutdown wins over a connection that always has a frame ready. The
+        // `select!` below polls the read first (`biased;`), so a client that
+        // keeps PINGs or pipelined queries flowing would never reach its
+        // shutdown arm, and frames served from `carry` or `pending_messages`
+        // skip the `select!` entirely. `has_changed` is one atomic load on the
+        // hot path; the value is only read once a change (or a closed sender,
+        // which is how `main` signals after sending `true`) is visible.
+        if shutdown_requested(shutdown_rx) {
+            info!(peer = %peer, "server shutting down, closing connection");
+            let err = error_response("server shutting down", ErrorClass::Internal);
+            write_msg_within(writer, &err, tx_deadline).await;
+            break;
         }
 
         let msg = if let Some(m) = carry.take() {
@@ -588,6 +617,9 @@ async fn serve_connection<R, W>(
             let mut response_bytes: usize = 0;
             let mut last_ticket: Option<WalDurabilityTicket> = None;
             let mut fatal: Option<ConnectionTermination> = None;
+            let engine_read_only = *engine_read_only_cache.get_or_insert_with(|| {
+                engine.read().map(|eng| eng.is_read_only()).unwrap_or(false)
+            });
             let mut current = msg;
             loop {
                 let (response, ticket, termination) = match current {

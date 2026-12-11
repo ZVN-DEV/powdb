@@ -416,6 +416,84 @@ async fn test_graceful_shutdown() {
     }
 }
 
+/// Graceful shutdown reaches a connection whose next frame is always already
+/// buffered. The connection loop polls the frame read first, so a client that
+/// kept PINGs or pipelined queries flowing was served indefinitely and the
+/// server ran out its whole shutdown timeout (PR #296 review F4; the pipelined
+/// query case predates it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_graceful_shutdown_reaches_a_flooding_connection() {
+    for flood in ["ping", "query"] {
+        let (engine, _tmp) = fresh_engine();
+        engine
+            .write()
+            .unwrap()
+            .execute_powql("type F { required id: int }")
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let addr = start_single_conn_server(
+            engine,
+            None,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            shutdown_rx,
+            None,
+        )
+        .await;
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&encode_connect("testdb")).await.unwrap();
+        let msg = read_message(&mut stream).await.unwrap();
+        assert!(matches!(msg, Message::ConnectOk { .. }));
+
+        let (mut rd, mut wr) = stream.into_split();
+        let frame = if flood == "ping" {
+            common::encode_ping()
+        } else {
+            encode_query("count(F)")
+        };
+        let burst: Vec<u8> = frame
+            .iter()
+            .copied()
+            .cycle()
+            .take(frame.len() * 64)
+            .collect();
+        // Keep the socket full until the server closes it.
+        let writer = tokio::spawn(async move { while wr.write_all(&burst).await.is_ok() {} });
+
+        // Let the flood run, then signal shutdown mid-flood.
+        let mut replies = 0usize;
+        while replies < 2_000 {
+            match read_message(&mut rd).await {
+                Some(Message::Pong) | Some(Message::ResultScalar { .. }) => replies += 1,
+                other => panic!("{flood}: unexpected reply before shutdown: {other:?}"),
+            }
+        }
+        shutdown_tx.send(true).unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match read_message(&mut rd).await {
+                    Some(Message::Pong) | Some(Message::ResultScalar { .. }) => continue,
+                    other => return other,
+                }
+            }
+        })
+        .await;
+        writer.abort();
+        match outcome {
+            Err(_) => panic!("{flood}: a flooding connection never saw the shutdown"),
+            Ok(None) => {}
+            Ok(Some(Message::Error { message }))
+            | Ok(Some(Message::ErrorWithClass { message, .. })) => assert!(
+                message.contains("server shutting down"),
+                "{flood}: expected 'server shutting down', got: {message}"
+            ),
+            Ok(Some(other)) => panic!("{flood}: expected shutdown error or EOF, got: {other:?}"),
+        }
+    }
+}
+
 /// Test 7: Malformed protocol data results in error, not a crash.
 #[tokio::test]
 async fn test_malformed_protocol() {
