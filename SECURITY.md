@@ -7,8 +7,8 @@ latest release to stay supported.
 
 | Version         | Supported          |
 | --------------- | ------------------ |
-| 0.30.x          | :x: (unreleased)   |
-| 0.29.x          | :white_check_mark: |
+| 0.30.x          | :white_check_mark: |
+| 0.29.x          | :x: (superseded)   |
 | 0.28.x          | :x: (superseded)   |
 | 0.27.x          | :x: (superseded)   |
 | 0.26.x          | :x: (superseded)   |
