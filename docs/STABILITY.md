@@ -384,6 +384,14 @@ the column is `required`). Wrapping the update in a transaction
 does not help: `rollback` undoes the whole statement, but nothing detects the
 NULL for you.
 
+### No composite indexes or composite uniqueness
+
+An index, and therefore a `unique` constraint, covers one stored column or one
+JSON path: composite (multi-column) indexes and uniqueness across several
+columns are not supported yet. A rule such as "each pair in a many-to-many
+junction table appears once" must be enforced by the application, for example
+by checking for the pair in the same explicit transaction that inserts it.
+
 ## What is not covered
 
 - **Performance is not a stability surface.** Query plans and their costs change
