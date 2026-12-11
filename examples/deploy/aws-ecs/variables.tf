@@ -13,7 +13,7 @@ variable "name_prefix" {
 variable "powdb_image" {
   description = "Container image for powdb-server."
   type        = string
-  default     = "ghcr.io/zvn-dev/powdb:v0.29.2"
+  default     = "ghcr.io/zvn-dev/powdb:v0.30.0"
 }
 
 variable "powdb_port" {
