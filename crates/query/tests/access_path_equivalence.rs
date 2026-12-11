@@ -670,12 +670,27 @@ const READ_CASES: &[Case] = &[
         ordered: false,
     },
     Case {
-        powql: "{t} group .s { .s, total: sum(.n) }",
+        powql: "{t} group .s { .s, total: sum(.n), mean: avg(.f), lo: min(.s), hi: max(.s) }",
         driver: Driver::Unconstrained,
         ordered: false,
     },
     Case {
-        powql: "{t} filter .n > 0 group .b { .b, c: count(*), m: max(.n) }",
+        powql: "{t} group 1 { c: count(*), hi: max(.s), lo: min(.n), total: sum(.n), mean: avg(.f), d: count(distinct .s) }",
+        driver: Driver::Unconstrained,
+        ordered: false,
+    },
+    Case {
+        powql: "{t} filter .n > 0 group .b { .b, c: count(*), m: max(.n), d: count(distinct .n) }",
+        driver: Driver::Unconstrained,
+        ordered: false,
+    },
+    Case {
+        powql: "{t} filter .f >= 1.5 group .s { .s, c: count(*), total: sum(.n), mean: avg(.f) }",
+        driver: Driver::Unconstrained,
+        ordered: false,
+    },
+    Case {
+        powql: "{t} group .s, .b { .s, .b, c: count(*) }",
         driver: Driver::Unconstrained,
         ordered: false,
     },
@@ -1529,6 +1544,8 @@ fn every_read_shape_refreshes_a_dirty_materialized_view() {
 /// Both surface here as a reviewable diff instead of as silence.
 const SITES_REACHED_BY_THE_CORPUS: &[&str] = &[
     "agg-single-col",
+    "aggregate:stream-constant-group",
+    "aggregate:stream-group-by",
     "bounded-index-page",
     "count-fast-block",
     "delete-fused",
@@ -1555,8 +1572,8 @@ const SITES_REACHED_BY_THE_CORPUS: &[&str] = &[
 /// without someone deciding whether the runner covers it.
 const UNCOVERED_SITES: &[(&str, &str)] = &[
     (
-        "aggregate:stream-constant-group",
-        "covered by streaming_aggregate_recovery's forced generic comparison",
+        "aggregate:stream-group-by:predicate",
+        "nested inside aggregate:stream-group-by and aggregate:stream-constant-group",
     ),
     // The read-only mirror's own nested and lowering-shadowed guards, excused
     // for the same reasons as their read-write twins below. The mirror's

@@ -419,32 +419,7 @@ impl Engine {
                 let result = self.dispatch_mut(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
-                        let proj_columns: Vec<String> = fields
-                            .iter()
-                            .map(|f| {
-                                // Mission E1.2: `{ u.name }` projects as the
-                                // qualified column name so callers can still
-                                // disambiguate across the join output.
-                                f.alias
-                                    .clone()
-                                    .unwrap_or_else(|| projection_output_name(&f.expr))
-                            })
-                            .collect();
-                        let mut cancel = CancelCheck::new();
-                        let mut proj_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-                        for row in &rows {
-                            cancel.tick()?;
-                            proj_rows.push(
-                                fields
-                                    .iter()
-                                    .map(|f| eval_expr(&f.expr, row, &columns))
-                                    .collect(),
-                            );
-                        }
-                        Ok(QueryResult::Rows {
-                            columns: proj_columns,
-                            rows: proj_rows,
-                        })
+                        project_materialized_rows(columns, rows, fields)
                     }
                     _ => Err("project requires row input".into()),
                 }
@@ -1773,9 +1748,7 @@ impl Engine {
                 aggregates,
                 having,
             } => {
-                if let Some(result) =
-                    self.try_stream_constant_group(input, keys, aggregates, having)?
-                {
+                if let Some(result) = self.try_stream_group_by(input, keys, aggregates, having)? {
                     return Ok(result);
                 }
                 if aggregates
@@ -1796,9 +1769,16 @@ impl Engine {
                 match result {
                     QueryResult::Rows { columns, rows } => {
                         // WS2: byte-budget guard on the GROUP BY input buffer
-                        // (the hash table is bounded by the input it groups).
+                        // before folding into accounted per-group accumulators.
                         self.charge_rows(&rows)?;
-                        exec_group_by(columns, rows, keys, aggregates, having)
+                        exec_group_by(
+                            columns,
+                            rows,
+                            keys,
+                            aggregates,
+                            having,
+                            self.query_memory_limit(),
+                        )
                     }
                     _ => Err("group by requires row input".into()),
                 }

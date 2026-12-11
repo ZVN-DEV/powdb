@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Grouped and constant-group aggregates now stream directly from on-disk heap
+  slots into per-group accounted accumulators on both mutable and concurrent
+  read-only execution surfaces instead of materializing full input rows and
+  collecting per-group row-index vectors (ENG-8085). Single-table `group`
+  queries (with or without fused filters, variable-length keys or aggregates,
+  `count(distinct ...)`, `having`, or expression keys) decode only referenced
+  columns, read overflow chains only for referenced spilled columns, preserve
+  first-seen group order, exact integer overflow checks, Neumaier compensated
+  float summation, and symmetric vs `raw` provenance, and charge per-group and
+  distinct-set state to the per-query memory budget before allocation so
+  high-cardinality queries refuse cleanly before overspending. Direct-column
+  projections over materialized results (such as `Project` above `GroupBy`)
+  now rename or move values without per-row cloning.
 - Generalized ordered index paging (`try_bounded_index_page`) to support
   descending order, `offset` with whole-leaf skipping, non-unique indexes
   (with bounded ascending-`RowId` tie breaking), residual filters evaluated
@@ -48,6 +61,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted only its sort scratch, so a very small budget can now refuse a query
   it used to serve. At the default 256 MiB budget this only matters when the
   returned rows themselves exceed the budget.
+- Grouped queries (`group`) now count their group state against the query
+  memory budget: the group table, the accumulators and the result rows, each
+  at its real size, charged before it is allocated. Earlier releases counted
+  only the input rows, so they accepted high-cardinality groupings whose real
+  memory went past the limit. At the default 256 MiB budget a grouping with
+  five aggregates over unique integer keys is answered up to about 520,000
+  groups when it streams from a table scan, and up to about 350,000 when its
+  input is an index scan, a join or a subquery filter. A larger grouping is
+  refused before it allocates, and `POWDB_QUERY_MEMORY_LIMIT` raises the
+  limit.
+- When a grouped query hits more than one error, the error it reports may
+  differ from earlier releases. The query still fails.
 
 ### Added
 
