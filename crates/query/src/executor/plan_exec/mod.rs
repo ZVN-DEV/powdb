@@ -334,6 +334,109 @@ impl ProvenanceRows {
     }
 }
 
+/// Apply a projection to already-materialized rows without cloning values when
+/// the projection is a direct column rename/subset/reorder.
+pub(crate) fn project_materialized_rows(
+    columns: Vec<String>,
+    mut rows: Vec<Vec<Value>>,
+    fields: &[ProjectField],
+) -> Result<crate::result::QueryResult, QueryError> {
+    use super::eval::{eval_expr, resolve_column_index};
+
+    let proj_columns: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            f.alias
+                .clone()
+                .unwrap_or_else(|| projection_output_name(&f.expr))
+        })
+        .collect();
+
+    // Check whether every projected field resolves to a direct input column.
+    let mut direct_indices: Option<Vec<usize>> = Some(Vec::with_capacity(fields.len()));
+    if let Some(indices) = direct_indices.as_mut() {
+        for f in fields {
+            let idx = match &f.expr {
+                Expr::Field(name) => resolve_column_index(name, &columns),
+                Expr::QualifiedField { qualifier, field } => {
+                    let q = qualifier.as_bytes();
+                    let fld = field.as_bytes();
+                    columns.iter().position(|c| {
+                        let b = c.as_bytes();
+                        b.len() == q.len() + 1 + fld.len()
+                            && b[..q.len()] == *q
+                            && b[q.len()] == b'.'
+                            && b[q.len() + 1..] == *fld
+                    })
+                }
+                _ => None,
+            };
+            match idx {
+                Some(i) => indices.push(i),
+                None => {
+                    direct_indices = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(indices) = direct_indices {
+        // Identity column mapping (only renaming aliases): zero allocations,
+        // zero clones, O(1) handoff.
+        if indices.len() == columns.len()
+            && indices.iter().enumerate().all(|(pos, &idx)| pos == idx)
+        {
+            return Ok(crate::result::QueryResult::Rows {
+                columns: proj_columns,
+                rows,
+            });
+        }
+
+        // Unique subset/permutation: move each value out once instead of
+        // scanning column names and cloning strings per row.
+        let mut unique = true;
+        for i in 0..indices.len() {
+            if indices[i + 1..].contains(&indices[i]) {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            let mut cancel = CancelCheck::new();
+            let mut proj_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+            for row in &mut rows {
+                cancel.tick()?;
+                let mut out = Vec::with_capacity(indices.len());
+                for &idx in &indices {
+                    out.push(std::mem::replace(&mut row[idx], Value::Empty));
+                }
+                proj_rows.push(out);
+            }
+            return Ok(crate::result::QueryResult::Rows {
+                columns: proj_columns,
+                rows: proj_rows,
+            });
+        }
+    }
+
+    let mut cancel = CancelCheck::new();
+    let mut proj_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        cancel.tick()?;
+        proj_rows.push(
+            fields
+                .iter()
+                .map(|f| eval_expr(&f.expr, row, &columns))
+                .collect(),
+        );
+    }
+    Ok(crate::result::QueryResult::Rows {
+        columns: proj_columns,
+        rows: proj_rows,
+    })
+}
+
 /// True when `node` is `Sort(..)` or `Offset(Sort(..))`, i.e. the child of a
 /// bounded ordered `Limit` node that may qualify for index-ordered paging or
 /// bounded top-K execution.
@@ -458,6 +561,7 @@ mod aggregate;
 mod coerce;
 mod dispatch;
 mod fast_paths;
+mod group_stream;
 mod index_page;
 mod join;
 mod lowering;
