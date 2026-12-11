@@ -2,7 +2,7 @@ use crate::types::{RowId, TypeId, Value};
 use crc32fast::Hasher as Crc32Hasher;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, ControlFlow};
 use std::path::Path;
 
@@ -2023,28 +2023,29 @@ impl BTree {
     /// Reload a tree from disk. The returned tree's `path` is set to the
     /// supplied path so subsequent `save()` calls hit the same file.
     ///
-    /// Guards against corrupted or maliciously large files: rejects files
-    /// larger than 512MB and node counts above 10 million. Serialized counts
-    /// must fit the remaining bytes before they can reserve vector capacity.
+    /// Guards against corrupted or maliciously large files without capping
+    /// the size of a valid index (ENG-9327: a fixed 512 MiB cap here once made
+    /// a large table's database refuse to open). The CRC32 trailer is verified
+    /// in a constant-memory streaming pass before a buffer the size of the
+    /// file is allocated, so a file PowDB did not write (garbage, truncated,
+    /// or a corrupted size) is refused without being read into memory. Node
+    /// counts above 10 million are rejected, and serialized counts must fit
+    /// the remaining bytes before they can reserve vector capacity.
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut f = fs::File::open(path)?;
         let file_size = f.metadata()?.len();
-        if file_size > 512 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("btree file too large: {} bytes (limit 512MB)", file_size),
-            ));
-        }
+        verify_file_checksum(&mut f, file_size)?;
+        f.seek(SeekFrom::Start(0))?;
+        // `File::read_to_end` reserves the file size fallibly, so a valid
+        // file too large for this machine's memory is an `OutOfMemory` error
+        // rather than an abort.
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
 
-        // Verify CRC32 checksum (last 4 bytes of file).
-        if buf.len() < 18 {
-            // Minimum: 4 magic + 2 version + 4 root + 4 n_nodes + 4 crc = 18
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "btree file too short to contain header + checksum",
-            ));
+        // Verify CRC32 checksum (last 4 bytes of file) again over the bytes
+        // actually parsed: the file may have changed since the streaming pass.
+        if buf.len() < MIN_BTREE_FILE_LEN {
+            return Err(too_short_error());
         }
         let data_len = buf.len() - 4;
         let stored_crc = u32::from_le_bytes([
@@ -2057,12 +2058,7 @@ impl BTree {
         hasher.update(&buf[..data_len]);
         let computed_crc = hasher.finalize();
         if stored_crc != computed_crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "btree CRC32 checksum mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
-                ),
-            ));
+            return Err(checksum_mismatch_error(stored_crc, computed_crc));
         }
         // Trim the checksum bytes so the rest of deserialization works unchanged.
         buf.truncate(data_len);
@@ -2229,6 +2225,56 @@ impl BTree {
         tree.recount();
         Ok(tree)
     }
+}
+
+/// Minimum: 4 magic + 2 version + 4 root + 4 n_nodes + 4 crc = 18.
+const MIN_BTREE_FILE_LEN: usize = 18;
+
+/// Read size of [`verify_file_checksum`]'s streaming pass.
+const CHECKSUM_CHUNK_LEN: usize = 64 * 1024;
+
+fn too_short_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "btree file too short to contain header + checksum",
+    )
+}
+
+fn checksum_mismatch_error(stored_crc: u32, computed_crc: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "btree CRC32 checksum mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
+        ),
+    )
+}
+
+/// Verify the CRC32 trailer of a `file_size`-byte index file by streaming it
+/// through a fixed-size chunk, so a file that does not match its own checksum
+/// is refused before `BTree::load` allocates a buffer the size of the file.
+/// Every file `save_to` writes passes, so this never refuses a valid index.
+fn verify_file_checksum(f: &mut fs::File, file_size: u64) -> io::Result<()> {
+    if file_size < MIN_BTREE_FILE_LEN as u64 {
+        return Err(too_short_error());
+    }
+    let mut remaining = file_size - 4;
+    // Both mins are at most CHECKSUM_CHUNK_LEN, so the casts cannot truncate.
+    let mut chunk = vec![0u8; remaining.min(CHECKSUM_CHUNK_LEN as u64) as usize];
+    let mut hasher = Crc32Hasher::new();
+    while remaining > 0 {
+        let n = remaining.min(chunk.len() as u64) as usize;
+        f.read_exact(&mut chunk[..n])?;
+        hasher.update(&chunk[..n]);
+        remaining -= n as u64;
+    }
+    let mut stored = [0u8; 4];
+    f.read_exact(&mut stored)?;
+    let stored_crc = u32::from_le_bytes(stored);
+    let computed_crc = hasher.finalize();
+    if stored_crc != computed_crc {
+        return Err(checksum_mismatch_error(stored_crc, computed_crc));
+    }
+    Ok(())
 }
 
 fn check_serialized_count(
