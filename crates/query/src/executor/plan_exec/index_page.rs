@@ -43,9 +43,20 @@ struct ResidualSpec<'a> {
 /// `(encode_composite_value, rid)` bytes where `Bytes` and `Json` are
 /// length-prefixed (length-first, not lexicographic) and pre-v3 `Str` keys did
 /// not NUL-escape.
+///
+/// A non-unique `DateTime` index is not trusted either. A PowQL datetime
+/// literal is written as `Value::Int`, so its composite key carries the `Int`
+/// type tag, while `now()`, `alter ... add index` and the storage API write
+/// `DateTime`-tagged keys. Every `Int`-tagged key sorts before every
+/// `DateTime`-tagged one whatever the timestamps, and update / delete remove
+/// the old key by the heap's `DateTime` value, so they leave the `Int`-tagged
+/// entry behind. Walking such an index misorders rows, returns a row twice
+/// and miscounts an `offset`. A unique index stores raw values, and
+/// `Value::cmp` orders `Int` and `DateTime` numerically, so it stays eligible.
 fn index_order_matches_value_ord(col_type: TypeId, is_unique: bool, format_version: u16) -> bool {
     match col_type {
-        TypeId::Int | TypeId::DateTime | TypeId::Float | TypeId::Bool | TypeId::Uuid => true,
+        TypeId::Int | TypeId::Float | TypeId::Bool | TypeId::Uuid => true,
+        TypeId::DateTime => is_unique,
         TypeId::Str => is_unique || format_version >= BTREE_VERSION,
         TypeId::Bytes => is_unique,
         TypeId::Json | TypeId::Empty => false,
@@ -221,6 +232,14 @@ impl Engine {
                 // `limit == 0` with a residual filter falls back so any
                 // arithmetic fault inside the residual still surfaces.
                 if limit == 0 {
+                    return Ok(None);
+                }
+                // The walk stops at the page boundary, so it evaluates the
+                // residual on fewer rows than the generic `Filter(RangeScan)`,
+                // which evaluates it on every row in range. A residual that can
+                // record an arithmetic fault would then return rows where the
+                // generic path fails the statement.
+                if expr_can_record_fault(predicate) {
                     return Ok(None);
                 }
                 let mut col_indices = Vec::new();

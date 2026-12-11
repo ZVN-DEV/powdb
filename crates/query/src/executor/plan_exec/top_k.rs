@@ -292,6 +292,18 @@ fn charge_fixed_batch(
     Ok(())
 }
 
+/// Capacity for the winning `RowId` list of a single-key tier.
+///
+/// `limit` comes straight from the query text, so it must never size an
+/// allocation on its own: `limit 9223372036854775807` overflowed `Vec`'s
+/// capacity, and a smaller huge literal asked the allocator for hundreds of
+/// gigabytes and aborted the process. The output can hold at most the entries
+/// actually collected (the heap plus the NULL tail), whatever the literal says.
+#[inline]
+fn winning_capacity(limit: usize, heap_len: usize, null_len: usize) -> usize {
+    limit.min(heap_len.saturating_add(null_len))
+}
+
 fn estimate_general_entry_size(keys: &[Value]) -> usize {
     let mut total = std::mem::size_of::<GeneralEntry>();
     for value in keys {
@@ -495,6 +507,15 @@ impl Engine {
                 all_plain_field_keys = false;
             }
             if !collect_simple_expr_deps(&key.expr, schema, &mut key_dep_check) {
+                return Ok(None);
+            }
+            // The heap evaluates every key of every row that reaches it, and
+            // rejects a row on its leading key before evaluating the rest. The
+            // generic `Sort` evaluates expression keys lazily in its
+            // comparator, so a key that can fault would raise errors the
+            // generic path does not raise, and miss ones it does. Plain
+            // columns and fault-free expressions keep the fast path.
+            if expr_can_record_fault(&key.expr) {
                 return Ok(None);
             }
         }
@@ -805,7 +826,7 @@ fn top_k_single_fixed8(
     }
 
     cooperative_stable_sort_by(&mut heap, memory_limit, cmp)?;
-    let mut winning = Vec::with_capacity(limit.min(cap));
+    let mut winning = Vec::with_capacity(winning_capacity(limit, heap.len(), null_rids.len()));
     if offset < heap.len() {
         let end = cap.min(heap.len());
         winning.extend(heap[offset..end].iter().map(|entry| entry.rid));
@@ -1112,7 +1133,7 @@ fn top_k_single_str(
     }
 
     cooperative_stable_sort_by(&mut heap, memory_limit, cmp)?;
-    let mut winning = Vec::with_capacity(limit.min(cap));
+    let mut winning = Vec::with_capacity(winning_capacity(limit, heap.len(), null_rids.len()));
     if offset < heap.len() {
         let end = cap.min(heap.len());
         winning.extend(heap[offset..end].iter().map(|entry| entry.rid));

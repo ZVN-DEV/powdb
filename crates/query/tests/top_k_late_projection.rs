@@ -188,7 +188,9 @@ fn expression_sort_keys_and_computed_late_projections_match_generic() {
     let (_dir, mut engine) = rich_fixture();
 
     let queries = [
-        // Arithmetic expression sort keys.
+        // Arithmetic expression sort keys. These decline to the generic sort
+        // (a heap would evaluate them on rows the generic comparator never
+        // evaluates; see `top_k_review_regressions.rs`) and must still match.
         "Rec order .score * 2 + .id desc limit 12 offset 5 { .id, .score }",
         "Rec order .id - .score asc, .id desc limit 15 offset 10",
         // String function sort key + secondary column.
@@ -224,7 +226,7 @@ fn late_projection_fetches_only_winning_limit_rows_even_with_deep_offset() {
         "Rec order .ts desc limit 7 offset 50",
         "Rec order .score desc, .id desc limit 7 offset 50",
         "Rec order .title asc limit 7 offset 50",
-        "Rec order .score * 2 desc, .id asc limit 7 offset 50 { .id, v: .score + 1 }",
+        "Rec order (.score ?? 0) desc, .id asc limit 7 offset 50 { .id, v: .score + 1 }",
     ] {
         let (res, work) = capture_query_work(|| engine.execute_powql(query));
         assert_eq!(rows(res.expect(query)).1.len(), 7);
@@ -270,7 +272,10 @@ fn wide_rows_complete_inside_tight_memory_budget_where_generic_ooms() {
         "Wide order .ts desc limit 10",
         "Wide order .score desc, .id desc limit 10",
         "Wide order .title asc limit 10",
-        "Wide order .score + .id desc limit 10 offset 20",
+        // A fault-free expression key runs the general tier. An arithmetic key
+        // (`.score + .id`) declines to the generic sort, because the heap would
+        // evaluate it on rows the generic comparator never evaluates.
+        "Wide order lower(.title) desc, .id limit 10 offset 20",
     ] {
         // Unbounded generic reference answer.
         engine.set_query_memory_limit(64 * 1024 * 1024);
@@ -303,7 +308,7 @@ fn wide_rows_complete_inside_tight_memory_budget_where_generic_ooms() {
         "Wide order .ts desc limit 500",
         "Wide order .score desc, .id desc limit 500",
         "Wide order .title asc limit 500",
-        "Wide order .score + .id desc limit 500",
+        "Wide order lower(.title) desc, .id limit 500",
     ] {
         let err = engine.execute_powql(query);
         assert!(
