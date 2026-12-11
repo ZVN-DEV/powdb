@@ -2,9 +2,10 @@
 //! choice) and EXPLAIN plan-tree formatting.
 
 use crate::planner::{
-    extract_single_bound, range_scan_for_target, try_extract_eq_index_key, RangeBound, RangeTarget,
+    extract_single_bound_with_alias, field_name_for_alias, range_scan_for_target,
+    try_extract_eq_index_key_with_alias, RangeBound, RangeTarget,
 };
-use powdb_storage::btree::IndexStats;
+use powdb_storage::btree::{BoundedRangeEstimate, IndexStats, DEFAULT_ESTIMATE_WALK_CAP};
 use powdb_storage::catalog::{Catalog, LinkKind};
 use std::collections::HashSet;
 
@@ -37,10 +38,10 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// Selectivity tier of an equality index-scan candidate, or `None` when the
-/// index does not resolve in the catalog. Lower is better:
+/// Selectivity kind of an equality index-scan candidate, or `None` when the
+/// index does not resolve in the catalog.
 /// 0 = unique-index equality, 1 = non-unique-index equality.
-fn eq_candidate_tier(catalog: &Catalog, scan: &PlanNode) -> Option<u8> {
+fn eq_candidate_kind(catalog: &Catalog, scan: &PlanNode) -> Option<u8> {
     match scan {
         PlanNode::IndexScan { table, column, .. } => match catalog.is_index_unique(table, column) {
             Some(true) => Some(0),
@@ -65,121 +66,57 @@ fn range_candidate_resolves(catalog: &Catalog, scan: &PlanNode) -> bool {
     }
 }
 
-/// Estimate returned when an index resolved for tiering but its stats did not
-/// (should not happen once a candidate's tier resolved; kept defensive). It is
-/// the maximum, so tier and build order decide, matching v0.14 behavior.
+/// Estimate returned when an index resolved but its stats did not.
 const UNKNOWN_EST: u64 = u64::MAX;
 
-/// Fraction-of-total skew guard. An equality driver whose probe returns more
-/// than `total_entries / HOT_DIVISOR` rows is not selective: one sequential pass
-/// (a compiled `Filter(SeqScan)`) beats reading that many rows by random rid and
-/// re-checking the residual per row. `2` (half the table) is deliberately
-/// conservative -- it only rejects a driver that is provably worse than a full
-/// scan, so a rare / selective equality is never pushed off its index. This
-/// replaces the old skew-BLIND uniform average (`total_entries / distinct_keys`),
-/// which estimated a hot Zipfian literal at the rare-key average and drove the
-/// wrong conjunct; the guard counts the actual literal instead.
+/// Fraction-of-total skew guard. A lone equality whose estimated match count
+/// exceeds `total_entries / HOT_DIVISOR` runs faster as a compiled sequential
+/// pass (`Filter(SeqScan)`) than chasing random heap fetches for more than half
+/// the table.
 const HOT_DIVISOR: u64 = 2;
 
-/// Rows above which an equality probe is treated as "hot" (not selective).
+/// Rows above which a lone equality probe is treated as "hot" (not selective).
 fn hot_threshold(total_entries: u64) -> u64 {
     total_entries / HOT_DIVISOR
 }
 
-/// Counting cap for a skew probe: one past the hot threshold, so a hot literal
-/// saturates exactly when we can already conclude it is hot. Bounds each leaf
-/// walk to `O(total_entries / HOT_DIVISOR)`.
-fn probe_cap(total_entries: u64) -> usize {
-    hot_threshold(total_entries).saturating_add(1) as usize
+#[inline]
+fn record_bounded_est(est: BoundedRangeEstimate) -> u64 {
+    #[cfg(feature = "testing")]
+    crate::executor::work_stats::record_estimate_leaves(est.visited_leaves);
+    est.estimated_rows
 }
 
-/// Cap meaning "count as far as the index's own [`probe_cap`] allows": the
-/// full skew probe, used by `explain` and by the lone-equality hot guard.
-const FULL_PROBE_CAP: usize = usize::MAX;
-
-/// Counting cap the conjunction chooser starts from. Grown by
-/// [`next_rank_cap`] until the ranking is settled (see [`settle_estimates`]);
-/// the first round already separates a point-shaped conjunct from a hot one.
-const INITIAL_RANK_CAP: usize = 16;
-
-/// Rows an equality probe is estimated to return, and whether a larger
-/// counting cap could still change the number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EqEstimate {
-    /// Estimated rows (lower is more selective).
-    rows: u64,
-    /// `true` when `rows` is exact, was never counted (unique, sentinel,
-    /// average, unknown), or was counted at the index's full [`probe_cap`],
-    /// which is the estimate's ceiling by design. `false` when the count
-    /// saturated at a smaller cap, so `rows` is only a lower bound.
-    settled: bool,
-    /// The index's full [`probe_cap`]: the cap at which a count is settled no
-    /// matter what it finds. Zero for an estimate that was never counted.
-    full_cap: usize,
-}
-
-impl EqEstimate {
-    fn settled(rows: u64) -> Self {
-        Self {
-            rows,
-            settled: true,
-            full_cap: 0,
-        }
-    }
-
-    /// A leaf-walk count taken with `cap` entries allowed, against an index
-    /// whose full skew probe is `full_cap`.
-    fn counted(count: usize, cap: usize, full_cap: usize) -> Self {
-        Self {
-            rows: count as u64,
-            settled: count < cap || cap >= full_cap,
-            full_cap,
-        }
-    }
-}
-
-/// Skew-aware rows an equality probe of `key` returns against the plain-column
-/// index `(table, column)`, walking at most `cap` index entries (clamped to
-/// the index's [`probe_cap`]). Unique -> 1; the empty/missing sentinel -> its
-/// exact side-list length; a concrete non-empty literal -> the EXACT index
-/// count below the cap (a hot literal saturates at it). Falls back to the
-/// uniform average only when `key` is not a countable literal (e.g. an
-/// unsubstituted parameter), preserving prior behavior there. Single skew-aware
-/// source shared by the conjunction chooser and the `explain` annotation so the
-/// ranking and the printed value never disagree.
-fn column_eq_est(
+/// Bounded skew-aware estimate of rows an equality probe of `key` returns
+/// against plain-column index `(table, column)`. Walks at most a small constant
+/// number of B-tree leaves (exact for selective keys) and falls back to O(log N)
+/// positional rank for hot keys, so planning never performs a table-sized walk.
+fn column_eq_est_bounded(
     catalog: &Catalog,
     table: &str,
     column: &str,
     key: &Expr,
     unique: bool,
-    cap: usize,
-) -> EqEstimate {
+) -> u64 {
     let Some(stats) = catalog.index_stats(table, column) else {
-        return EqEstimate::settled(UNKNOWN_EST);
+        return UNKNOWN_EST;
     };
     if unique {
-        return EqEstimate::settled(1);
+        return 1;
     }
     match literal_to_value(key) {
-        Ok(Value::Empty) => EqEstimate::settled(stats.empty_count),
-        Ok(value) => {
-            let full_cap = probe_cap(stats.total_entries);
-            let cap = cap.min(full_cap);
-            match catalog.index_key_count_capped(table, column, &value, cap) {
-                Some(count) => EqEstimate::counted(count, cap, full_cap),
-                None => EqEstimate::settled(eq_est_rows(&stats, false, false)),
-            }
-        }
-        Err(_) => EqEstimate::settled(eq_est_rows(&stats, false, false)),
+        Ok(Value::Empty) => stats.empty_count,
+        Ok(value) => catalog
+            .index_key_estimate_bounded(table, column, &value, DEFAULT_ESTIMATE_WALK_CAP)
+            .map(record_bounded_est)
+            .unwrap_or_else(|| eq_est_rows(&stats, false, false)),
+        Err(_) => eq_est_rows(&stats, false, false),
     }
 }
 
 /// Whether a lone plain-column equality `column = key` is "hot": its literal
 /// matches more than half the indexed rows, so a compiled sequential scan beats
-/// the index scan. False for unique indexes, the empty/missing sentinel, a
-/// non-literal key, or an unindexed / statless column -- all of which keep the
-/// index unchanged. Bounded `O(threshold)` index walk.
+/// the index scan. Strictly bounded O(log N + constant leaves).
 fn hot_lone_equality(catalog: &Catalog, table: &str, column: &str, key: &Expr) -> bool {
     if catalog.is_index_unique(table, column) != Some(false) {
         return false; // unique, or column not resolvable as an index
@@ -190,42 +127,39 @@ fn hot_lone_equality(catalog: &Catalog, table: &str, column: &str, key: &Expr) -
     let Some(stats) = catalog.index_stats(table, column) else {
         return false;
     };
-    let Ok(value) = literal_to_value(key) else {
+    if literal_to_value(key).is_err() {
         return false; // non-literal (e.g. parameter) probe: leave unchanged
-    };
-    match catalog.index_key_count_capped(table, column, &value, probe_cap(stats.total_entries)) {
-        Some(count) => count as u64 > hot_threshold(stats.total_entries),
-        None => false,
     }
+    let est = column_eq_est_bounded(catalog, table, column, key, false);
+    est != UNKNOWN_EST && est > hot_threshold(stats.total_entries)
 }
 
-/// Skew-aware equality estimate for an expression (JSON-path) index, mirroring
-/// `column_eq_est`.
-fn expr_eq_est(
+/// Bounded skew-aware equality estimate for an expression (JSON-path) index.
+fn expr_eq_est_bounded(
     catalog: &Catalog,
     table: &str,
     index_id: u64,
     unique: bool,
     key: &Expr,
-    cap: usize,
-) -> EqEstimate {
+) -> u64 {
     let Some(stats) = catalog.expression_index_stats(table, index_id) else {
-        return EqEstimate::settled(UNKNOWN_EST);
+        return UNKNOWN_EST;
     };
     if unique {
-        return EqEstimate::settled(1);
+        return 1;
     }
     match literal_to_value(key) {
-        Ok(Value::Empty) => EqEstimate::settled(stats.empty_count),
-        Ok(value) => {
-            let full_cap = probe_cap(stats.total_entries);
-            let cap = cap.min(full_cap);
-            match catalog.expression_index_key_count_capped(table, index_id, &value, cap) {
-                Some(count) => EqEstimate::counted(count, cap, full_cap),
-                None => EqEstimate::settled(eq_est_rows(&stats, false, false)),
-            }
-        }
-        Err(_) => EqEstimate::settled(eq_est_rows(&stats, false, false)),
+        Ok(Value::Empty) => stats.empty_count,
+        Ok(value) => catalog
+            .expression_index_key_estimate_bounded(
+                table,
+                index_id,
+                &value,
+                DEFAULT_ESTIMATE_WALK_CAP,
+            )
+            .map(record_bounded_est)
+            .unwrap_or_else(|| eq_est_rows(&stats, false, false)),
+        Err(_) => eq_est_rows(&stats, false, false),
     }
 }
 
@@ -235,12 +169,7 @@ fn probes_empty_sentinel(key: &Expr) -> bool {
     matches!(literal_to_value(key), Ok(Value::Empty))
 }
 
-/// Estimated rows an equality probe against `stats` returns. A unique index
-/// returns at most one row; a non-unique probe of the empty/missing sentinel
-/// returns the empty-list length; any other non-unique probe returns the average
-/// rows per key. O(1) over the already-loaded counters. Single source of the
-/// `est_rows` formula, shared by the conjunction chooser and both `explain`
-/// index-scan annotations so the ranking and the printed value never disagree.
+/// Uniform-average fallback when a probe literal is not evaluable at lowering.
 fn eq_est_rows(stats: &IndexStats, unique: bool, empty_probe: bool) -> u64 {
     if unique {
         1
@@ -251,159 +180,237 @@ fn eq_est_rows(stats: &IndexStats, unique: bool, empty_probe: bool) -> u64 {
     }
 }
 
-/// Estimated rows an equality candidate's index probe returns when at most
-/// `cap` index entries may be walked, used to rank conjunction drivers by
-/// selectivity. Skew-aware: a non-unique probe counts the actual literal
-/// (capped) instead of the old uniform average; uniqueness comes from the same
-/// catalog source `explain` prints.
-fn eq_candidate_est(catalog: &Catalog, scan: &PlanNode, cap: usize) -> EqEstimate {
+/// Bounded row estimate for an equality index scan candidate.
+fn eq_candidate_est_bounded(catalog: &Catalog, scan: &PlanNode) -> u64 {
     match scan {
         PlanNode::IndexScan { table, column, key } => {
             let unique = catalog.is_index_unique(table, column) == Some(true);
-            column_eq_est(catalog, table, column, key, unique, cap)
+            column_eq_est_bounded(catalog, table, column, key, unique)
         }
         PlanNode::ExprIndexScan { table, path, key } => {
             match resolve_expression_index(catalog, table, path) {
-                Some(meta) => expr_eq_est(catalog, table, meta.index_id, meta.unique, key, cap),
-                None => EqEstimate::settled(UNKNOWN_EST),
+                Some(meta) => expr_eq_est_bounded(catalog, table, meta.index_id, meta.unique, key),
+                None => UNKNOWN_EST,
             }
         }
-        _ => EqEstimate::settled(UNKNOWN_EST),
+        _ => UNKNOWN_EST,
     }
 }
 
-/// Settle the estimates of a set of non-unique equality candidates, spending
-/// the smallest counting cap that decides their ranking.
-///
-/// `count_at(candidate, cap)` is the candidate's estimate counted with at most
-/// `cap` entries walked; it must report `settled` once `cap` reaches the
-/// candidate's own full [`probe_cap`]. Returns the estimates in candidate
-/// order. A loser's number may be a lower bound (the cap it saturated at); the
-/// ranking never needs more, and nothing else reads it.
-///
-/// The estimate's exact count is bounded at half the index, and that bound was
-/// paid in full on every execution for a hot literal: a 50/50 boolean next to a
-/// per-row-unique JSON path walked ~10K index entries per query to learn what
-/// the path's count of 1 already decided, which took the point-shaped
-/// `conjunction_s4_selective_path` workload from 2.7 us to 60 us. Lowering runs
-/// per execution (plan-cache hits included), so the walk was per execution too.
-///
-/// Rounds grow the cap from [`INITIAL_RANK_CAP`] (see [`next_rank_cap`]) and
-/// stop once the smallest `(rows, build order)` estimate is settled. That pick
-/// is the one the full-cap ranking makes: a settled exact count is strictly
-/// below every competitor still saturated at a cap at least that large, a
-/// count settled at its own full cap is that index's ceiling exactly as the
-/// full probe reports it, and a saturated tie is never settled, so it goes
-/// another round until only build order can separate the candidates. The unit
-/// tests below hold this agreement over a grid of counts and caps.
-///
-/// Each round restarts its leaf walks from the root, so a candidate pays every
-/// cap it saturated at before the one that settles it. A candidate settling
-/// exactly at count `c` therefore walks under `3c` entries in total (its
-/// saturated caps sum to less than the settling cap, which is under `2c`), and
-/// a hot candidate that never settles below its full probe walks under 1.5x
-/// that probe, because [`next_rank_cap`] stops doubling and jumps to the full
-/// probe before the small rounds can add up to more than half of it.
-fn settle_estimates(n: usize, mut count_at: impl FnMut(usize, usize) -> EqEstimate) -> Vec<u64> {
-    let mut estimates = vec![
-        EqEstimate {
-            rows: 0,
-            settled: false,
-            full_cap: 0,
-        };
-        n
-    ];
-    let mut cap = INITIAL_RANK_CAP;
-    loop {
-        for (i, estimate) in estimates.iter_mut().enumerate() {
-            if !estimate.settled {
-                *estimate = count_at(i, cap);
-            }
+/// Bounded row estimate for a range scan candidate using O(log N + constant
+/// leaves) B-tree counting and positional rank.
+fn range_candidate_est_bounded(catalog: &Catalog, scan: &PlanNode) -> u64 {
+    match scan {
+        PlanNode::RangeScan {
+            table,
+            column,
+            start,
+            end,
+        } => {
+            let Some(stats) = catalog.index_stats(table, column) else {
+                return UNKNOWN_EST;
+            };
+            let start_val = match start {
+                Some((expr, inc)) => match literal_to_value(expr) {
+                    Ok(v) if !v.is_empty() => Some((v, *inc)),
+                    _ => return stats.total_entries,
+                },
+                None => None,
+            };
+            let end_val = match end {
+                Some((expr, inc)) => match literal_to_value(expr) {
+                    Ok(v) if !v.is_empty() => Some((v, *inc)),
+                    _ => return stats.total_entries,
+                },
+                None => None,
+            };
+            catalog
+                .index_range_estimate_bounded(
+                    table,
+                    column,
+                    start_val.as_ref().map(|(v, inc)| (v, *inc)),
+                    end_val.as_ref().map(|(v, inc)| (v, *inc)),
+                    DEFAULT_ESTIMATE_WALK_CAP,
+                )
+                .map(record_bounded_est)
+                .unwrap_or(stats.total_entries)
         }
-        let Some(best) = (0..n).min_by_key(|&i| (estimates[i].rows, i)) else {
-            return Vec::new();
-        };
-        if estimates[best].settled {
-            return estimates
-                .into_iter()
-                .map(|estimate| estimate.rows)
-                .collect();
+        PlanNode::ExprRangeScan {
+            table,
+            path,
+            start,
+            end,
+        } => {
+            let Some(meta) = resolve_expression_index(catalog, table, path) else {
+                return UNKNOWN_EST;
+            };
+            let Some(stats) = catalog.expression_index_stats(table, meta.index_id) else {
+                return UNKNOWN_EST;
+            };
+            let start_val = match start {
+                Some((expr, inc)) => match literal_to_value(expr) {
+                    Ok(v) if !v.is_empty() => Some((v, *inc)),
+                    _ => return stats.total_entries,
+                },
+                None => None,
+            };
+            let end_val = match end {
+                Some((expr, inc)) => match literal_to_value(expr) {
+                    Ok(v) if !v.is_empty() => Some((v, *inc)),
+                    _ => return stats.total_entries,
+                },
+                None => None,
+            };
+            catalog
+                .expression_index_range_estimate_bounded(
+                    table,
+                    meta.index_id,
+                    start_val.as_ref().map(|(v, inc)| (v, *inc)),
+                    end_val.as_ref().map(|(v, inc)| (v, *inc)),
+                    DEFAULT_ESTIMATE_WALK_CAP,
+                )
+                .map(record_bounded_est)
+                .unwrap_or(stats.total_entries)
         }
-        // The smallest estimate is unsettled, so every unsettled candidate
-        // saturated at `cap` (a settled one would have to be at least as
-        // large to lose to it, and a smaller settled one would have won).
-        let largest_full_cap = estimates
-            .iter()
-            .filter(|estimate| !estimate.settled)
-            .map(|estimate| estimate.full_cap)
-            .max()
-            .unwrap_or(0);
-        cap = next_rank_cap(cap, largest_full_cap);
+        _ => UNKNOWN_EST,
     }
 }
 
-/// The cap for the round after one in which every unsettled candidate
-/// saturated at `cap`, given the largest full [`probe_cap`] still unsettled.
+/// Surrounding `Sort` / `Limit` / `Offset` context threaded down during
+/// lowering so access-path cost estimates account for sort and LIMIT work.
+#[derive(Clone, Debug, Default)]
+struct SortLimitHint {
+    has_sort: bool,
+    single_column_sort: bool,
+    sort_qualifier: Option<String>,
+    sort_column: Option<String>,
+    descending: bool,
+    limit_plus_offset: Option<u64>,
+    offset: u64,
+}
+
+impl SortLimitHint {
+    fn with_limit(existing: Option<&Self>, limit: u64) -> Self {
+        let mut next = existing.cloned().unwrap_or_default();
+        next.limit_plus_offset = Some(match next.limit_plus_offset {
+            Some(prev) => prev.min(limit.saturating_add(next.offset)),
+            None => limit.saturating_add(next.offset),
+        });
+        next
+    }
+
+    fn with_offset(existing: Option<&Self>, offset: u64) -> Self {
+        let mut next = existing.cloned().unwrap_or_default();
+        next.offset = next.offset.saturating_add(offset);
+        if let Some(lim) = next.limit_plus_offset {
+            next.limit_plus_offset = Some(lim.saturating_add(offset));
+        }
+        next
+    }
+
+    fn with_sort(existing: Option<&Self>, keys: &[SortKey]) -> Self {
+        let mut next = existing.cloned().unwrap_or_default();
+        next.has_sort = !keys.is_empty();
+        next.single_column_sort = keys.len() == 1;
+        if let Some(first) = keys.first() {
+            next.descending = first.descending;
+            match &first.expr {
+                Expr::Field(col) => {
+                    next.sort_qualifier = None;
+                    next.sort_column = Some(col.clone());
+                }
+                Expr::QualifiedField { qualifier, field } => {
+                    next.sort_qualifier = Some(qualifier.clone());
+                    next.sort_column = Some(field.clone());
+                }
+                _ => {
+                    next.sort_qualifier = None;
+                    next.sort_column = None;
+                }
+            }
+        }
+        next
+    }
+}
+
+const PROBE_WORK_UNIT: u64 = 4;
+const FETCH_WORK_UNIT: u64 = 8;
+const RESIDUAL_WORK_UNIT: u64 = 1;
+
+/// Unified bounded work estimate for an indexed access candidate.
 ///
-/// Doubling keeps a moderately selective conjunct cheap next to a hot one (a
-/// literal matching 500 rows beside one matching 33K settles after walking
-/// about 2K entries instead of 33K), but each doubled round restarts the walk,
-/// so when every candidate is hot the rounds would add up to about twice the
-/// full probe. Once the doubled cap would reach a quarter of the largest full
-/// probe still in play, the rounds so far have cost under half of it, so the
-/// next round goes straight to the full probe: the all-hot case then walks
-/// under 1.5x what the full probe alone walked, and settles for certain.
-fn next_rank_cap(cap: usize, largest_full_cap: usize) -> usize {
-    let doubled = cap.saturating_mul(2);
-    if doubled.saturating_mul(4) >= largest_full_cap {
-        FULL_PROBE_CAP
+/// Accounts for B-tree probes, random heap fetches, residual predicate checks,
+/// and downstream sort/top-K work. When `ordered_early_stop` holds (an
+/// ascending unique-int range scan matching the Sort key with no residual and
+/// an active LIMIT), only `min(est, limit)` rows are fetched and sort work is
+/// zero.
+fn estimate_candidate_work(
+    num_probes: u64,
+    est: u64,
+    has_residual: bool,
+    ordered_early_stop: bool,
+    sort_limit: Option<&SortLimitHint>,
+) -> u64 {
+    if est == UNKNOWN_EST {
+        return u64::MAX;
+    }
+    let limit_rows = sort_limit.and_then(|h| h.limit_plus_offset);
+    let fetched_rows = if ordered_early_stop {
+        est.min(limit_rows.unwrap_or(est)).max(1)
     } else {
-        doubled
-    }
+        est.max(1)
+    };
+    let probe_work = num_probes.saturating_mul(PROBE_WORK_UNIT);
+    let per_row = FETCH_WORK_UNIT + if has_residual { RESIDUAL_WORK_UNIT } else { 0 };
+    let fetch_work = fetched_rows.saturating_mul(per_row);
+    let sort_work = if ordered_early_stop {
+        0
+    } else if let Some(hint) = sort_limit.filter(|h| h.has_sort) {
+        let k = hint
+            .limit_plus_offset
+            .unwrap_or(fetched_rows)
+            .min(fetched_rows)
+            .max(1);
+        let log_k = (64 - k.leading_zeros()) as u64;
+        fetched_rows.saturating_mul(log_k)
+    } else {
+        0
+    };
+    probe_work
+        .saturating_add(fetch_work)
+        .saturating_add(sort_work)
 }
 
-/// Fill in the estimates of the non-unique equality candidates, but only when
-/// the ranking turns on them: a unique equality (tier 0) outranks every
-/// non-unique one whatever its count, and a lone non-unique equality outranks
-/// every range candidate (tier 2). Both skip the index walk entirely.
-fn settle_non_unique_equalities(catalog: &Catalog, candidates: &mut [ConjunctionCandidate]) {
-    if candidates.iter().any(|candidate| candidate.tier == 0) {
-        return;
+/// True when `scan` qualifies for `Engine::try_bounded_index_page` under the
+/// enclosing `Sort` + `Limit` context (ascending unique-int RangeScan with no
+/// residual predicate or offset).
+fn candidate_ordered_early_stop(
+    catalog: &Catalog,
+    scan: &PlanNode,
+    alias: Option<&str>,
+    has_residual: bool,
+    sort_limit: Option<&SortLimitHint>,
+) -> bool {
+    if alias.is_some() || has_residual {
+        return false;
     }
-    let probed: Vec<usize> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.tier == 1)
-        .map(|(i, _)| i)
-        .collect();
-    if probed.len() < 2 {
-        return;
-    }
-    let rows = {
-        let candidates = &*candidates;
-        settle_estimates(probed.len(), |k, cap| {
-            eq_candidate_est(catalog, &candidates[probed[k]].plan, cap)
-        })
+    let Some(hint) = sort_limit else {
+        return false;
     };
-    for (k, &i) in probed.iter().enumerate() {
-        candidates[i].est = rows[k];
+    if !hint.single_column_sort
+        || hint.descending
+        || hint.offset > 0
+        || hint.limit_plus_offset.is_none()
+        || hint.sort_qualifier.is_some()
+    {
+        return false;
     }
-}
-
-/// Estimated rows a range candidate scans: its index's total entries (range
-/// selectivity estimation is out of scope). Any equality candidate,
-/// whose estimate is reduced by distinct keys, therefore ranks ahead, which
-/// preserves the v0.14 tier ordering.
-fn range_candidate_est(catalog: &Catalog, scan: &PlanNode) -> u64 {
-    let stats = match scan {
-        PlanNode::RangeScan { table, column, .. } => catalog.index_stats(table, column),
-        PlanNode::ExprRangeScan { table, path, .. } => {
-            resolve_expression_index(catalog, table, path)
-                .and_then(|meta| catalog.expression_index_stats(table, meta.index_id))
-        }
-        _ => None,
+    let PlanNode::RangeScan { table, column, .. } = scan else {
+        return false;
     };
-    stats.map_or(UNKNOWN_EST, |stats| stats.total_entries)
+    hint.sort_column.as_deref() == Some(column.as_str())
+        && catalog.is_index_unique(table, column) == Some(true)
+        && column_type(catalog, table, column) == Some(TypeId::Int)
 }
 
 /// Declared type of `column` in `table`, if both resolve.
@@ -714,276 +721,312 @@ fn coerce_candidate_keys(catalog: &Catalog, scan: PlanNode) -> Option<PlanNode> 
     }
 }
 
-/// A conjunct chosen to drive an indexed scan, plus the conjunct indices it
-/// consumes (the rest become the residual Filter).
+/// A candidate access path chosen to drive an indexed scan, plus the conjunct
+/// indices it consumes (the rest become the residual Filter).
 struct ConjunctionCandidate {
     plan: PlanNode,
     consumed: Vec<usize>,
-    /// Estimated rows the driving probe returns (lower is more selective).
-    est: u64,
-    tier: u8,
+    /// Bounded total work estimate (probes + fetches + residual + sort/LIMIT).
+    total_work: u64,
+    /// Kind tie-breaker when `total_work` is equal:
+    /// 0 = unique eq, 1 = non-unique eq, 2 = range, 3 = IN-list.
+    path_rank: u8,
 }
 
-/// Only positive bare-column membership conjuncts can use the probe rewrite.
-/// Check the shape before catalog lookups or allocating a conjunct vector.
-fn has_indexed_membership_shape(predicate: &Expr) -> bool {
+/// Only positive membership conjuncts matching `alias` (or bare columns when
+/// `alias` is `None`) can use the `IndexMultiScan` rewrite.
+fn has_indexed_membership_shape_with_alias(predicate: &Expr, alias: Option<&str>) -> bool {
     match predicate {
         Expr::BinaryOp(left, BinOp::And, right) => {
-            has_indexed_membership_shape(left) || has_indexed_membership_shape(right)
+            has_indexed_membership_shape_with_alias(left, alias)
+                || has_indexed_membership_shape_with_alias(right, alias)
         }
         Expr::InList {
             expr,
             list,
             negated: false,
-        } => matches!(expr.as_ref(), Expr::Field(_)) && !list.is_empty() && list.len() <= 128,
+        } => {
+            field_name_for_alias(expr.as_ref(), alias).is_some()
+                && !list.is_empty()
+                && list.len() <= 128
+        }
         _ => false,
     }
 }
 
-/// Probe a bounded, selective literal membership list through an existing index.
-/// Mutations exclude this row-producing union until RID collection supports it.
-fn lower_indexed_membership(
-    catalog: &Catalog,
-    table: &str,
-    predicate: &Expr,
-    memory_limit: usize,
-) -> Option<PlanNode> {
-    if !has_indexed_membership_shape(predicate) {
-        return None;
-    }
-    let memory_limit = mem_budget::remaining(memory_limit);
-    let tbl = catalog.get_table(table)?;
-    if tbl.has_overflow_rows() {
-        return None;
-    }
-    let mut conjuncts = Vec::new();
-    flatten_and(predicate, &mut conjuncts);
-    if conjuncts.iter().any(|conjunct| {
-        try_extract_eq_index_key(table, conjunct)
-            .and_then(|scan| coerce_candidate_keys(catalog, scan))
-            .is_some_and(|scan| eq_candidate_tier(catalog, &scan) == Some(0))
-    }) {
-        return None;
-    }
-    for conjunct in conjuncts {
-        let Expr::InList {
-            expr,
-            list,
-            negated: false,
-        } = conjunct
-        else {
-            continue;
-        };
-        let Expr::Field(column) = expr.as_ref() else {
-            continue;
-        };
-        if list.is_empty() || list.len() > 128 || !catalog.get_table(table)?.has_index(column) {
-            continue;
-        }
-        let col_type = column_type(catalog, table, column)?;
-        let mut keys = Vec::new();
-        let mut faithful = true;
-        for key in list {
-            if matches!(key, Expr::Null) {
-                continue;
-            }
-            let Some(key) = coerce_column_index_key(col_type, key, ProbeKind::Equality) else {
-                faithful = false;
-                break;
-            };
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        if !faithful || keys.is_empty() {
-            continue;
-        }
-        // Bound estimation itself, and leave broad membership on the scan
-        // path rather than multiplying intermediate row buffers in a union.
-        let stats = catalog.index_stats(table, column)?;
-        let unique = catalog.is_index_unique(table, column) == Some(true);
-        let mut estimated_rows = 0u64;
-        for key in &keys {
-            let estimate = column_eq_est(catalog, table, column, key, unique, 256);
-            if estimate.rows >= 256 || estimate.rows == UNKNOWN_EST {
-                faithful = false;
-                break;
-            }
-            estimated_rows = estimated_rows.saturating_add(estimate.rows);
-        }
-        if !faithful || estimated_rows > (stats.total_entries / 4).max(1) {
-            continue;
-        }
-        let row_bound = powdb_storage::page::PAGE_SIZE
-            .saturating_add(
-                tbl.schema()
-                    .columns
-                    .len()
-                    .saturating_mul(std::mem::size_of::<Value>()),
-            )
-            .saturating_add(std::mem::size_of::<Vec<Value>>());
-        let depth = (usize::BITS - (keys.len() - 1).leading_zeros()) as usize;
-        let materialization_bound = (estimated_rows as usize)
-            .saturating_mul(row_bound)
-            .saturating_mul(depth + 4);
-        if materialization_bound > memory_limit / 4 {
-            continue;
-        }
-        fn probes(table: &str, column: &str, keys: &[Expr]) -> PlanNode {
-            if keys.len() == 1 {
-                return PlanNode::IndexScan {
-                    table: table.into(),
-                    column: column.into(),
-                    key: keys[0].clone(),
-                };
-            }
-            let mid = keys.len() / 2;
-            PlanNode::Union {
-                left: Box::new(probes(table, column, &keys[..mid])),
-                right: Box::new(probes(table, column, &keys[mid..])),
-                all: true,
-            }
-        }
-        // Distinct coerced keys address disjoint row sets. Keep the original
-        // predicate as the final authority for residual and membership semantics.
-        return Some(PlanNode::Filter {
-            input: Box::new(probes(table, column, &keys)),
-            predicate: predicate.clone(),
-        });
-    }
-    None
+#[cfg(test)]
+fn has_indexed_membership_shape(predicate: &Expr) -> bool {
+    has_indexed_membership_shape_with_alias(predicate, None)
 }
 
-/// Lane A: rewrite a `Filter(SeqScan)` whose predicate is a top-level `and`
-/// chain into `Filter(residual)(index scan)` driven by the most selective
-/// indexed conjunct. Returns `None` when the predicate is not a conjunction or
-/// no conjunct resolves to an existing index, so the caller keeps today's
-/// `Filter(SeqScan)` byte-identical.
+/// Extract an eligible `IndexMultiScan` candidate for one `InList` conjunct,
+/// returning `(plan, estimated_rows, num_probes)` when bounded, selective, and
+/// within the query memory budget.
+fn extract_membership_candidate(
+    catalog: &Catalog,
+    table: &str,
+    alias: Option<&str>,
+    conjunct: &Expr,
+    memory_limit: usize,
+) -> Option<(PlanNode, u64, u64)> {
+    let Expr::InList {
+        expr,
+        list,
+        negated: false,
+    } = conjunct
+    else {
+        return None;
+    };
+    let column = field_name_for_alias(expr.as_ref(), alias)?;
+    let tbl = catalog.get_table(table)?;
+    if list.is_empty() || list.len() > 128 || !tbl.has_index(column) {
+        return None;
+    }
+    let col_type = column_type(catalog, table, column)?;
+    let mut keys = Vec::new();
+    for key in list {
+        if matches!(key, Expr::Null) {
+            continue;
+        }
+        let coerced = coerce_column_index_key(col_type, key, ProbeKind::Equality)?;
+        if !keys.contains(&coerced) {
+            keys.push(coerced);
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let stats = catalog.index_stats(table, column)?;
+    let unique = catalog.is_index_unique(table, column) == Some(true);
+    let mut estimated_rows = 0u64;
+    for key in &keys {
+        let est = column_eq_est_bounded(catalog, table, column, key, unique);
+        if est >= DEFAULT_ESTIMATE_WALK_CAP as u64 || est == UNKNOWN_EST {
+            return None;
+        }
+        estimated_rows = estimated_rows.saturating_add(est);
+    }
+    if estimated_rows > (stats.total_entries / 4).max(1) {
+        return None;
+    }
+    let row_bound = powdb_storage::page::PAGE_SIZE
+        .saturating_add(
+            tbl.schema()
+                .columns
+                .len()
+                .saturating_mul(std::mem::size_of::<Value>()),
+        )
+        .saturating_add(std::mem::size_of::<Vec<Value>>());
+    let materialization_bound = (estimated_rows as usize)
+        .saturating_mul(row_bound)
+        .saturating_mul(2);
+    if materialization_bound > memory_limit / 4 {
+        return None;
+    }
+    let num_probes = keys.len() as u64;
+    let scan = PlanNode::IndexMultiScan {
+        table: table.into(),
+        column: column.to_string(),
+        keys,
+    };
+    Some((scan, estimated_rows, num_probes))
+}
+
+/// Lower a `Filter(SeqScan | AliasScan, predicate)` into an indexed scan plus
+/// optional `Alias` wrapper and residual `Filter`.
 ///
-/// Selection ranks candidates by `(tier, estimated rows, build order)`: a
-/// unique equality estimates 1, a non-unique equality estimates the EXACT count
-/// of its literal (a bounded index walk, so a hot Zipfian value no longer hides
-/// behind the uniform average; the walk is only as long as the ranking needs,
-/// see [`settle_estimates`]), and a range estimates its index's full size so
-/// an equality still wins. Ranking is tier-first (equality before range,
-/// unique before non-unique) then estimate then conjunct order. A wrong pick
-/// is only ever slower, never wrong: the residual re-checks the full
-/// conjunction on each fetched row.
-fn lower_conjunction_scan(catalog: &Catalog, table: &str, predicate: &Expr) -> Option<PlanNode> {
+/// Compares all eligible equality, range, expression-index, and IN-list
+/// candidates by bounded work estimate (including downstream sort/LIMIT work)
+/// rather than a hard equality-first tier, while preserving exact alias
+/// scoping (`Alias` wrapper + original qualified residual predicates).
+fn lower_filtered_scan(
+    catalog: &Catalog,
+    table: &str,
+    alias: Option<&str>,
+    predicate: &Expr,
+    membership_budget: Option<usize>,
+    sort_limit: Option<&SortLimitHint>,
+) -> Option<PlanNode> {
     let mut conjuncts: Vec<&Expr> = Vec::new();
     flatten_and(predicate, &mut conjuncts);
-    if conjuncts.len() < 2 {
+    if conjuncts.is_empty() {
+        return None;
+    }
+    // For bare `SeqScan` with a single predicate, the planner already folds
+    // single equality (`IndexScan`) and single range (`RangeScan`); only
+    // `InList` membership lowering applies to single-conjunct `Filter(SeqScan)`.
+    // For `AliasScan`, the planner leaves single predicates inside `Filter`, so
+    // all candidate kinds apply from `conjuncts.len() >= 1`.
+    let allow_eq_and_range = alias.is_some() || conjuncts.len() >= 2;
+    let allow_membership =
+        membership_budget.is_some() && has_indexed_membership_shape_with_alias(predicate, alias);
+    if !allow_eq_and_range && !allow_membership {
         return None;
     }
 
     let mut candidates: Vec<ConjunctionCandidate> = Vec::new();
 
-    // Equality candidates, in conjunct order so ties resolve to the first.
-    for (i, conjunct) in conjuncts.iter().enumerate() {
-        if let Some(scan) = try_extract_eq_index_key(table, conjunct) {
-            // Coerce the driving literal to the column's type before probing
-            // the index (a raw int key would miss a float-typed index); an
-            // uncoercible key drops the candidate to the correct scan.
-            if let Some(scan) = coerce_candidate_keys(catalog, scan) {
-                if let Some(tier) = eq_candidate_tier(catalog, &scan) {
-                    // A unique index returns at most one row. Non-unique
-                    // estimates are counted by `settle_non_unique_equalities`
-                    // below, and only when the ranking turns on them.
-                    let est = if tier == 0 { 1 } else { UNKNOWN_EST };
-                    candidates.push(ConjunctionCandidate {
-                        plan: scan,
-                        consumed: vec![i],
-                        est,
-                        tier,
-                    });
+    if allow_eq_and_range {
+        // 1. Equality candidates, in conjunct order.
+        for (i, conjunct) in conjuncts.iter().enumerate() {
+            if let Some(scan) = try_extract_eq_index_key_with_alias(table, alias, conjunct) {
+                if let Some(scan) = coerce_candidate_keys(catalog, scan) {
+                    if let Some(path_rank) = eq_candidate_kind(catalog, &scan) {
+                        let has_residual = conjuncts.len() > 1;
+                        if path_rank == 0 {
+                            // Unique equality guarantees <= 1 row and wins any
+                            // tie on `path_rank`; short-circuit without walking
+                            // other candidates' B-trees.
+                            let total_work =
+                                estimate_candidate_work(1, 1, has_residual, false, sort_limit);
+                            candidates.clear();
+                            candidates.push(ConjunctionCandidate {
+                                plan: scan,
+                                consumed: vec![i],
+                                total_work,
+                                path_rank: 0,
+                            });
+                            break;
+                        }
+                        // For a lone aliased non-unique equality, apply the
+                        // same skew guard as unaliased `PlanNode::IndexScan`.
+                        if conjuncts.len() == 1 {
+                            if let PlanNode::IndexScan {
+                                table: t,
+                                column,
+                                key,
+                            } = &scan
+                            {
+                                if hot_lone_equality(catalog, t, column, key) {
+                                    continue;
+                                }
+                            }
+                        }
+                        let est = eq_candidate_est_bounded(catalog, &scan);
+                        let total_work =
+                            estimate_candidate_work(1, est, has_residual, false, sort_limit);
+                        candidates.push(ConjunctionCandidate {
+                            plan: scan,
+                            consumed: vec![i],
+                            total_work,
+                            path_rank,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Range candidates: merge same-column bounds into one BETWEEN scan. Only
-    // the first lower and first upper bound on a target are folded in; any
-    // extra bound on that target stays a residual conjunct so the recheck
-    // preserves exact semantics.
-    let bounds: Vec<(usize, RangeBound)> = conjuncts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, conjunct)| extract_single_bound(conjunct).map(|bound| (i, bound)))
-        .collect();
-    let mut seen_targets: Vec<RangeTarget> = Vec::new();
-    for (_, (target, _, _)) in &bounds {
-        if !seen_targets.contains(target) {
-            seen_targets.push(target.clone());
+    let has_unique_winner = candidates.first().is_some_and(|c| c.path_rank == 0);
+
+    if allow_eq_and_range && !has_unique_winner {
+        // 2. Range candidates: merge first lower and first upper bound per
+        // target into one RangeScan / ExprRangeScan. Any extra bound stays in
+        // the residual filter.
+        let bounds: Vec<(usize, RangeBound)> = conjuncts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, conjunct)| {
+                extract_single_bound_with_alias(alias, conjunct).map(|bound| (i, bound))
+            })
+            .collect();
+        let mut seen_targets: Vec<RangeTarget> = Vec::new();
+        for (_, (target, _, _)) in &bounds {
+            if !seen_targets.contains(target) {
+                seen_targets.push(target.clone());
+            }
         }
-    }
-    for target in seen_targets {
-        let mut lower: Option<(Expr, bool)> = None;
-        let mut lower_idx: Option<usize> = None;
-        let mut upper: Option<(Expr, bool)> = None;
-        let mut upper_idx: Option<usize> = None;
-        for (i, (candidate_target, start, end)) in &bounds {
-            if *candidate_target != target {
+        for target in seen_targets {
+            let mut lower: Option<(Expr, bool)> = None;
+            let mut lower_idx: Option<usize> = None;
+            let mut upper: Option<(Expr, bool)> = None;
+            let mut upper_idx: Option<usize> = None;
+            for (i, (candidate_target, start, end)) in &bounds {
+                if *candidate_target != target {
+                    continue;
+                }
+                if lower.is_none() {
+                    if let Some(bound) = start.clone() {
+                        lower = Some(bound);
+                        lower_idx = Some(*i);
+                    }
+                }
+                if upper.is_none() {
+                    if let Some(bound) = end.clone() {
+                        upper = Some(bound);
+                        upper_idx = Some(*i);
+                    }
+                }
+            }
+            if lower.is_none() && upper.is_none() {
                 continue;
             }
-            if lower.is_none() {
-                if let Some(bound) = start.clone() {
-                    lower = Some(bound);
-                    lower_idx = Some(*i);
-                }
+            let scan = range_scan_for_target(table, target, lower, upper);
+            let Some(scan) = coerce_candidate_keys(catalog, scan) else {
+                continue;
+            };
+            if !range_candidate_resolves(catalog, &scan) {
+                continue;
             }
-            if upper.is_none() {
-                if let Some(bound) = end.clone() {
-                    upper = Some(bound);
-                    upper_idx = Some(*i);
-                }
-            }
-        }
-        if lower.is_none() && upper.is_none() {
-            continue;
-        }
-        let scan = range_scan_for_target(table, target, lower, upper);
-        // Coerce int bounds to a float column's type (a raw int bound would
-        // miss the float-typed range index); an uncoercible bound drops the
-        // candidate to the correct scan.
-        let Some(scan) = coerce_candidate_keys(catalog, scan) else {
-            continue;
-        };
-        if !range_candidate_resolves(catalog, &scan) {
-            continue;
-        }
-        let mut consumed: Vec<usize> = Vec::new();
-        if let Some(i) = lower_idx {
-            consumed.push(i);
-        }
-        if let Some(i) = upper_idx {
-            if !consumed.contains(&i) {
+            let mut consumed: Vec<usize> = Vec::new();
+            if let Some(i) = lower_idx {
                 consumed.push(i);
             }
+            if let Some(i) = upper_idx {
+                if !consumed.contains(&i) {
+                    consumed.push(i);
+                }
+            }
+            let has_residual = consumed.len() < conjuncts.len();
+            let est = range_candidate_est_bounded(catalog, &scan);
+            let ordered_early_stop =
+                candidate_ordered_early_stop(catalog, &scan, alias, has_residual, sort_limit);
+            let total_work =
+                estimate_candidate_work(1, est, has_residual, ordered_early_stop, sort_limit);
+            candidates.push(ConjunctionCandidate {
+                plan: scan,
+                consumed,
+                total_work,
+                path_rank: 2,
+            });
         }
-        let est = range_candidate_est(catalog, &scan);
-        candidates.push(ConjunctionCandidate {
-            plan: scan,
-            consumed,
-            est,
-            tier: 2,
-        });
     }
 
-    settle_non_unique_equalities(catalog, &mut candidates);
+    if allow_membership && !has_unique_winner {
+        // 3. IN-list (`IndexMultiScan`) candidates.
+        let remaining_budget = mem_budget::remaining(membership_budget.expect("checked above"));
+        for (i, conjunct) in conjuncts.iter().enumerate() {
+            if let Some((scan, est, num_probes)) =
+                extract_membership_candidate(catalog, table, alias, conjunct, remaining_budget)
+            {
+                let has_residual = conjuncts.len() > 1;
+                let total_work =
+                    estimate_candidate_work(num_probes, est, has_residual, false, sort_limit);
+                candidates.push(ConjunctionCandidate {
+                    plan: scan,
+                    consumed: vec![i],
+                    total_work,
+                    path_rank: 3,
+                });
+            }
+        }
+    }
 
-    // Rank by (tier, estimated rows, build order): a unique equality (tier 0)
-    // beats any non-unique probe, a non-unique equality (tier 1) beats a range
-    // (tier 2), and within a tier the lower skew-aware estimate wins. Tier leads
-    // so that a non-unique literal that happens to match zero rows never
-    // leapfrogs a guaranteed-<=1-row unique index. `min_by_key` keeps the first
-    // element on a full tie (earliest-built: equalities in conjunct order, then
-    // ranges). A wrong pick is only ever slower, never wrong: the residual
-    // re-checks the full conjunction on each fetched row.
+    // Rank strictly by bounded work estimate first, then kind tie-breaker
+    // (unique eq < non-unique eq < range < IN-list), then build order.
     let winner = candidates
         .into_iter()
         .enumerate()
-        .min_by_key(|(build_order, candidate)| (candidate.tier, candidate.est, *build_order))?
+        .min_by_key(|(build_order, c)| (c.total_work, c.path_rank, *build_order))?
         .1;
+
+    let wrapped_scan = match alias {
+        Some(alias) => PlanNode::Alias {
+            input: Box::new(winner.plan),
+            alias: alias.to_string(),
+        },
+        None => winner.plan,
+    };
 
     let mut residual: Vec<Expr> = Vec::new();
     for (i, conjunct) in conjuncts.iter().enumerate() {
@@ -992,14 +1035,14 @@ fn lower_conjunction_scan(catalog: &Catalog, table: &str, predicate: &Expr) -> O
         }
     }
     if residual.is_empty() {
-        return Some(winner.plan);
+        return Some(wrapped_scan);
     }
     let residual_expr = residual
         .into_iter()
         .reduce(|acc, next| Expr::BinaryOp(Box::new(acc), BinOp::And, Box::new(next)))
         .expect("residual is non-empty");
     Some(PlanNode::Filter {
-        input: Box::new(winner.plan),
+        input: Box::new(wrapped_scan),
         predicate: residual_expr,
     })
 }
@@ -1075,13 +1118,15 @@ fn lower_unindexed_scans(
     plan: &PlanNode,
     query_memory_limit: usize,
 ) -> PlanNode {
-    lower_unindexed_scans_impl(catalog, plan, Some(query_memory_limit))
+    lower_unindexed_scans_impl(catalog, plan, Some(query_memory_limit), None, true)
 }
 
 fn lower_unindexed_scans_impl(
     catalog: &Catalog,
     plan: &PlanNode,
     membership_budget: Option<usize>,
+    sort_limit: Option<&SortLimitHint>,
+    allow_hot_lone_fallback: bool,
 ) -> PlanNode {
     match plan {
         PlanNode::ExprIndexScan { table, path, .. }
@@ -1101,16 +1146,6 @@ fn lower_unindexed_scans_impl(
             end,
         } => {
             if let Some(tbl) = catalog.get_table(table) {
-                // Keep RangeScan whenever ANY index exists on the column:
-                // unique indexes store raw column values, non-unique indexes
-                // store composite (value, rid) keys that the executor walks
-                // natively via BTree::range_rids. Only lower to Filter(SeqScan)
-                // when the column is unindexed, or when a bound cannot
-                // faithfully probe the index. The bounds are rewritten into the
-                // column's own type here rather than left raw: an `Int(3)`
-                // bound on a float column addresses the Int key lane and
-                // stopped before the first stored float, so `.price < 3`
-                // returned nothing and `.price < 3 delete` deleted nothing.
                 if tbl.has_index(column) {
                     if let Some((start, end)) =
                         coerce_range_bounds(catalog, table, column, start, end)
@@ -1133,63 +1168,115 @@ fn lower_unindexed_scans_impl(
             }
         }
         PlanNode::Filter { input, predicate } => {
-            // Lane A: a `Filter(SeqScan)` whose predicate is a top-level `and`
-            // chain can be driven by an indexed conjunct, re-checking the rest
-            // as a residual. The planner emits this shape because it is pure;
-            // lowering makes the choice with real catalog knowledge.
-            if let PlanNode::SeqScan { table } = input.as_ref() {
-                if let Some(memory_limit) = membership_budget {
-                    if let Some(lowered) =
-                        lower_indexed_membership(catalog, table, predicate, memory_limit)
-                    {
+            match input.as_ref() {
+                PlanNode::SeqScan { table } => {
+                    if let Some(lowered) = lower_filtered_scan(
+                        catalog,
+                        table,
+                        None,
+                        predicate,
+                        membership_budget,
+                        sort_limit,
+                    ) {
                         return lowered;
                     }
                 }
-                if let Some(lowered) = lower_conjunction_scan(catalog, table, predicate) {
-                    return lowered;
+                PlanNode::AliasScan { table, alias } => {
+                    if let Some(lowered) = lower_filtered_scan(
+                        catalog,
+                        table,
+                        Some(alias),
+                        predicate,
+                        membership_budget,
+                        sort_limit,
+                    ) {
+                        return lowered;
+                    }
                 }
+                _ => {}
             }
             PlanNode::Filter {
                 input: Box::new(lower_unindexed_scans_impl(
                     catalog,
                     input,
                     membership_budget,
+                    None,
+                    false,
                 )),
                 predicate: predicate.clone(),
             }
         }
+        PlanNode::Alias { input, alias } => PlanNode::Alias {
+            input: Box::new(lower_unindexed_scans_impl(
+                catalog,
+                input,
+                membership_budget,
+                None,
+                allow_hot_lone_fallback,
+            )),
+            alias: alias.clone(),
+        },
         PlanNode::Project { input, fields } => PlanNode::Project {
             input: Box::new(lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                sort_limit.filter(|h| !h.has_sort),
+                true,
             )),
             fields: fields.clone(),
         },
-        PlanNode::Sort { input, keys } => PlanNode::Sort {
+        PlanNode::NestedProject { input, fields } => PlanNode::NestedProject {
             input: Box::new(lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
-            keys: keys.clone(),
+            fields: fields.clone(),
         },
-        PlanNode::Limit { input, count } => PlanNode::Limit {
-            input: Box::new(lower_unindexed_scans_impl(
-                catalog,
-                input,
-                membership_budget,
-            )),
-            count: count.clone(),
-        },
-        PlanNode::Offset { input, count } => PlanNode::Offset {
-            input: Box::new(lower_unindexed_scans_impl(
-                catalog,
-                input,
-                membership_budget,
-            )),
-            count: count.clone(),
-        },
+        PlanNode::Sort { input, keys } => {
+            let next_hint = SortLimitHint::with_sort(sort_limit, keys);
+            PlanNode::Sort {
+                input: Box::new(lower_unindexed_scans_impl(
+                    catalog,
+                    input,
+                    membership_budget,
+                    Some(&next_hint),
+                    true,
+                )),
+                keys: keys.clone(),
+            }
+        }
+        PlanNode::Limit { input, count } => {
+            let next_hint =
+                literal_limit(count).map(|lim| SortLimitHint::with_limit(sort_limit, lim as u64));
+            PlanNode::Limit {
+                input: Box::new(lower_unindexed_scans_impl(
+                    catalog,
+                    input,
+                    membership_budget,
+                    next_hint.as_ref().or(sort_limit),
+                    true,
+                )),
+                count: count.clone(),
+            }
+        }
+        PlanNode::Offset { input, count } => {
+            let next_hint =
+                literal_limit(count).map(|off| SortLimitHint::with_offset(sort_limit, off as u64));
+            PlanNode::Offset {
+                input: Box::new(lower_unindexed_scans_impl(
+                    catalog,
+                    input,
+                    membership_budget,
+                    next_hint.as_ref().or(sort_limit),
+                    true,
+                )),
+                count: count.clone(),
+            }
+        }
         PlanNode::Aggregate {
             input,
             function,
@@ -1201,6 +1288,8 @@ fn lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
             function: *function,
             argument: argument.clone(),
@@ -1212,6 +1301,8 @@ fn lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
         },
         PlanNode::GroupBy {
@@ -1224,6 +1315,8 @@ fn lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
             keys: keys.clone(),
             aggregates: aggregates.clone(),
@@ -1235,7 +1328,7 @@ fn lower_unindexed_scans_impl(
             assignments,
             returning,
         } => PlanNode::Update {
-            input: Box::new(lower_unindexed_scans_impl(catalog, input, None)),
+            input: Box::new(lower_unindexed_scans_impl(catalog, input, None, None, true)),
             table: table.clone(),
             assignments: assignments.clone(),
             returning: *returning,
@@ -1245,7 +1338,7 @@ fn lower_unindexed_scans_impl(
             table,
             returning,
         } => PlanNode::Delete {
-            input: Box::new(lower_unindexed_scans_impl(catalog, input, None)),
+            input: Box::new(lower_unindexed_scans_impl(catalog, input, None, None, true)),
             table: table.clone(),
             returning: *returning,
         },
@@ -1254,14 +1347,16 @@ fn lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
             windows: windows.clone(),
         },
         PlanNode::Union { left, right, all } => PlanNode::Union {
             // Independently retained branches must not each spend the same
             // membership-materialization allowance.
-            left: Box::new(lower_unindexed_scans_impl(catalog, left, None)),
-            right: Box::new(lower_unindexed_scans_impl(catalog, right, None)),
+            left: Box::new(lower_unindexed_scans_impl(catalog, left, None, None, true)),
+            right: Box::new(lower_unindexed_scans_impl(catalog, right, None, None, true)),
             all: *all,
         },
         PlanNode::Explain { input } => PlanNode::Explain {
@@ -1269,6 +1364,8 @@ fn lower_unindexed_scans_impl(
                 catalog,
                 input,
                 membership_budget,
+                None,
+                true,
             )),
         },
         PlanNode::NestedLoopJoin {
@@ -1277,17 +1374,13 @@ fn lower_unindexed_scans_impl(
             on,
             kind,
         } => PlanNode::NestedLoopJoin {
-            left: Box::new(lower_unindexed_scans_impl(catalog, left, None)),
-            right: Box::new(lower_unindexed_scans_impl(catalog, right, None)),
+            left: Box::new(lower_unindexed_scans_impl(catalog, left, None, None, true)),
+            right: Box::new(lower_unindexed_scans_impl(catalog, right, None, None, true)),
             on: on.clone(),
             kind: *kind,
         },
         PlanNode::IndexScan { table, column, key } => {
             if let Some(tbl) = catalog.get_table(table) {
-                // A literal the index cannot be probed with faithfully (an int
-                // against a datetime column, a float against an int column)
-                // falls through to the compiled scan below rather than
-                // answering with a different row set than the scan would.
                 let coerced = if tbl.has_index(column) {
                     column_type(catalog, table, column).and_then(|col_type| {
                         coerce_column_index_key(col_type, key, ProbeKind::Equality)
@@ -1296,27 +1389,15 @@ fn lower_unindexed_scans_impl(
                     None
                 };
                 if let Some(coerced) = coerced {
-                    // Skew guard: a lone equality on a HOT literal (one that
-                    // matches more than half the table) runs faster as a
-                    // compiled `Filter(SeqScan)` -- one sequential pass with the
-                    // compiled predicate -- than as an index scan that reads most
-                    // rows by random rid. Rare / selective literals (<= half) keep
-                    // the index. Unique indexes (<=1 row) and the empty/missing
-                    // sentinel (`= null`, its own side list) are never hot, so
-                    // they are left exactly as before. The count is taken with
-                    // the COERCED key: probing with the raw literal counted zero
-                    // entries, which made every cross-type literal look
-                    // perfectly selective to the chooser and to `explain`.
-                    if !hot_lone_equality(catalog, table, column, &coerced) {
+                    if !allow_hot_lone_fallback
+                        || !hot_lone_equality(catalog, table, column, &coerced)
+                    {
                         return PlanNode::IndexScan {
                             table: table.clone(),
                             column: column.clone(),
                             key: coerced,
                         };
                     }
-                    // The fallback scan re-checks the ORIGINAL literal: it is
-                    // the reference answer, and the coerced key exists only to
-                    // address index bytes.
                     return PlanNode::Filter {
                         input: Box::new(PlanNode::SeqScan {
                             table: table.clone(),
@@ -1338,6 +1419,49 @@ fn lower_unindexed_scans_impl(
                     BinOp::Eq,
                     Box::new(key.clone()),
                 ),
+            }
+        }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            if let Some(tbl) = catalog.get_table(table) {
+                if tbl.has_index(column) {
+                    if let Some(col_type) = column_type(catalog, table, column) {
+                        let mut coerced_keys = Vec::with_capacity(keys.len());
+                        let mut faithful = true;
+                        for key in keys {
+                            if let Some(coerced) =
+                                coerce_column_index_key(col_type, key, ProbeKind::Equality)
+                            {
+                                if !coerced_keys.contains(&coerced) {
+                                    coerced_keys.push(coerced);
+                                }
+                            } else {
+                                faithful = false;
+                                break;
+                            }
+                        }
+                        if faithful && !coerced_keys.is_empty() {
+                            return PlanNode::IndexMultiScan {
+                                table: table.clone(),
+                                column: column.clone(),
+                                keys: coerced_keys,
+                            };
+                        }
+                    }
+                }
+            }
+            PlanNode::Filter {
+                input: Box::new(PlanNode::SeqScan {
+                    table: table.clone(),
+                }),
+                predicate: Expr::InList {
+                    expr: Box::new(Expr::Field(column.clone())),
+                    list: keys.clone(),
+                    negated: false,
+                },
             }
         }
         // Leaf nodes: no children to recurse into.
@@ -1427,6 +1551,7 @@ pub(crate) fn synthesize_range_predicate(
 pub(super) fn scan_table(scan: &PlanNode) -> Option<&str> {
     match scan {
         PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. } => Some(table),
@@ -1475,13 +1600,14 @@ fn collect_plan_qualifiers(plan: &PlanNode, qualifiers: &mut HashSet<String>) {
     match plan {
         PlanNode::SeqScan { table }
         | PlanNode::IndexScan { table, .. }
+        | PlanNode::IndexMultiScan { table, .. }
         | PlanNode::RangeScan { table, .. }
         | PlanNode::ExprIndexScan { table, .. }
         | PlanNode::ExprRangeScan { table, .. }
         | PlanNode::OrderedExprIndexScan { table, .. } => {
             qualifiers.insert(table.clone());
         }
-        PlanNode::AliasScan { alias, .. } => {
+        PlanNode::AliasScan { alias, .. } | PlanNode::Alias { alias, .. } => {
             qualifiers.insert(alias.clone());
         }
         PlanNode::Filter { input, .. }
@@ -1610,6 +1736,148 @@ fn explain_scalar_link_cardinality(
     }
 }
 
+/// Parent cardinality classification used by `EXPLAIN` to describe which
+/// access path `assemble_nested_arrays` selects for a nested child block.
+#[derive(Clone, Copy)]
+enum NestedParentRows {
+    /// Bounded upper-bound estimate of parent keys (from an index scan or LIMIT).
+    Bounded(u64),
+    /// Unfiltered full scan of the parent table.
+    FullScan,
+    /// Filtered or compound parent whose runtime key count determines whether
+    /// child index probes beat a full child scan.
+    FilteredUnknown,
+}
+
+fn estimate_parent_rows_for_explain(catalog: &Catalog, plan: &PlanNode) -> NestedParentRows {
+    match plan {
+        PlanNode::IndexScan { table, column, key } => {
+            if catalog.has_index(table, column) {
+                let unique = catalog.is_index_unique(table, column) == Some(true);
+                let est = column_eq_est_bounded(catalog, table, column, key, unique);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            if catalog.has_index(table, column) {
+                let unique = catalog.is_index_unique(table, column) == Some(true);
+                let mut total = 0u64;
+                for key in keys {
+                    let est = column_eq_est_bounded(catalog, table, column, key, unique);
+                    if est == UNKNOWN_EST {
+                        return NestedParentRows::FilteredUnknown;
+                    }
+                    total = total.saturating_add(est);
+                }
+                return NestedParentRows::Bounded(total);
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::RangeScan { table, column, .. } => {
+            if catalog.has_index(table, column) {
+                let est = range_candidate_est_bounded(catalog, plan);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::ExprIndexScan { table, path, key } => {
+            if let Some(meta) = resolve_expression_index(catalog, table, path) {
+                let est = expr_eq_est_bounded(catalog, table, meta.index_id, meta.unique, key);
+                if est != UNKNOWN_EST {
+                    return NestedParentRows::Bounded(est);
+                }
+            }
+            NestedParentRows::FilteredUnknown
+        }
+        PlanNode::Limit { input, count } => {
+            let lim = match count {
+                Expr::Literal(crate::ast::Literal::Int(v)) if *v >= 0 => Some(*v as u64),
+                _ => None,
+            };
+            match (estimate_parent_rows_for_explain(catalog, input), lim) {
+                (NestedParentRows::Bounded(est), Some(n)) => NestedParentRows::Bounded(est.min(n)),
+                (_, Some(n)) => NestedParentRows::Bounded(n),
+                (other, None) => other,
+            }
+        }
+        PlanNode::Filter { input, .. } => match estimate_parent_rows_for_explain(catalog, input) {
+            NestedParentRows::Bounded(est) => NestedParentRows::Bounded(est),
+            NestedParentRows::FullScan | NestedParentRows::FilteredUnknown => {
+                NestedParentRows::FilteredUnknown
+            }
+        },
+        PlanNode::Alias { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Offset { input, .. }
+        | PlanNode::Distinct { input }
+        | PlanNode::Project { input, .. } => estimate_parent_rows_for_explain(catalog, input),
+        PlanNode::SeqScan { .. } | PlanNode::AliasScan { .. } => NestedParentRows::FullScan,
+        _ => NestedParentRows::FilteredUnknown,
+    }
+}
+
+/// Format the child access path (`IndexProbe` vs `SeqScan`) using the same
+/// index-presence and 4x selectivity rule as `Engine::child_index_probe_pays_off`.
+fn format_nested_child_access(
+    catalog: &Catalog,
+    table: &str,
+    column: &str,
+    parent_rows: NestedParentRows,
+) -> (String, NestedParentRows) {
+    if !catalog.has_index(table, column) {
+        return (
+            format!("SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        );
+    }
+    let Some(stats) = catalog.index_stats(table, column) else {
+        return (
+            format!("SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        );
+    };
+    if stats.distinct_keys == 0 {
+        return (
+            format!("IndexProbe({table}.{column})"),
+            NestedParentRows::Bounded(0),
+        );
+    }
+    let avg_bucket = stats.total_entries.div_ceil(stats.distinct_keys);
+    match parent_rows {
+        NestedParentRows::Bounded(n_keys) => {
+            let est_fetch = n_keys.saturating_mul(avg_bucket);
+            if est_fetch.saturating_mul(4) <= stats.total_entries {
+                (
+                    format!("IndexProbe({table}.{column})"),
+                    NestedParentRows::Bounded(est_fetch),
+                )
+            } else {
+                (
+                    format!("SeqScan({table}, index={table}.{column} too broad)"),
+                    NestedParentRows::Bounded(est_fetch),
+                )
+            }
+        }
+        NestedParentRows::FullScan => (
+            format!("SeqScan({table}, index={table}.{column} skipped for full parent scan)"),
+            NestedParentRows::FullScan,
+        ),
+        NestedParentRows::FilteredUnknown => (
+            format!("IndexProbe({table}.{column}) if selective else SeqScan({table})"),
+            NestedParentRows::FilteredUnknown,
+        ),
+    }
+}
+
 /// Format a `PlanNode` tree as a human-readable, indented text
 /// representation. Used by the `EXPLAIN` command.
 /// Append one nested projection's EXPLAIN line (and, recursively, its
@@ -1622,6 +1890,7 @@ fn format_nested_projection(
     catalog: &Catalog,
     owner: Option<&str>,
     nested: &NestedProjection,
+    parent_rows: NestedParentRows,
     depth: usize,
     out: &mut String,
 ) {
@@ -1634,19 +1903,39 @@ fn format_nested_projection(
     // of a to-one link is refused at execution, so printing "to-many link" for
     // one was EXPLAIN contradicting the run it was explaining.
     if let Some(via) = &nested.via_link {
+        let cardinality = explain_link_cardinality(catalog, owner, &via.link_name);
+        let (access_suffix, child_parent_rows) = if cardinality == "to-many" {
+            if let Some(link) = owner.and_then(|o| catalog.link(o, &via.link_name)) {
+                let (access, next_rows) = format_nested_child_access(
+                    catalog,
+                    &link.target_type,
+                    &link.target_key,
+                    parent_rows,
+                );
+                (format!(" access={access}"), next_rows)
+            } else {
+                (String::new(), NestedParentRows::FilteredUnknown)
+            }
+        } else {
+            (String::new(), NestedParentRows::FilteredUnknown)
+        };
         let _ = writeln!(
             out,
             "{indent}nested {}: {} link {}.{} (child table + correlation \
-             resolved from catalog at execution)",
-            nested.name,
-            explain_link_cardinality(catalog, owner, &via.link_name),
-            via.outer_alias,
-            via.link_name
+             resolved from catalog at execution){}",
+            nested.name, cardinality, via.outer_alias, via.link_name, access_suffix
         );
         let child_owner = explain_link_target(catalog, owner, &via.link_name);
         for field in &nested.fields {
             if let NestedField::Nested(inner) = field {
-                format_nested_projection(catalog, child_owner, inner, depth + 1, out);
+                format_nested_projection(
+                    catalog,
+                    child_owner,
+                    inner,
+                    child_parent_rows,
+                    depth + 1,
+                    out,
+                );
             }
         }
         return;
@@ -1656,6 +1945,8 @@ fn format_nested_projection(
     } else {
         format!("{}.{}", nested.parent_alias, nested.parent_key)
     };
+    let (access, child_parent_rows) =
+        format_nested_child_access(catalog, &nested.table, &nested.child_key, parent_rows);
     let _ = write!(
         out,
         "{indent}nested {}: {} as {} on {}.{} = {}",
@@ -1684,12 +1975,19 @@ fn format_nested_projection(
     if let Some(offset) = &nested.offset {
         let _ = write!(out, " offset {}", bound(offset));
     }
-    out.push('\n');
+    let _ = writeln!(out, " access={access}");
     // A resolved level names its own child table, and that is what its deeper
     // levels resolve their link names against.
     for field in &nested.fields {
         if let NestedField::Nested(inner) = field {
-            format_nested_projection(catalog, Some(&nested.table), inner, depth + 1, out);
+            format_nested_projection(
+                catalog,
+                Some(&nested.table),
+                inner,
+                child_parent_rows,
+                depth + 1,
+                out,
+            );
         }
     }
 }
@@ -1701,13 +1999,37 @@ pub(crate) fn format_plan_tree(catalog: &Catalog, plan: &PlanNode, depth: usize)
         PlanNode::AliasScan { table, alias } => {
             format!("{indent}AliasScan table={table} alias={alias}")
         }
+        PlanNode::Alias { input, alias } => {
+            let child = format_plan_tree(catalog, input, depth + 1);
+            format!("{indent}Alias alias={alias}\n{child}")
+        }
         PlanNode::IndexScan { table, column, key } => {
             let base = format!("{indent}IndexScan table={table} column={column} key={key:?}");
             match catalog.index_stats(table, column) {
                 Some(stats) => {
                     let unique = catalog.is_index_unique(table, column) == Some(true);
-                    let est =
-                        column_eq_est(catalog, table, column, key, unique, FULL_PROBE_CAP).rows;
+                    let est = column_eq_est_bounded(catalog, table, column, key, unique);
+                    format!(
+                        "{base} est_rows={est} entries={} distinct={}",
+                        stats.total_entries, stats.distinct_keys
+                    )
+                }
+                None => base,
+            }
+        }
+        PlanNode::IndexMultiScan {
+            table,
+            column,
+            keys,
+        } => {
+            let base = format!("{indent}IndexScan table={table} column={column} in_keys={keys:?}");
+            match catalog.index_stats(table, column) {
+                Some(stats) => {
+                    let unique = catalog.is_index_unique(table, column) == Some(true);
+                    let est: u64 = keys
+                        .iter()
+                        .map(|key| column_eq_est_bounded(catalog, table, column, key, unique))
+                        .fold(0u64, u64::saturating_add);
                     format!(
                         "{base} est_rows={est} entries={} distinct={}",
                         stats.total_entries, stats.distinct_keys
@@ -1754,8 +2076,7 @@ pub(crate) fn format_plan_tree(catalog: &Catalog, plan: &PlanNode, depth: usize)
                     .map(|stats| (m.index_id, m.unique, stats))
             }) {
                 Some((index_id, unique, stats)) => {
-                    let est =
-                        expr_eq_est(catalog, table, index_id, unique, key, FULL_PROBE_CAP).rows;
+                    let est = expr_eq_est_bounded(catalog, table, index_id, unique, key);
                     format!(
                         "{base} est_rows={est} entries={} distinct={}",
                         stats.total_entries, stats.distinct_keys
@@ -1825,10 +2146,18 @@ pub(crate) fn format_plan_tree(catalog: &Catalog, plan: &PlanNode, depth: usize)
             // the parent scan's table, so EXPLAIN has to use the same one or it
             // is describing a different query.
             let owner = scan_source_table(input);
+            let parent_rows = estimate_parent_rows_for_explain(catalog, input);
             for f in fields {
                 match f {
                     NestedProjectField::Nested(nested) => {
-                        format_nested_projection(catalog, owner, nested, depth + 1, &mut out);
+                        format_nested_projection(
+                            catalog,
+                            owner,
+                            nested,
+                            parent_rows,
+                            depth + 1,
+                            &mut out,
+                        );
                     }
                     NestedProjectField::Link(link) => {
                         // The hop TARGETS are still resolved at execution (the
@@ -2184,251 +2513,52 @@ mod tests {
 
     use super::*;
 
-    /// One fake index for one equality candidate: the literal's true count and
-    /// the index's full skew probe (`probe_cap` of its size).
-    struct FakeIndex {
-        count: usize,
-        full_cap: usize,
-    }
-
-    /// Drive `settle_estimates` over fake indexes through the exact `counted`
-    /// construction the real probes use. Returns the settled rows and the total
-    /// index entries the rounds walked (what the leaf walk would have cost).
-    fn settle(indexes: &[FakeIndex]) -> (Vec<u64>, usize) {
-        let mut walked = 0usize;
-        let rows = settle_estimates(indexes.len(), |i, cap| {
-            let cap = cap.min(indexes[i].full_cap);
-            let count = indexes[i].count.min(cap);
-            walked += count;
-            EqEstimate::counted(count, cap, indexes[i].full_cap)
-        });
-        (rows, walked)
-    }
-
-    fn winner(rows: &[u64]) -> usize {
-        (0..rows.len())
-            .min_by_key(|&i| (rows[i], i))
-            .expect("at least one candidate")
-    }
-
-    /// The ranking the full skew probe makes: every count taken to its own
-    /// `probe_cap`, ties to build order.
-    fn full_probe_winner(indexes: &[FakeIndex]) -> usize {
-        (0..indexes.len())
-            .min_by_key(|&i| (indexes[i].count.min(indexes[i].full_cap), i))
-            .expect("at least one candidate")
-    }
-
-    /// The S4 shape: a 50/50 boolean (10K of 20K rows) textually first, a
-    /// per-row-unique JSON path second. The full probe walked the boolean to
-    /// its 10,001-entry cap on every execution to learn what the path's count
-    /// of 1 already decided. The first round must settle it.
     #[test]
-    fn a_point_shaped_conjunct_settles_against_a_hot_one_in_the_first_round() {
-        let (rows, walked) = settle(&[
-            FakeIndex {
-                count: 10_000,
-                full_cap: 10_001,
-            },
-            FakeIndex {
-                count: 1,
-                full_cap: 10_001,
-            },
-        ]);
-        assert_eq!(winner(&rows), 1, "the unique-per-row path drives: {rows:?}");
-        assert_eq!(rows[1], 1, "the winner's estimate is exact");
+    fn selective_range_work_beats_hot_non_unique_equality() {
+        let hot_eq = estimate_candidate_work(1, 50_000, true, false, None);
+        let selective_range = estimate_candidate_work(1, 20, true, false, None);
         assert!(
-            walked <= INITIAL_RANK_CAP + 1,
-            "one round at the initial cap decides it, walked {walked} entries"
+            selective_range < hot_eq,
+            "selective range ({selective_range}) must beat hot eq ({hot_eq})"
         );
     }
 
-    /// Every round restarts the leaf walk, so all-hot candidates pay the small
-    /// rounds on top of the full probe. The jump in `next_rank_cap` keeps that
-    /// under 1.5x the full probe (here 2 x 10,000 entries).
     #[test]
-    fn an_all_hot_tie_reaches_the_full_cap_and_keeps_build_order() {
-        let hot = || FakeIndex {
-            count: 10_000,
-            full_cap: 10_001,
+    fn ordered_early_stop_with_limit_bounds_work_below_unsorted_scan() {
+        let hint = SortLimitHint {
+            has_sort: true,
+            single_column_sort: true,
+            sort_qualifier: None,
+            sort_column: Some("id".into()),
+            descending: false,
+            limit_plus_offset: Some(10),
+            offset: 0,
         };
-        let (rows, walked) = settle(&[hot(), hot()]);
-        assert!(
-            walked <= 30_000,
-            "the doubling rounds must not add up past half the full probe: walked {walked}"
-        );
-        assert_eq!(
-            rows,
-            vec![10_000, 10_000],
-            "both counts are exact at the full cap"
-        );
-        assert_eq!(
-            winner(&rows),
-            0,
-            "a full tie goes to the earliest-built candidate"
-        );
-    }
-
-    /// Two counts saturating at the same cap look tied, but the full probe
-    /// separates them. The round must not settle on the tie.
-    #[test]
-    fn a_tie_at_the_cap_is_not_settled_until_a_count_is_exact() {
-        let (rows, _) = settle(&[
-            FakeIndex {
-                count: 40,
-                full_cap: 10_001,
-            },
-            FakeIndex {
-                count: 32,
-                full_cap: 10_001,
-            },
-        ]);
-        assert_eq!(rows, vec![40, 32]);
-        assert_eq!(winner(&rows), 1);
-    }
-
-    /// The case doubling exists for: a moderately selective conjunct (500 rows)
-    /// beside an unselective one (33K of 100K rows, below the full probe of
-    /// 50,001 so the full probe walked all 33K exactly). Doubling settles it
-    /// after walking about 2K entries; the jump must not fire early here.
-    #[test]
-    fn a_moderate_conjunct_beside_a_hot_one_settles_long_before_the_full_probe() {
-        let (rows, walked) = settle(&[
-            FakeIndex {
-                count: 33_333,
-                full_cap: 50_001,
-            },
-            FakeIndex {
-                count: 500,
-                full_cap: 50_001,
-            },
-        ]);
-        assert_eq!(winner(&rows), 1);
-        assert_eq!(rows[1], 500, "the winner's estimate is exact");
-        assert!(
-            walked < 2_500,
-            "the full probe walked 33,833 entries here; doubling walked {walked}"
-        );
-    }
-
-    /// Two hot candidates on indexes of very different sizes: the jump is
-    /// keyed to the LARGEST full probe still unsettled, so the small index
-    /// settles at its own full cap during the doubling rounds and wins without
-    /// the big index ever walking to its full probe.
-    #[test]
-    fn a_hot_small_index_beside_a_hot_big_one_settles_without_the_big_full_probe() {
-        let (rows, walked) = settle(&[
-            FakeIndex {
-                count: 10_000,
-                full_cap: 10_001,
-            },
-            FakeIndex {
-                count: 40,
-                full_cap: 33,
-            },
-        ]);
-        assert_eq!(
-            rows[1], 33,
-            "settled at its own full cap, the full probe's ceiling"
-        );
-        assert_eq!(winner(&rows), 1);
-        assert!(walked < 300, "walked {walked}");
+        let early_stop = estimate_candidate_work(1, 50_000, false, true, Some(&hint));
+        let unsorted = estimate_candidate_work(1, 50_000, false, false, Some(&hint));
+        let moderate_eq = estimate_candidate_work(1, 500, true, false, Some(&hint));
+        assert!(early_stop < unsorted);
+        assert!(early_stop < moderate_eq);
     }
 
     #[test]
-    fn next_rank_cap_doubles_then_jumps_to_the_full_probe() {
-        assert_eq!(next_rank_cap(16, 10_001), 32);
-        assert_eq!(next_rank_cap(1_024, 10_001), 2_048);
-        // 4,096 x 4 >= 10,001: the small rounds so far (16..=2,048) sum to
-        // under half the full probe, so the next round is the full probe.
-        assert_eq!(next_rank_cap(2_048, 10_001), FULL_PROBE_CAP);
-        assert_eq!(next_rank_cap(16, 33), FULL_PROBE_CAP);
-        assert_eq!(next_rank_cap(16, 0), FULL_PROBE_CAP);
-    }
-
-    /// A small index whose full cap is below the round's cap settles at that
-    /// cap: it is the ceiling the full probe reports, and it wins here exactly
-    /// as the full probe would rank it.
-    #[test]
-    fn a_small_index_settles_at_its_own_full_cap() {
-        let (rows, _) = settle(&[
-            FakeIndex {
-                count: 15,
-                full_cap: 10,
-            },
-            FakeIndex {
-                count: 12,
-                full_cap: 10_001,
-            },
-        ]);
-        assert_eq!(rows, vec![10, 12]);
-        assert_eq!(winner(&rows), 0);
-    }
-
-    /// The claim the optimisation rests on: the progressive ranking picks the
-    /// candidate the full-cap ranking picks, for every combination of counts
-    /// (below, at and above every cap boundary) and index sizes, two and three
-    /// candidates at a time.
-    #[test]
-    fn progressive_ranking_agrees_with_the_full_probe_ranking() {
-        let counts = [
-            0usize, 1, 2, 15, 16, 17, 31, 32, 33, 100, 5_000, 10_000, 20_000,
-        ];
-        let caps = [10usize, 33, 10_001];
-        let mut cases = 0usize;
-        for &a in &counts {
-            for &b in &counts {
-                for &ca in &caps {
-                    for &cb in &caps {
-                        let pair = [
-                            FakeIndex {
-                                count: a,
-                                full_cap: ca,
-                            },
-                            FakeIndex {
-                                count: b,
-                                full_cap: cb,
-                            },
-                        ];
-                        let (rows, _) = settle(&pair);
-                        assert_eq!(
-                            winner(&rows),
-                            full_probe_winner(&pair),
-                            "counts ({a}, {b}) caps ({ca}, {cb}) rows {rows:?}"
-                        );
-                        cases += 1;
-                        for &c in &counts {
-                            let triple = [
-                                FakeIndex {
-                                    count: a,
-                                    full_cap: ca,
-                                },
-                                FakeIndex {
-                                    count: b,
-                                    full_cap: cb,
-                                },
-                                FakeIndex {
-                                    count: c,
-                                    full_cap: 10_001,
-                                },
-                            ];
-                            let (rows, _) = settle(&triple);
-                            assert_eq!(
-                                winner(&rows),
-                                full_probe_winner(&triple),
-                                "counts ({a}, {b}, {c}) caps ({ca}, {cb}) rows {rows:?}"
-                            );
-                            cases += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert!(cases > 10_000, "the grid actually ran: {cases} cases");
-    }
-
-    #[test]
-    fn no_candidates_settle_to_nothing() {
-        assert!(settle(&[]).0.is_empty());
+    fn membership_shape_gate_accepts_matching_alias_and_rejects_mismatched_alias() {
+        let qualified = Expr::InList {
+            expr: Box::new(Expr::QualifiedField {
+                qualifier: "t0".into(),
+                field: "k".into(),
+            }),
+            list: vec![Expr::Literal(Literal::Int(1))],
+            negated: false,
+        };
+        assert!(!has_indexed_membership_shape_with_alias(&qualified, None));
+        assert!(has_indexed_membership_shape_with_alias(
+            &qualified,
+            Some("t0")
+        ));
+        assert!(!has_indexed_membership_shape_with_alias(
+            &qualified,
+            Some("other")
+        ));
     }
 }

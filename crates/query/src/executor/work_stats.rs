@@ -32,6 +32,23 @@ impl QueryWork {
 
 thread_local! {
     static CURRENT: Cell<Option<QueryWork>> = const { Cell::new(None) };
+    static ESTIMATE_LEAVES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reset the thread-local counter of B-tree leaves visited by bounded
+/// cardinality estimates during lowering. Available only under `testing`.
+pub fn reset_estimate_leaf_visits() {
+    ESTIMATE_LEAVES.with(|c| c.set(0));
+}
+
+/// Number of B-tree leaves visited by bounded cardinality estimates on this
+/// thread since the last [`reset_estimate_leaf_visits`].
+pub fn estimate_leaf_visits() -> u64 {
+    ESTIMATE_LEAVES.with(Cell::get)
+}
+
+pub(super) fn record_estimate_leaves(leaves: usize) {
+    ESTIMATE_LEAVES.with(|c| c.set(c.get().saturating_add(leaves as u64)));
 }
 
 struct CaptureGuard(Option<QueryWork>);

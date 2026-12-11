@@ -1688,6 +1688,52 @@ impl HeapFile {
         Ok(())
     }
 
+    /// Borrow a row's raw bytes for a single read without copying them into a
+    /// temporary `Vec<u8>`. Mirrors [`Self::get`] exactly across `hot_page`,
+    /// `dirty_buffer`, `mmap_ptr`, and CRC-verified disk reads.
+    #[inline]
+    pub fn with_row_bytes_ref<R, F>(&self, rid: RowId, f: F) -> io::Result<Option<R>>
+    where
+        F: FnOnce(&[u8]) -> io::Result<R>,
+    {
+        if let Some(hot) = &self.hot_page {
+            if hot.page_id == rid.page_id {
+                return hot.page.get(rid.slot_index).map(f).transpose();
+            }
+        }
+        if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
+            return page.get(rid.slot_index).map(f).transpose();
+        }
+        if let Some((ptr, len)) = self.mmap_ptr {
+            let offset = rid.page_id as usize * PAGE_SIZE;
+            if offset + PAGE_SIZE <= len {
+                // SAFETY: same mmap read contract as `HeapFile::get`.
+                let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+                if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                    return Ok(None);
+                }
+                return crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
+                    .map(f)
+                    .transpose();
+            }
+        }
+        if rid.page_id >= self.disk.num_pages() {
+            return Ok(None);
+        }
+        let buf = self.disk.read_page(rid.page_id)?;
+        Page::verify_bytes(&buf)?;
+        if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
+            return Ok(None);
+        }
+        match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
+            Some(row) => {
+                validate_row_format(row)?;
+                f(row).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Read row data by RowId.
     ///
     /// Mission F: `#[inline]` so the mmap-fast-path branch can fold into

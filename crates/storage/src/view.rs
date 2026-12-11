@@ -243,7 +243,7 @@ impl ViewRegistry {
     /// Check whether a view needs refresh.
     #[inline]
     pub fn is_dirty(&self, view_name: &str) -> bool {
-        self.views.get(view_name).is_some_and(|d| d.dirty)
+        !self.views.is_empty() && self.views.get(view_name).is_some_and(|d| d.dirty)
     }
 
     /// Mark all views that depend on `table` as dirty, writing the flags

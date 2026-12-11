@@ -1,7 +1,7 @@
 //! Indexed membership must preserve scan answers and row multiplicity.
 use powdb_query::ast::ParamValue;
 use powdb_query::executor::Engine;
-use powdb_query::result::QueryResult;
+use powdb_query::result::{QueryError, QueryResult};
 use powdb_storage::types::Value;
 
 fn fixture(indexed: bool) -> (tempfile::TempDir, Engine) {
@@ -221,29 +221,134 @@ fn membership_projection_respects_small_budget_eligibility() {
 }
 
 #[test]
-fn overflow_membership_keeps_scan_fallback() {
+fn overflow_membership_uses_index_for_both_spilled_and_inline_matches() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::new(dir.path()).unwrap();
     engine
-        .execute_powql("type OverflowMembership { id: int, body: str }")
+        .execute_powql(
+            "type OverflowMembership { required unique id: int, required k: str, required body: str }",
+        )
         .unwrap();
-    for id in 0..40 {
+    // Mix spilled rows (ids 0, 1, 20) and inline rows in the same table, with
+    // non-unique keys sharing buckets so one key matches both spilled and
+    // inline rows, another matches only spilled rows, and another matches only
+    // inline rows.
+    for id in 0..80i64 {
+        let k = format!("k{}", id % 20);
+        let body = if id == 0 || id == 1 || id == 20 || id == 40 {
+            format!("spilled-{id}-{}", "x".repeat(100_000))
+        } else {
+            format!("inline-{id}")
+        };
         engine
             .catalog_mut()
             .get_table_mut("OverflowMembership")
             .unwrap()
-            .insert(&vec![Value::Int(id), Value::Str("x".repeat(12_000))])
+            .insert(&vec![Value::Int(id), Value::Str(k), Value::Str(body)])
             .unwrap();
     }
+    assert!(
+        engine.catalog().table_has_overflow("OverflowMembership"),
+        "fixture must contain overflow rows"
+    );
     engine
-        .execute_powql("alter OverflowMembership add unique .id")
+        .execute_powql("alter OverflowMembership add index .k")
         .unwrap();
-    let query = "OverflowMembership filter .id in (1, 3, 1) { .id }";
-    let plan = engine.execute_powql(&format!("explain {query}")).unwrap();
-    assert!(format!("{plan:?}").contains("SeqScan"));
-    assert_eq!(ids(engine.execute_powql(query).unwrap()), vec![1, 3]);
+
+    // Build an identical unindexed reference engine to verify exact parity.
+    let ref_dir = tempfile::tempdir().unwrap();
+    let mut reference = Engine::new(ref_dir.path()).unwrap();
+    reference
+        .execute_powql(
+            "type OverflowMembership { required id: int, required k: str, required body: str }",
+        )
+        .unwrap();
+    for id in 0..80i64 {
+        let k = format!("k{}", id % 20);
+        let body = if id == 0 || id == 1 || id == 20 || id == 40 {
+            format!("spilled-{id}-{}", "x".repeat(100_000))
+        } else {
+            format!("inline-{id}")
+        };
+        reference
+            .catalog_mut()
+            .get_table_mut("OverflowMembership")
+            .unwrap()
+            .insert(&vec![Value::Int(id), Value::Str(k), Value::Str(body)])
+            .unwrap();
+    }
+
+    // 1. Matching rows are inline while other rows in the table overflow.
+    // 2. Matching rows themselves overflow (projecting non-overflow col, projecting
+    //    overflow col, selecting all cols, and applying a residual predicate).
+    for query in [
+        r#"OverflowMembership filter .k in ("k2", "k3", "k2") order .id { .id }"#,
+        r#"OverflowMembership filter .k in ("k0", "k1", "k0") order .id { .id }"#,
+        r#"OverflowMembership filter .k in ("k0", "k1") order .id { .id, .body }"#,
+        r#"OverflowMembership filter .k in ("k0", "k2") order .id"#,
+        r#"OverflowMembership filter .k in ("k0", "k1", "k2") and .id < 25 order .id { .id, .body }"#,
+        r#"OverflowMembership filter .id in (1, 3, 1) order .id { .id, .body }"#,
+        r#"OverflowMembership filter .id in (2, 4, 2) order .id { .id }"#,
+    ] {
+        let plan = format!(
+            "{:?}",
+            engine.execute_powql(&format!("explain {query}")).unwrap()
+        );
+        assert!(
+            plan.contains("IndexScan") && !plan.contains("SeqScan"),
+            "expected index probe for overflow IN query `{query}`, got: {plan}"
+        );
+        let expected = reference.execute_powql(query).unwrap();
+        let actual_mut = engine.execute_powql(query).unwrap();
+        let actual_ro = engine.execute_powql_readonly(query).unwrap();
+        assert_eq!(
+            format!("{actual_mut:?}"),
+            format!("{expected:?}"),
+            "{query}"
+        );
+        assert_eq!(
+            format!("{actual_ro:?}"),
+            format!("{expected:?}"),
+            "readonly {query}"
+        );
+    }
+
+    // Under a 256 KiB budget, IndexMultiScan is still chosen for the 4-row `"k0"`
+    // probe: projecting only `{ .id }` skips the three 100 KB spilled bodies and
+    // succeeds, while projecting `{ .id, .body }` charges the reassembled overflow
+    // bytes and fails cleanly with MemoryLimitExceeded.
+    engine.set_query_memory_limit(256 * 1024);
+    let plan = format!(
+        "{:?}",
+        engine
+            .execute_powql(r#"explain OverflowMembership filter .k in ("k0") { .id, .body }"#)
+            .unwrap()
+    );
+    assert!(
+        plan.contains("IndexScan") && !plan.contains("SeqScan"),
+        "expected IndexMultiScan under 256 KiB budget, got: {plan}"
+    );
+    let QueryResult::Rows { columns, mut rows } = engine
+        .execute_powql(r#"OverflowMembership filter .k in ("k0") { .id }"#)
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(columns, vec!["id".to_string()]);
+    rows.sort();
     assert_eq!(
-        ids(engine.execute_powql_readonly(query).unwrap()),
-        vec![1, 3]
+        rows,
+        vec![
+            vec![Value::Int(0)],
+            vec![Value::Int(20)],
+            vec![Value::Int(40)],
+            vec![Value::Int(60)],
+        ]
+    );
+    let over_budget =
+        engine.execute_powql(r#"OverflowMembership filter .k in ("k0") { .id, .body }"#);
+    assert!(
+        matches!(over_budget, Err(QueryError::MemoryLimitExceeded { .. })),
+        "materializing 300KB of overflowed bodies under a 256KB budget must fail with MemoryLimitExceeded, got {over_budget:?}"
     );
 }

@@ -27,6 +27,7 @@
 
 use crate::ast::{Assignment, Expr, Literal};
 use crate::plan::PlanNode;
+use powdb_storage::types::TypeId;
 use rustc_hash::FxHashMap;
 
 /// Cached metadata for a single-row, all-literal `PlanNode::Insert { returning: false }`
@@ -41,18 +42,62 @@ pub(crate) struct CachedLiteralInsert {
     pub(crate) resolved: Option<(u64, usize, Vec<usize>, Vec<usize>)>,
 }
 
-/// Outcome of a write-side plan-cache lookup.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum WriteCacheLookup<'a> {
-    Miss,
-    Plan(PlanNode),
-    LiteralInsert(&'a mut CachedLiteralInsert, &'a PlanNode),
+/// Generation-guarded direct execution metadata for single-literal point
+/// lookups (`IndexScan` or plain-field `Project(IndexScan)`).
+///
+/// Checked in O(1) against `Catalog::structure_generation()` before execution;
+/// any DDL or rollback bumps the generation and falls back to full lowering.
+#[derive(Clone)]
+pub(crate) struct PointIndexFast {
+    pub(crate) structure_generation: u64,
+    pub(crate) table_name: String,
+    pub(crate) table_slot: usize,
+    pub(crate) indexed_col_slot: usize,
+    pub(crate) col_type: TypeId,
+    pub(crate) unique: bool,
+    pub(crate) is_int: bool,
+    pub(crate) columns: Vec<String>,
+    /// `None` = full row (`IndexScan`), `Some(indices)` = plain-field `Project(IndexScan)`.
+    pub(crate) proj_indices: Option<Vec<usize>>,
 }
 
-struct PlanCacheEntry {
+struct CacheEntry {
     canonical: Vec<u8>,
     plan: PlanNode,
+    point_fast: Option<PointIndexFast>,
+    checked_generation: u64,
     literal_insert: Option<CachedLiteralInsert>,
+}
+
+/// Result of a zero-clone plan-cache lookup on `&mut PlanCache`.
+pub(crate) enum CacheLookup<'a> {
+    /// Cache hit with generation-valid point-index fast-path metadata.
+    PointFast(&'a PointIndexFast, &'a PlanNode),
+    /// Cache hit on a single-row, all-literal `Insert` whose literal count
+    /// matches the query (only from [`PlanCache::lookup_for_write`]). The
+    /// caller executes it from the literals without cloning the template.
+    LiteralInsert(&'a mut CachedLiteralInsert, &'a PlanNode),
+    /// Cache hit without active fast-path metadata (caller substitutes into a clone).
+    Plan {
+        template: &'a PlanNode,
+        needs_fast_refresh: bool,
+    },
+    /// Miss or canonical-form collision.
+    Miss,
+}
+
+/// Owned result of a plan-cache lookup for `&self` (read-only) callers so the
+/// plan-cache mutex is released before any B-tree or heap work runs.
+pub(crate) enum ReadonlyCacheLookup {
+    PointFast(PointIndexFast),
+    Plan(PlanNode),
+    /// Cached plan is not read-only (caller escalates with `ReadonlyNeedsWrite`).
+    NotReadOnly,
+    /// Cache miss (no stats mutated yet so non-read-only uncached queries do
+    /// not bump miss counts).
+    Miss,
+    /// Hash collision (already counted as collision + miss).
+    Collision,
 }
 
 /// LRU-ish plan cache keyed by canonical query hash.
@@ -63,7 +108,7 @@ struct PlanCacheEntry {
 pub struct PlanCache {
     /// Keyed by canonical hash; each entry keeps the canonical byte stream
     /// its hash covers, re-compared on every hit (see `hash_collisions`).
-    cache: FxHashMap<u64, PlanCacheEntry>,
+    cache: FxHashMap<u64, CacheEntry>,
     capacity: usize,
     pub hits: u64,
     pub misses: u64,
@@ -108,6 +153,18 @@ impl PlanCache {
         canonical: Vec<u8>,
         plan: PlanNode,
         source_literal_count: usize,
+    ) {
+        self.insert_with_fast(hash, canonical, plan, source_literal_count, None, 0);
+    }
+
+    pub(crate) fn insert_with_fast(
+        &mut self,
+        hash: u64,
+        canonical: Vec<u8>,
+        plan: PlanNode,
+        source_literal_count: usize,
+        point_fast: Option<PointIndexFast>,
+        checked_generation: u64,
     ) {
         // GROUP BY planning lifts aggregate arguments out of their source
         // projection positions, and the parser accepts HAVING both before and
@@ -165,12 +222,160 @@ impl PlanCache {
         };
         self.cache.insert(
             hash,
-            PlanCacheEntry {
+            CacheEntry {
                 canonical,
                 plan,
+                point_fast,
+                checked_generation,
                 literal_insert,
             },
         );
+    }
+
+    /// Borrow a cached entry on `&mut PlanCache` without cloning the template
+    /// when a generation-valid [`PointIndexFast`] is available.
+    #[inline]
+    pub(crate) fn lookup_ref(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        structure_generation: u64,
+    ) -> CacheLookup<'_> {
+        self.lookup_entry(hash, canonical, structure_generation, None)
+    }
+
+    /// [`Self::lookup_ref`] for the write-capable PowQL path: additionally
+    /// returns [`CacheLookup::LiteralInsert`] for a single-row literal
+    /// `Insert` whose field count matches `literal_count`, so repeated inserts
+    /// skip cloning `PlanNode::Insert` and re-resolving table/column slots.
+    #[inline]
+    pub(crate) fn lookup_for_write(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        structure_generation: u64,
+        literal_count: usize,
+    ) -> CacheLookup<'_> {
+        self.lookup_entry(hash, canonical, structure_generation, Some(literal_count))
+    }
+
+    fn lookup_entry(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        structure_generation: u64,
+        literal_insert_count: Option<usize>,
+    ) -> CacheLookup<'_> {
+        match self.cache.get_mut(&hash) {
+            Some(entry) if entry.canonical.as_slice() != canonical => {
+                self.hash_collisions += 1;
+                self.misses += 1;
+                CacheLookup::Miss
+            }
+            Some(entry) => {
+                self.hits += 1;
+                let point_fast_valid = entry
+                    .point_fast
+                    .as_ref()
+                    .is_some_and(|fast| fast.structure_generation == structure_generation);
+                if point_fast_valid {
+                    let entry: &CacheEntry = entry;
+                    let fast = entry.point_fast.as_ref().expect("point_fast checked above");
+                    return CacheLookup::PointFast(fast, &entry.plan);
+                }
+                let literal_insert_valid = literal_insert_count.is_some_and(|n| {
+                    entry
+                        .literal_insert
+                        .as_ref()
+                        .is_some_and(|ins| ins.fields.len() == n)
+                });
+                if literal_insert_valid {
+                    let CacheEntry {
+                        literal_insert,
+                        plan,
+                        ..
+                    } = entry;
+                    let ins = literal_insert
+                        .as_mut()
+                        .expect("literal_insert checked above");
+                    return CacheLookup::LiteralInsert(ins, plan);
+                }
+                CacheLookup::Plan {
+                    template: &entry.plan,
+                    needs_fast_refresh: entry.checked_generation != structure_generation,
+                }
+            }
+            None => {
+                self.misses += 1;
+                CacheLookup::Miss
+            }
+        }
+    }
+
+    /// Refresh the cached [`PointIndexFast`] metadata after DDL bumped
+    /// `structure_generation`.
+    pub(crate) fn update_point_fast(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        point_fast: Option<PointIndexFast>,
+        checked_generation: u64,
+    ) {
+        if let Some(entry) = self.cache.get_mut(&hash) {
+            if entry.canonical.as_slice() == canonical {
+                entry.point_fast = point_fast;
+                entry.checked_generation = checked_generation;
+            }
+        }
+    }
+
+    /// Look up a cached plan for `&self` (read-only) execution, checking
+    /// `is_read_only(&entry.plan)` while holding the cache lock and returning
+    /// owned data so the lock drops before any B-tree or heap I/O.
+    pub(crate) fn lookup_readonly(
+        &mut self,
+        hash: u64,
+        canonical: &[u8],
+        literals_fn: impl FnOnce() -> Vec<Literal>,
+        structure_generation: u64,
+        is_read_only: impl FnOnce(&PlanNode) -> bool,
+    ) -> ReadonlyCacheLookup {
+        match self.cache.get(&hash) {
+            Some(entry) if entry.canonical.as_slice() != canonical => {
+                self.hash_collisions += 1;
+                self.misses += 1;
+                ReadonlyCacheLookup::Collision
+            }
+            Some(entry) => {
+                if !is_read_only(&entry.plan) {
+                    return ReadonlyCacheLookup::NotReadOnly;
+                }
+                self.hits += 1;
+                if let Some(ref fast) = entry.point_fast {
+                    if fast.structure_generation == structure_generation {
+                        return ReadonlyCacheLookup::PointFast(fast.clone());
+                    }
+                }
+                let literals = literals_fn();
+                ReadonlyCacheLookup::Plan(substitute_plan_clone(&entry.plan, &literals))
+            }
+            None => ReadonlyCacheLookup::Miss,
+        }
+    }
+
+    /// Clone and substitute an already-hit cached plan without mutating hit/miss
+    /// counters (used when a read-only `PointIndexFast` declines execution).
+    pub(crate) fn clone_substituted_if_present(
+        &self,
+        hash: u64,
+        canonical: &[u8],
+        literals: &[Literal],
+    ) -> Option<PlanNode> {
+        let entry = self.cache.get(&hash)?;
+        if entry.canonical.as_slice() != canonical {
+            return None;
+        }
+        Some(substitute_plan_clone(&entry.plan, literals))
     }
 
     /// Look up a plan by canonical hash and return a clone with the new
@@ -205,61 +410,11 @@ impl PlanCache {
             }
             Some(entry) => {
                 self.hits += 1;
-                let mut plan = entry.plan.clone();
-                let mut idx = 0usize;
-                substitute_plan(&mut plan, literals, &mut idx);
-                debug_assert_eq!(
-                    idx,
-                    literals.len(),
-                    "plan substitution consumed {idx} literals but query had {}",
-                    literals.len(),
-                );
-                Some(plan)
+                Some(substitute_plan_clone(&entry.plan, literals))
             }
             None => {
                 self.misses += 1;
                 None
-            }
-        }
-    }
-
-    /// Write-side plan-cache lookup: returns a mutable reference to
-    /// [`CachedLiteralInsert`] on single-row literal `Insert` hits (avoiding
-    /// `PlanNode::Insert` cloning and literal re-cloning), or falls back to
-    /// [`Self::get_with_substitution`] semantics for every other plan shape.
-    pub(crate) fn lookup_for_write(
-        &mut self,
-        hash: u64,
-        canonical: &[u8],
-        literals: &[Literal],
-    ) -> WriteCacheLookup<'_> {
-        match self.cache.get_mut(&hash) {
-            Some(entry) if entry.canonical.as_slice() != canonical => {
-                self.hash_collisions += 1;
-                self.misses += 1;
-                WriteCacheLookup::Miss
-            }
-            Some(entry) => {
-                self.hits += 1;
-                if let Some(ref mut ins) = entry.literal_insert {
-                    if ins.fields.len() == literals.len() {
-                        return WriteCacheLookup::LiteralInsert(ins, &entry.plan);
-                    }
-                }
-                let mut plan = entry.plan.clone();
-                let mut idx = 0usize;
-                substitute_plan(&mut plan, literals, &mut idx);
-                debug_assert_eq!(
-                    idx,
-                    literals.len(),
-                    "plan substitution consumed {idx} literals but query had {}",
-                    literals.len(),
-                );
-                WriteCacheLookup::Plan(plan)
-            }
-            None => {
-                self.misses += 1;
-                WriteCacheLookup::Miss
             }
         }
     }
@@ -275,6 +430,21 @@ impl PlanCache {
     pub fn clear(&mut self) {
         self.cache.clear();
     }
+}
+
+/// Clone `template` and substitute `literals` into every `Expr::Literal` slot
+/// in source order.
+pub(crate) fn substitute_plan_clone(template: &PlanNode, literals: &[Literal]) -> PlanNode {
+    let mut plan = template.clone();
+    let mut idx = 0usize;
+    substitute_plan(&mut plan, literals, &mut idx);
+    debug_assert_eq!(
+        idx,
+        literals.len(),
+        "plan substitution consumed {idx} literals but query had {}",
+        literals.len(),
+    );
+    plan
 }
 
 /// True when a nested projection anywhere in the plan wrote `offset` before
@@ -305,6 +475,7 @@ pub(crate) fn nested_projection_defeats_cache(plan: &PlanNode) -> bool {
                     })
             }
             PlanNode::Filter { input, .. }
+            | PlanNode::Alias { input, .. }
             | PlanNode::Project { input, .. }
             | PlanNode::Sort { input, .. }
             | PlanNode::Limit { input, .. }
@@ -396,6 +567,7 @@ fn scan_literal_clauses(plan: &PlanNode, projection: &mut bool, sort: &mut bool)
             scan_literal_clauses(input, projection, sort);
         }
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Aggregate { input, .. }
         | PlanNode::Distinct { input }
         | PlanNode::GroupBy { input, .. }
@@ -424,6 +596,7 @@ fn contains_grouped_having(plan: &PlanNode) -> bool {
             having: Some(_), ..
         } => true,
         PlanNode::Filter { input, .. }
+        | PlanNode::Alias { input, .. }
         | PlanNode::Project { input, .. }
         | PlanNode::Sort { input, .. }
         | PlanNode::Limit { input, .. }
@@ -442,6 +615,7 @@ fn contains_grouped_having(plan: &PlanNode) -> bool {
         PlanNode::SeqScan { .. }
         | PlanNode::AliasScan { .. }
         | PlanNode::IndexScan { .. }
+        | PlanNode::IndexMultiScan { .. }
         | PlanNode::RangeScan { .. }
         | PlanNode::ExprIndexScan { .. }
         | PlanNode::ExprRangeScan { .. }
@@ -487,8 +661,14 @@ pub(crate) fn substitute_plan(plan: &mut PlanNode, literals: &[Literal], idx: &m
     match plan {
         PlanNode::SeqScan { .. } => {}
         PlanNode::AliasScan { .. } => {}
+        PlanNode::Alias { input, .. } => substitute_plan(input, literals, idx),
         PlanNode::IndexScan { key, .. } => {
             substitute_expr(key, literals, idx);
+        }
+        PlanNode::IndexMultiScan { keys, .. } => {
+            for key in keys {
+                substitute_expr(key, literals, idx);
+            }
         }
         PlanNode::RangeScan { start, end, .. } => {
             if let Some((expr, _)) = start {
@@ -812,7 +992,13 @@ fn count_plan(plan: &PlanNode, n: &mut usize) {
     match plan {
         PlanNode::SeqScan { .. } => {}
         PlanNode::AliasScan { .. } => {}
+        PlanNode::Alias { input, .. } => count_plan(input, n),
         PlanNode::IndexScan { key, .. } => count_expr(key, n),
+        PlanNode::IndexMultiScan { keys, .. } => {
+            for key in keys {
+                count_expr(key, n);
+            }
+        }
         PlanNode::RangeScan { start, end, .. } => {
             if let Some((expr, _)) = start {
                 count_expr(expr, n);
@@ -1707,7 +1893,13 @@ mod tests {
         match plan {
             PlanNode::SeqScan { .. } => {}
             PlanNode::AliasScan { .. } => {}
+            PlanNode::Alias { input, .. } => collect_literals_for_test(input, out),
             PlanNode::IndexScan { key, .. } => collect_expr_literals(key, out),
+            PlanNode::IndexMultiScan { keys, .. } => {
+                for key in keys {
+                    collect_expr_literals(key, out);
+                }
+            }
             PlanNode::RangeScan { start, end, .. } => {
                 if let Some((expr, _)) = start {
                     collect_expr_literals(expr, out);
