@@ -396,3 +396,123 @@ async fn sigkill_under_concurrent_write_batching_preserves_every_ack() {
         recovered.len()
     );
 }
+
+/// Inline point-DML execution (direct and batched via `SyncSettler`) and its
+/// blocking-pool fallbacks (materialized views, near-checkpoint WAL threshold)
+/// must preserve exact row state and crash-recovery durability across reopen.
+#[tokio::test]
+async fn inline_point_dml_and_fallback_preserve_state_and_durability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(RwLock::new(
+        powdb_query::executor::Engine::new(tmp.path()).unwrap(),
+    ));
+    let (addr, _handle) = InprocServer::default().start(Arc::clone(&engine)).await;
+    let addr_str = addr.to_string();
+
+    let mut setup = connect_client(&addr_str).await;
+    setup
+        .write_all(&encode_query(
+            "type Item { required unique id: int, score: int }",
+        ))
+        .await
+        .unwrap();
+    assert_ack(&read_response(&mut setup).await);
+
+    // Direct inline insert, point update, and point delete (lone connection).
+    setup
+        .write_all(&encode_query("insert Item { id := 1, score := 10 }"))
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut setup).await[0], MSG_RESULT_OK);
+    setup
+        .write_all(&encode_query("Item filter .id = 1 update { score := 25 }"))
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut setup).await[0], MSG_RESULT_OK);
+    setup
+        .write_all(&encode_query("Item filter .id = 1 delete"))
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut setup).await[0], MSG_RESULT_OK);
+
+    // Concurrent mixed point inserts and unique-key updates across 8 clients
+    // (exercises both direct inline and batched inline + `SyncSettler` paths).
+    let mut tasks = Vec::new();
+    for c in 0..8i64 {
+        let addr_c = addr_str.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut s = connect_client(&addr_c).await;
+            for i in 0..10i64 {
+                let id = 100 + c * 100 + i;
+                s.write_all(&encode_query(&format!(
+                    "insert Item {{ id := {id}, score := {i} }}"
+                )))
+                .await
+                .unwrap();
+                assert_eq!(read_response(&mut s).await[0], MSG_RESULT_OK);
+                s.write_all(&encode_query(&format!(
+                    "Item filter .id = {id} update {{ score := {} }}",
+                    i + 1000
+                )))
+                .await
+                .unwrap();
+                assert_eq!(read_response(&mut s).await[0], MSG_RESULT_OK);
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    // Add a materialized view so `can_inline_point_dml` returns false and
+    // forces the blocking-pool fallback; verify writes and view refresh work.
+    setup
+        .write_all(&encode_query(
+            "materialize HighItems as Item filter .score >= 1005",
+        ))
+        .await
+        .unwrap();
+    assert_ack(&read_response(&mut setup).await);
+    setup
+        .write_all(&encode_query("insert Item { id := 9999, score := 2000 }"))
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut setup).await[0], MSG_RESULT_OK);
+
+    // Force the near-checkpoint fallback as well.
+    engine
+        .write()
+        .unwrap()
+        .catalog_mut()
+        .set_wal_checkpoint_bytes(1);
+    setup
+        .write_all(&encode_query(
+            "Item filter .id = 9999 update { score := 2001 }",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut setup).await[0], MSG_RESULT_OK);
+
+    setup.write_all(&encode_query("count(Item)")).await.unwrap();
+    match read_response_message(&mut setup).await {
+        Message::ResultScalar { value } => assert_eq!(value, "81"),
+        other => panic!("expected 81 rows, got {other:?}"),
+    }
+    setup
+        .write_all(&encode_query("Item filter .id = 9999 { .score }"))
+        .await
+        .unwrap();
+    match read_response_message(&mut setup).await {
+        Message::ResultRows { rows, .. } => assert_eq!(rows, vec![vec!["2001".to_string()]]),
+        other => panic!("expected updated row 9999, got {other:?}"),
+    }
+    drop(setup);
+
+    // Reopen from disk without a clean Engine drop to confirm WAL durability.
+    let mut reopened = powdb_query::executor::Engine::new(tmp.path()).unwrap();
+    let count = reopened.execute_powql("count(Item)").unwrap();
+    assert!(matches!(
+        count,
+        powdb_query::result::QueryResult::Scalar(powdb_storage::types::Value::Int(81))
+    ));
+}

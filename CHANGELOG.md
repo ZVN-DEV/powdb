@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Single-row literal `insert` statements now resolve directly through the plan cache on repeated shapes.
 - Improved concurrent TCP server throughput and mixed read/write latency:
   - Fixed `INFO`-level query logging bypassing the plan cache, eliminated double parsing on the server query path, enabled `TCP_NODELAY`, and added zero-copy frame decoding and single-buffer wire encoding (`Message::encode_into`).
-  - Added `WriteBatcher` group commit for contended autocommit DML statements, coalescing concurrent writes under one write lock and performing the shared `fdatasync` after releasing the engine lock and transaction gate so readers proceed without waiting on disk flush.
-  - Added an inline unique-index point-lookup path and lazy socket timeouts so uncontended server reads avoid `spawn_blocking` and timer-wheel allocations.
+  - Added `WriteBatcher` group commit for autocommit DML statements, executing bounded point DML inline when unblocked and offloading shared `fdatasync` settlement to a dedicated WAL sync thread after releasing the engine lock and transaction gate so readers proceed without waiting on disk flush.
+  - Added an inline unique-index point-lookup path, lazy socket timeouts, and tighter Tokio global-queue polling so uncontended server reads avoid `spawn_blocking` and timer-wheel allocations without starving cross-thread writer wakeups.
 
 ## [0.30.0] - 2026-12-11
 

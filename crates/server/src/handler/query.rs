@@ -1226,6 +1226,30 @@ where
                 .tx_gate
                 .try_acquire_many_owned(ctx.tx_gate.permit_count())
             {
+                let mut stream = ctx.stream;
+                let (stmt, permit) = if !defer_single_ticket {
+                    match ctx
+                        .tx_gate
+                        .write_batcher
+                        .try_execute_direct_inline(
+                            &ctx.engine,
+                            stmt,
+                            permit,
+                            ctx.result_mode,
+                            ctx.query_timeout,
+                            query_deadline,
+                            ctx.metrics,
+                            start,
+                            stream.reborrow(),
+                        )
+                        .await
+                    {
+                        Ok(done) => return done,
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    (stmt, permit)
+                };
                 let (resp, ticket, termination, _) = run_blocking_query_releasing(
                     BlockingQuery {
                         engine: ctx.engine,
@@ -1234,7 +1258,7 @@ where
                         query_timeout: ctx.query_timeout,
                         query_deadline,
                         metrics: ctx.metrics,
-                        stream: ctx.stream,
+                        stream,
                     },
                     Some(permit),
                     !defer_single_ticket,
@@ -1534,6 +1558,30 @@ where
                 .tx_gate
                 .try_acquire_many_owned(ctx.tx_gate.permit_count())
             {
+                let mut stream = ctx.stream;
+                let (stmt, permit) = if !defer_single_ticket {
+                    match ctx
+                        .tx_gate
+                        .write_batcher
+                        .try_execute_direct_inline(
+                            &ctx.engine,
+                            stmt,
+                            permit,
+                            ctx.result_mode,
+                            ctx.query_timeout,
+                            query_deadline,
+                            ctx.metrics,
+                            start,
+                            stream.reborrow(),
+                        )
+                        .await
+                    {
+                        Ok(done) => return done,
+                        Err(fallback) => fallback,
+                    }
+                } else {
+                    (stmt, permit)
+                };
                 let (resp, ticket, termination, _) = run_blocking_query_releasing(
                     BlockingQuery {
                         engine: ctx.engine,
@@ -1542,7 +1590,7 @@ where
                         query_timeout: ctx.query_timeout,
                         query_deadline,
                         metrics: ctx.metrics,
-                        stream: ctx.stream,
+                        stream,
                     },
                     Some(permit),
                     !defer_single_ticket,

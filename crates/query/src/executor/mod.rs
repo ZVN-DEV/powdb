@@ -3366,6 +3366,15 @@ impl Engine {
         &self.catalog
     }
 
+    /// True when short single-row DML statements can execute inline without
+    /// triggering an automatic WAL checkpoint, dirty-page flush, or
+    /// materialized-view dirty-marker disk write.
+    pub fn can_inline_point_dml(&self) -> bool {
+        !self.catalog.has_active_transaction()
+            && !self.catalog.is_near_checkpoint(1 << 20)
+            && self.view_registry.list_views().is_empty()
+    }
+
     pub fn catalog_mut(&mut self) -> &mut Catalog {
         &mut self.catalog
     }

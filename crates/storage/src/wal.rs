@@ -992,6 +992,11 @@ impl Wal {
         Ok(self.synced_len)
     }
 
+    /// Last observed durable WAL length in bytes without flushing or `fstat`.
+    pub fn known_synced_len(&self) -> u64 {
+        self.synced_len
+    }
+
     /// Discard buffered (not-yet-flushed) WAL bytes and truncate the durable
     /// log back to `len`. This is intentionally not implemented by dropping
     /// the existing BufWriter: BufWriter's Drop attempts to flush buffered

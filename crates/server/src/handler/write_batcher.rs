@@ -23,11 +23,12 @@
 //! the queue when `TxGate` is immediately free and pay zero batching delay.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use powdb_query::ast::Statement;
+use powdb_query::ast::{BinOp, Expr, Statement};
 use powdb_query::cancel::{CancelReason, ExecCancel};
 use powdb_query::executor::{Engine, WalDurabilityTicket};
 use powdb_query::result::{QueryError, QueryResult};
@@ -49,6 +50,17 @@ use super::wire::{
 /// flood of writes cannot starve waiting reader waves.
 const MAX_WRITE_BATCH: usize = 64;
 
+/// Maximum number of point-DML statements executed inline on the async worker
+/// before falling back to the blocking pool.
+const MAX_INLINE_WRITE_BATCH: usize = 32;
+
+/// Maximum number of executed write waves staged behind an in-flight
+/// `fdatasync` on [`SyncSettler`]. Allowing up to 4 staged inline waves lets
+/// writers arriving during one `fdatasync` execute without stalling and ride
+/// the very next `fdatasync` together, while bounding reader interruptions
+/// during disk stalls.
+const MAX_STAGED_SYNC_BATCHES: usize = 4;
+
 const STATE_QUEUED: u8 = 0;
 const STATE_CLAIMED: u8 = 1;
 const STATE_ABANDONED: u8 = 2;
@@ -63,6 +75,132 @@ pub(super) fn is_batchable_dml(stmt: &Statement) -> bool {
             | Statement::DeleteQuery(_)
             | Statement::Upsert(_)
     )
+}
+
+fn is_simple_inline_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Field(_) => true,
+        Expr::UnaryOp(_, inner) => is_simple_inline_expr(inner),
+        Expr::BinaryOp(lhs, _, rhs) => is_simple_inline_expr(lhs) && is_simple_inline_expr(rhs),
+        _ => false,
+    }
+}
+
+fn unique_eq_filter_column(filter: Option<&Expr>) -> Option<&str> {
+    let Expr::BinaryOp(lhs, BinOp::Eq, rhs) = filter? else {
+        return None;
+    };
+    match (lhs.as_ref(), rhs.as_ref()) {
+        (Expr::Field(col), Expr::Literal(_)) | (Expr::Literal(_), Expr::Field(col)) => {
+            Some(col.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// True when `stmt` is a bounded single-row DML operation that can safely run
+/// inline on a Tokio worker under `run_with_deferred_durability` (no full scan,
+/// no overflow I/O, no `fdatasync`).
+fn is_inline_point_dml(stmt: &Statement, eng: &Engine) -> bool {
+    match stmt {
+        Statement::Insert(ins) => {
+            !ins.returning
+                && ins.rows.len() == 1
+                && !eng.catalog().table_has_overflow(&ins.target)
+                && ins.rows[0]
+                    .iter()
+                    .all(|a| matches!(a.value, Expr::Literal(_)))
+        }
+        Statement::UpdateQuery(u) => {
+            !u.returning
+                && u.alias.is_none()
+                && !eng.catalog().table_has_overflow(&u.source)
+                && u.assignments
+                    .iter()
+                    .all(|a| is_simple_inline_expr(&a.value))
+                && unique_eq_filter_column(u.filter.as_ref())
+                    .is_some_and(|col| eng.catalog().is_index_unique(&u.source, col) == Some(true))
+        }
+        Statement::DeleteQuery(d) => {
+            !d.returning
+                && d.alias.is_none()
+                && !eng.catalog().table_has_overflow(&d.source)
+                && unique_eq_filter_column(d.filter.as_ref())
+                    .is_some_and(|col| eng.catalog().is_index_unique(&d.source, col) == Some(true))
+        }
+        _ => false,
+    }
+}
+
+type WriteOutcomes = Vec<(
+    oneshot::Sender<BatchWriteOutcome>,
+    Result<QueryResult, QueryError>,
+)>;
+
+struct SyncBatch {
+    outcomes: WriteOutcomes,
+    ticket: Option<WalDurabilityTicket>,
+}
+
+struct SyncSettler {
+    tx: Option<mpsc::Sender<SyncBatch>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn settle_sync_batch_list(pending: &mut Vec<SyncBatch>) {
+    // Settle tickets in reverse order: WAL generations on the same engine are
+    // cumulative, so the newest ticket performs ONE covering `fdatasync` and
+    // earlier tickets on the same WAL return immediately via the lock-free
+    // `synced_gen >= gen` fast path. Distinct engines (if any) each settle
+    // their own newest ticket safely.
+    let mut failed = vec![false; pending.len()];
+    for idx in (0..pending.len()).rev() {
+        if let Some(ticket) = pending[idx].ticket.take() {
+            if ticket.wait().is_err() {
+                failed[idx] = true;
+            }
+        }
+    }
+    for (idx, batch) in pending.drain(..).enumerate() {
+        let sync_failed = failed[idx];
+        for (reply_tx, res) in batch.outcomes {
+            let final_res = if sync_failed && res.is_ok() {
+                Err(QueryError::CommitOutcomeUnknown)
+            } else {
+                res
+            };
+            let _ = reply_tx.send(BatchWriteOutcome::Settled(final_res));
+        }
+    }
+}
+
+fn spawn_sync_settler(
+    staged: Arc<AtomicUsize>,
+    slot_free: Arc<Notify>,
+) -> std::io::Result<SyncSettler> {
+    let (tx, rx) = mpsc::channel::<SyncBatch>();
+    let handle = std::thread::Builder::new()
+        .name("powdb-wal-sync".into())
+        .spawn(move || {
+            let mut pending: Vec<SyncBatch> = Vec::with_capacity(MAX_STAGED_SYNC_BATCHES);
+            while let Ok(first) = rx.recv() {
+                pending.clear();
+                pending.push(first);
+                while let Ok(more) = rx.try_recv() {
+                    pending.push(more);
+                }
+                // Release staging slots BEFORE running `fdatasync` so the next
+                // write wave can execute inline in parallel with this disk sync.
+                staged.fetch_sub(pending.len(), Ordering::AcqRel);
+                slot_free.notify_one();
+
+                settle_sync_batch_list(&mut pending);
+            }
+        })?;
+    Ok(SyncSettler {
+        tx: Some(tx),
+        handle: Some(handle),
+    })
 }
 
 struct WriteJob {
@@ -93,6 +231,22 @@ pub(super) struct WriteBatcher {
     state: Mutex<BatcherState>,
     active: AtomicBool,
     abandon_notify: Notify,
+    sync_settler: Mutex<Option<SyncSettler>>,
+    staged_sync_batches: Arc<AtomicUsize>,
+    sync_slot_free: Arc<Notify>,
+}
+
+impl Drop for WriteBatcher {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.sync_settler.lock() {
+            if let Some(mut settler) = slot.take() {
+                drop(settler.tx.take());
+                if let Some(handle) = settler.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
 }
 
 impl WriteBatcher {
@@ -104,7 +258,210 @@ impl WriteBatcher {
             }),
             active: AtomicBool::new(false),
             abandon_notify: Notify::new(),
+            sync_settler: Mutex::new(None),
+            staged_sync_batches: Arc::new(AtomicUsize::new(0)),
+            sync_slot_free: Arc::new(Notify::new()),
         }
+    }
+
+    fn submit_sync_batch(&self, outcomes: WriteOutcomes, ticket: Option<WalDurabilityTicket>) {
+        if ticket.is_none() {
+            for (reply_tx, res) in outcomes {
+                let _ = reply_tx.send(BatchWriteOutcome::Settled(res));
+            }
+            return;
+        }
+        let batch = SyncBatch { outcomes, ticket };
+        let tx = {
+            let mut slot = self.sync_settler.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                match spawn_sync_settler(
+                    Arc::clone(&self.staged_sync_batches),
+                    Arc::clone(&self.sync_slot_free),
+                ) {
+                    Ok(settler) => *slot = Some(settler),
+                    Err(_) => {
+                        drop(slot);
+                        tokio::task::spawn_blocking(move || {
+                            let mut one = vec![batch];
+                            settle_sync_batch_list(&mut one);
+                        });
+                        return;
+                    }
+                }
+            }
+            slot.as_ref().and_then(|s| s.tx.clone())
+        };
+        if let Some(tx) = tx {
+            self.staged_sync_batches.fetch_add(1, Ordering::AcqRel);
+            if let Err(mpsc::SendError(returned)) = tx.send(batch) {
+                self.staged_sync_batches.fetch_sub(1, Ordering::AcqRel);
+                self.sync_slot_free.notify_one();
+                tokio::task::spawn_blocking(move || {
+                    let mut one = vec![returned];
+                    settle_sync_batch_list(&mut one);
+                });
+            }
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let mut one = vec![batch];
+                settle_sync_batch_list(&mut one);
+            });
+        }
+    }
+
+    /// Execute an uncontended non-pipelined point DML inline on the Tokio
+    /// worker when `engine.try_write()` succeeds and offload its covering
+    /// `fdatasync` to the shared [`SyncSettler`] thread.
+    ///
+    /// Returns `Err((stmt, permit))` if the statement or engine state requires
+    /// the blocking pool fallback.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub(super) async fn try_execute_direct_inline<R>(
+        &self,
+        engine: &Arc<RwLock<Engine>>,
+        stmt: Statement,
+        permit: OwnedSemaphorePermit,
+        result_mode: WireResultMode,
+        query_timeout: Duration,
+        query_deadline: Instant,
+        metrics: &Arc<Metrics>,
+        start: Instant,
+        stream: FrameStream<'_, R>,
+    ) -> Result<
+        (
+            Message,
+            Option<PendingDurability>,
+            Option<ConnectionTermination>,
+        ),
+        (Statement, OwnedSemaphorePermit),
+    >
+    where
+        R: AsyncRead + Unpin,
+    {
+        let timeout_ms = query_timeout.as_millis().min(u128::from(u64::MAX)) as u64;
+        if Instant::now() >= query_deadline {
+            drop(permit);
+            metrics.record_query(start.elapsed(), QueryOutcome::Timeout);
+            return Ok((
+                query_error_response(&QueryError::Timeout { timeout_ms }),
+                None,
+                None,
+            ));
+        }
+
+        let _in_flight = metrics.in_flight_guard();
+        let cancel = Arc::new(ExecCancel::with_deadline(query_deadline, timeout_ms));
+        let (res, ticket) = {
+            let mut eng = match engine.try_write() {
+                Ok(eng) => eng,
+                Err(std::sync::TryLockError::WouldBlock) => return Err((stmt, permit)),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    drop(permit);
+                    metrics.record_query(start.elapsed(), QueryOutcome::Error);
+                    return Ok((
+                        query_error_response(&QueryError::EnginePoisoned),
+                        None,
+                        None,
+                    ));
+                }
+            };
+
+            if !eng.can_inline_point_dml() || !is_inline_point_dml(&stmt, &eng) {
+                drop(eng);
+                return Err((stmt, permit));
+            }
+
+            eng.run_with_deferred_durability(|eng| {
+                let _cancel_guard = powdb_query::cancel::install(Arc::clone(&cancel));
+                eng.execute_statement(stmt)
+            })
+        };
+        drop(permit);
+
+        let (res, exceeded_timeout, termination) = match ticket {
+            None => (res, false, None),
+            Some(ticket) => {
+                let (reply_tx, mut reply_rx) = oneshot::channel();
+                self.submit_sync_batch(vec![(reply_tx, res)], Some(ticket));
+
+                let deadline_sleep =
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline));
+                tokio::pin!(deadline_sleep);
+                let mut exceeded_timeout = false;
+                let mut termination = None;
+                let mut read_ahead_over_budget = false;
+
+                let outcome = loop {
+                    tokio::select! {
+                        biased;
+                        r = &mut reply_rx => break r,
+                        _ = &mut deadline_sleep => {
+                            exceeded_timeout = true;
+                            cancel.cancel(CancelReason::Timeout);
+                            break reply_rx.await;
+                        }
+                        read = read_message_cancel_safe(
+                            stream.reader,
+                            stream.buffered,
+                            stream.pending.remaining_bytes(),
+                        ), if stream.pending.has_room() && !read_ahead_over_budget => {
+                            match read {
+                                Ok(Some(DecodedWireMessage { message: Message::Disconnect, .. }))
+                                | Ok(None) => {
+                                    termination = Some(ConnectionTermination::Closed);
+                                    cancel.cancel(CancelReason::Disconnect);
+                                    break reply_rx.await;
+                                }
+                                Ok(Some(frame)) => {
+                                    stream.pending.push_back(frame);
+                                }
+                                Err(FrameReadError::OverBudget { .. }) => {
+                                    read_ahead_over_budget = true;
+                                }
+                                Err(_) => {
+                                    termination = Some(ConnectionTermination::ReadError);
+                                    cancel.cancel(CancelReason::Disconnect);
+                                    break reply_rx.await;
+                                }
+                            }
+                        }
+                    }
+                };
+                let settled = match outcome {
+                    Ok(BatchWriteOutcome::Settled(r)) => r,
+                    Ok(BatchWriteOutcome::Deferred(r, _)) => r,
+                    Err(_) => Err(QueryError::Execution("query execution error".to_string())),
+                };
+                (settled, exceeded_timeout, termination)
+            }
+        };
+
+        let (message, query_outcome) = match res {
+            Ok(qr) => match query_result_to_message(qr, result_mode) {
+                Ok(msg) => (msg, QueryOutcome::Ok),
+                Err(e) => (
+                    error_response(e.to_string(), ErrorClass::LimitExceeded),
+                    QueryOutcome::Error,
+                ),
+            },
+            Err(e) => {
+                let o = if matches!(e, QueryError::MemoryLimitExceeded { .. }) {
+                    QueryOutcome::MemoryLimit
+                } else if matches!(e, QueryError::Timeout { .. }) {
+                    QueryOutcome::Timeout
+                } else {
+                    QueryOutcome::Error
+                };
+                (query_error_response(&e), o)
+            }
+        };
+        if exceeded_timeout {
+            metrics.record_query(start.elapsed(), QueryOutcome::Timeout);
+        } else {
+            metrics.record_query(start.elapsed(), query_outcome);
+        }
+        Ok((message, None, termination))
     }
 
     /// Cheap lock-free check used by the uncontended direct fast path so new
@@ -419,6 +776,40 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             }
         }
 
+        // If the sync settler already has `MAX_STAGED_SYNC_BATCHES` waves
+        // queued behind an in-flight `fdatasync`, wait for a slot BEFORE
+        // acquiring `TxGate` so readers run uninterrupted and arriving writes
+        // coalesce quietly into the next wave.
+        while batcher.staged_sync_batches.load(Ordering::Acquire) >= MAX_STAGED_SYNC_BATCHES {
+            let slot_notified = batcher.sync_slot_free.notified();
+            tokio::pin!(slot_notified);
+            slot_notified.as_mut().enable();
+            if batcher.staged_sync_batches.load(Ordering::Acquire) < MAX_STAGED_SYNC_BATCHES {
+                break;
+            }
+            let abandon_notified = batcher.abandon_notify.notified();
+            tokio::pin!(abandon_notified);
+            abandon_notified.as_mut().enable();
+
+            {
+                let mut guard = batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .queue
+                    .retain(|j| j.state.load(Ordering::Acquire) != STATE_ABANDONED);
+                if guard.queue.is_empty() {
+                    guard.worker_running = false;
+                    batcher.active.store(false, Ordering::Release);
+                    return;
+                }
+            }
+
+            tokio::select! {
+                biased;
+                _ = &mut slot_notified => {}
+                _ = &mut abandon_notified => continue,
+            }
+        }
+
         let permit = {
             let acquire_fut = tx_gate.clone().acquire_many_owned(tx_gate.permit_count());
             tokio::pin!(acquire_fut);
@@ -492,20 +883,65 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             continue;
         }
 
-        // Wait for the batch's execution AND its off-lock `fdatasync` to
-        // finish before acquiring `TxGate` for the next wave. `engine.write()`
-        // and `permit` are dropped BEFORE `fdatasync`, so readers run
-        // completely uninterrupted for the entire disk-sync window while any
-        // new writes coalesce quietly into the next batch instead of pausing
-        // readers repeatedly during a single fsync.
-        let _ = tokio::task::spawn_blocking(move || {
-            execute_write_batch_blocking(batch, permit);
-        })
-        .await;
+        // Fast path: when every statement in the batch is a bounded single-row
+        // point DML and `engine.try_write()` succeeds without blocking, execute
+        // inline on the Tokio worker under `run_with_deferred_durability`, drop
+        // `engine.write()` and `TxGate` immediately, and hand the durability
+        // ticket to the dedicated `SyncSettler` thread. This removes the
+        // `spawn_blocking` wakeup from the critical path while holding `TxGate`
+        // and overlaps the next wave with the disk sync.
+        let defer_single_ticket = batch.len() == 1 && batch[0].defer_single_ticket;
+        if !defer_single_ticket && batch.len() <= MAX_INLINE_WRITE_BATCH {
+            let engine = Arc::clone(&batch[0].engine);
+            match engine.try_write() {
+                Ok(mut eng)
+                    if eng.can_inline_point_dml()
+                        && batch.iter().all(|j| is_inline_point_dml(&j.stmt, &eng)) =>
+                {
+                    let batch_len = batch.len();
+                    let (outcomes, ticket) = eng.run_with_deferred_durability(|eng| {
+                        let mut out = Vec::with_capacity(batch_len);
+                        for job in batch {
+                            let _cancel_guard = powdb_query::cancel::install(job.cancel);
+                            let res = eng.execute_statement(job.stmt);
+                            out.push((job.reply_tx, res));
+                        }
+                        out
+                    });
+                    drop(eng);
+                    drop(permit);
+                    batcher.submit_sync_batch(outcomes, ticket);
+                    continue;
+                }
+                Ok(eng) => drop(eng),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    drop(permit);
+                    for job in batch {
+                        let _ = job
+                            .reply_tx
+                            .send(BatchWriteOutcome::Settled(Err(QueryError::EnginePoisoned)));
+                    }
+                    continue;
+                }
+            };
+        }
+
+        // Fallback path for bulk DML, overflow tables, views, near-checkpoint
+        // batches, pipelined single-ticket deferral, or write-lock contention.
+        let (exec_done_tx, exec_done_rx) = oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            execute_write_batch_blocking(batch, permit, exec_done_tx);
+        });
+        let _ = exec_done_rx.await;
     }
 }
 
-fn execute_write_batch_blocking(batch: Vec<WriteJob>, permit: OwnedSemaphorePermit) {
+fn execute_write_batch_blocking(
+    batch: Vec<WriteJob>,
+    permit: OwnedSemaphorePermit,
+    exec_done_tx: oneshot::Sender<()>,
+) {
     let batch_len = batch.len();
     let defer_single_ticket = batch_len == 1 && batch[0].defer_single_ticket;
     let engine = Arc::clone(&batch[0].engine);
@@ -532,6 +968,7 @@ fn execute_write_batch_blocking(batch: Vec<WriteJob>, permit: OwnedSemaphorePerm
     // Release TxGate immediately now that `engine.write()` is dropped so
     // waiting readers run in parallel with our covering `fdatasync`.
     drop(permit);
+    let _ = exec_done_tx.send(());
 
     if defer_single_ticket {
         if let Some((reply_tx, res)) = outcomes.into_iter().next() {

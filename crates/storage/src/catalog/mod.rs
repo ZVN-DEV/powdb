@@ -1906,6 +1906,28 @@ impl Catalog {
         self.dirty_budget.charged_pages()
     }
 
+    /// True while an explicit transaction is open on this catalog.
+    pub fn has_active_transaction(&self) -> bool {
+        self.active_tx_id.is_some()
+    }
+
+    /// True when the WAL is within `headroom_bytes` of triggering an automatic
+    /// checkpoint or dirty heap pages are within `headroom_bytes` of the
+    /// dirty-page eviction budget.
+    pub fn is_near_checkpoint(&self, headroom_bytes: u64) -> bool {
+        let wal_near = self.wal_checkpoint_bytes > 0
+            && self.wal.known_synced_len().saturating_add(headroom_bytes)
+                >= self.wal_checkpoint_bytes;
+        let dirty_limit = self.dirty_budget.limit_bytes();
+        let dirty_near = dirty_limit > 0
+            && self
+                .dirty_pages_buffered()
+                .saturating_mul(crate::page::PAGE_SIZE)
+                .saturating_add(headroom_bytes as usize)
+                >= dirty_limit;
+        wal_near || dirty_near
+    }
+
     /// Defer Full-mode commit fsyncs (WAL group commit). While enabled, the
     /// commit paths register the WAL generation they need durable instead of
     /// fsyncing inline; the pending claim is retrieved with

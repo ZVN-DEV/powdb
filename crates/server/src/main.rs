@@ -1047,8 +1047,19 @@ fn staging_socket_path(path: &Path) -> PathBuf {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        // Poll the global injection queue frequently so cross-thread wakeups
+        // from the WAL sync settler and blocking pool are not starved behind
+        // busy inline reader connections under mixed load.
+        .global_queue_interval(7)
+        .build()
+        .expect("failed to build tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     // Initialize tracing. RUST_LOG overrides; default is info.
     // ANSI escapes in a log nobody is reading as a terminal are noise: they
     // land in `docker logs`, in journald, and in whatever ships them onward.
