@@ -6,13 +6,13 @@
 # stage below runs emulated for the non-native arch.
 #
 # Pinned by DIGEST as well as tag (multi-arch index digest for
-# rust:1.95-slim-bookworm as of 2026-09-06), so the compiler that builds the
+# rust:1.100-slim-bookworm as of 2026-12-11), so the compiler that builds the
 # shipped binary cannot be swapped under us by a tag repoint, the way the
 # runtime stage below has been since 2026-07-24. The tag is kept alongside the
 # digest for readability and is what msrv-consistency parses. Refresh both
 # together, deliberately:
-#   docker buildx imagetools inspect rust:1.95-slim-bookworm
-FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS builder
+#   docker buildx imagetools inspect rust:1.100-slim-bookworm
+FROM --platform=$BUILDPLATFORM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 WORKDIR /src
 
@@ -114,10 +114,10 @@ RUN . /cross-env \
 
 # ─── Runtime ────────────────────────────────────────────────────────────────
 # Pinned by digest (multi-arch index digest for debian:bookworm-slim as of
-# 2026-07-24) so the runtime layer is reproducible and cannot be swapped under
+# 2026-12-11) so the runtime layer is reproducible and cannot be swapped under
 # us by a tag repoint. Refresh deliberately with:
 #   docker buildx imagetools inspect debian:bookworm-slim
-FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
 # tini reaps zombies and forwards signals so SIGTERM from fly cleanly stops the server
 RUN apt-get update \
@@ -285,7 +285,7 @@ LABEL org.opencontainers.image.title="PowDB" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.created="${CREATED}" \
       org.opencontainers.image.base.name="debian:bookworm-slim" \
-      org.opencontainers.image.base.digest="sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818"
+      org.opencontainers.image.base.digest="sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/local/bin/powdb-healthcheck"]
