@@ -9,6 +9,13 @@ engine versions move together.
 
 ## Unreleased
 
+### Changed
+
+- Built with `@napi-rs/cli` 3.12. Its generated binding exports
+  `__napiBindingTarget` (`'native'` for the prebuilt addon), which
+  `index.d.ts` now declares. The package entry re-exports it by name, so an
+  ESM named import sees the same exports as `require`.
+
 ## 0.29.2 - 2026-11-06
 
 ### Performance
