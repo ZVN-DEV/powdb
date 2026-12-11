@@ -105,7 +105,11 @@ fn passes_residual(
     else {
         return Ok(false);
     };
-    Ok(eval_predicate(residual.predicate, &vals, &residual.col_names))
+    Ok(eval_predicate(
+        residual.predicate,
+        &vals,
+        &residual.col_names,
+    ))
 }
 
 impl Engine {

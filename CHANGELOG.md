@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Generalized ordered index paging (`try_bounded_index_page`) to support
+  descending order, `offset` with whole-leaf skipping, non-unique indexes
+  (with bounded ascending-`RowId` tie breaking), residual filters evaluated
+  from projected filter columns during the index walk, bare `order ... limit`
+  without projection, computed projections, and order-preserving indexed types
+  (`int`, `datetime`, `float`, `bool`, v3 `str`, `uuid`, and unique `bytes`).
+  Index early-stop fires only when the index covers the full `ORDER BY` (single
+  key, exact direction, `NULLS LAST` satisfied) and any residual filter is
+  applied during traversal; multi-key `ORDER BY` does not early-stop on a
+  leading-key index alone.
+- Generalized bounded top-K and late projection (`try_top_k_scan`) to cover
+  bare, plain-projected, and computed-projected `order ... limit [offset]`
+  queries over table scans and filtered scans across single-key fixed
+  (`int`/`datetime`/`float`), multi-key fixed with mixed directions
+  (`int`/`datetime`/`float`/`bool`), inline `str`, and general multi-key or
+  expression sort keys. The scan maintains a bounded max-heap of size
+  `offset + limit` holding only sort keys, scan sequence numbers, and row
+  locators (`RowId`), decodes only predicate and sort-key dependency columns,
+  rejects non-contenders on the leading key before reading secondary keys, and
+  fetches and projects only the final winning `<= limit` rows. Both mutable and
+  concurrent read-only execution paths are covered, preserving `NULLS LAST`,
+  scan-order tie stability, overflow table safety, cooperative cancellation,
+  and query memory budget accounting.
+
+### Added
+
+- `powdb-storage`: `BTree::try_for_each_range_skip`,
+  `BTree::try_for_each_range_rev`, `BTree::try_for_each_composite_range_skip`,
+  and `BTree::try_for_each_composite_range_rev` for forward and reverse
+  range-bounded B+tree traversal with whole-leaf offset skipping.
+
 ## [0.30.0] - 2026-12-11
 
 This minor release makes `like` escapes work, makes overflow integrity checks

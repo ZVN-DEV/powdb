@@ -367,7 +367,8 @@ fn descending_offsets_nonunique_ties_and_types_match_generic_with_bounded_work()
     }
 
     // Verify bounded work on deep offset unique index page.
-    let (res, work) = capture_query_work(|| engine.execute_powql("Item order .id limit 10 offset 600"));
+    let (res, work) =
+        capture_query_work(|| engine.execute_powql("Item order .id limit 10 offset 600"));
     assert_eq!(rows(res.unwrap()).1.len(), 10);
     assert_eq!(work.seq_rows, 0);
     assert_eq!(work.index_entries, 10);
@@ -377,7 +378,10 @@ fn descending_offsets_nonunique_ties_and_types_match_generic_with_bounded_work()
     let (res, work) = capture_query_work(|| engine.execute_powql("Item order .ts desc limit 10"));
     assert_eq!(rows(res.unwrap()).1.len(), 10);
     assert_eq!(work.seq_rows, 0);
-    assert!(work.index_entries <= 12, "expected ~11 entries, got {work:?}");
+    assert!(
+        work.index_entries <= 12,
+        "expected ~11 entries, got {work:?}"
+    );
     assert_eq!(work.heap_fetches, 10);
 
     // Verify leading-key-only multi-key ORDER BY declines index early-stop.

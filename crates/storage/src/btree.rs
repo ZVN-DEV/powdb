@@ -1670,13 +1670,9 @@ impl BTree {
         mut visit: impl FnMut(&[u8], RowId) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
         let (lo, hi) = Self::composite_bounds(start, end);
-        self.try_for_each_range_skip(
-            lo.as_ref(),
-            hi.as_ref(),
-            skip,
-            checkpoint,
-            |key, rid| visit(composite_prefix_bytes(key), rid),
-        )
+        self.try_for_each_range_skip(lo.as_ref(), hi.as_ref(), skip, checkpoint, |key, rid| {
+            visit(composite_prefix_bytes(key), rid)
+        })
     }
 
     /// Visit a non-unique composite index range in descending `(column_value,
@@ -1694,13 +1690,9 @@ impl BTree {
         mut visit: impl FnMut(&[u8], RowId) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
         let (lo, hi) = Self::composite_bounds(start, end);
-        self.try_for_each_range_rev(
-            lo.as_ref(),
-            hi.as_ref(),
-            0,
-            checkpoint,
-            |key, rid| visit(composite_prefix_bytes(key), rid),
-        )
+        self.try_for_each_range_rev(lo.as_ref(), hi.as_ref(), 0, checkpoint, |key, rid| {
+            visit(composite_prefix_bytes(key), rid)
+        })
     }
 
     /// Range scan: returns all (key, rid) pairs where start <= key <= end.
@@ -4473,8 +4465,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                let want_asc_5: Vec<RowId> =
-                    expected_asc.iter().skip(3).take(5).copied().collect();
+                let want_asc_5: Vec<RowId> = expected_asc.iter().skip(3).take(5).copied().collect();
                 assert_eq!(got_asc_5, want_asc_5);
 
                 let mut got_desc_5 = Vec::new();
@@ -4526,10 +4517,8 @@ mod tests {
 
     #[test]
     fn composite_range_skip_and_rev_match_reference_with_ties_and_nuls() {
-        let path = std::env::temp_dir().join(format!(
-            "powdb_btree_comp_range_{}.idx",
-            std::process::id(),
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("powdb_btree_comp_range_{}.idx", std::process::id(),));
         let _ = std::fs::remove_file(&path);
         let mut bt = BTree::create_non_unique(&path).unwrap();
 

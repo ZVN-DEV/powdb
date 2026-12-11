@@ -1312,3 +1312,114 @@ fn top_k_general(
     }
     Ok(heap[offset..end].iter().map(|entry| entry.rid).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmp_raw_lossy_to_valid_matches_from_utf8_lossy_on_edge_bytes() {
+        let valid_samples = [
+            "",
+            "\0",
+            "a",
+            "alpha",
+            "alpha 001",
+            "alpha\0zero",
+            "bravo",
+            "café",
+            "é",
+            "éa",
+            "🦀",
+            "\u{FFFD}",
+        ];
+        let raw_samples: &[&[u8]] = &[
+            b"",
+            b"\0",
+            b"a",
+            b"alpha",
+            b"alpha 000",
+            b"alpha 002",
+            b"alpha\0",
+            b"alpha\0zero",
+            b"bravo",
+            "café".as_bytes(),
+            "é".as_bytes(),
+            &[0xC3],             // truncated lead byte of "é"
+            &[0xC3, 0x20],       // invalid continuation after 0xC3
+            &[0x80],             // stray continuation byte
+            &[0xFF],             // invalid byte
+            b"alpha\xFF",        // ASCII prefix + invalid tail
+            &[0xF0, 0x9F, 0xA6], // truncated 4-byte emoji
+        ];
+        for &raw in raw_samples {
+            let lossy = String::from_utf8_lossy(raw);
+            for &valid in &valid_samples {
+                assert_eq!(
+                    cmp_raw_lossy_to_valid(raw, valid.as_bytes()),
+                    lossy.as_bytes().cmp(valid.as_bytes()),
+                    "mismatch raw={raw:?} vs valid={valid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f64_rank_matches_total_cmp_on_special_values() {
+        let vals = [
+            f64::from_bits(0xFFF8_0000_0000_0001), // -NaN
+            f64::NEG_INFINITY,
+            -1e100,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1), // negative subnormal
+            -0.0,
+            0.0,
+            f64::from_bits(1), // positive subnormal
+            f64::MIN_POSITIVE,
+            1.0,
+            1e100,
+            f64::INFINITY,
+            f64::from_bits(0x7FF8_0000_0000_0001), // +NaN
+        ];
+        for &a in &vals {
+            let ra = f64_bits_to_sortable_u64(a.to_bits());
+            for &b in &vals {
+                let rb = f64_bits_to_sortable_u64(b.to_bits());
+                assert_eq!(ra.cmp(&rb), a.total_cmp(&b), "ASC mismatch {a:?} vs {b:?}");
+                assert_eq!(
+                    (!ra).cmp(&(!rb)),
+                    a.total_cmp(&b).reverse(),
+                    "DESC mismatch {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_max_heap_maintains_top_k_with_stable_ties() {
+        let cmp = |a: &(i32, usize), b: &(i32, usize)| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+        let input = [5, 1, 3, 1, 9, 2, 1, 4, 0, 2, 1, 8, 3];
+        let k = 5;
+        let mut heap: Vec<(i32, usize)> = Vec::new();
+        for (seq, &val) in input.iter().enumerate() {
+            let entry = (val, seq);
+            if heap.len() < k {
+                heap_push(&mut heap, entry, &cmp);
+            } else if cmp(&entry, &heap[0]) == Ordering::Less {
+                heap[0] = entry;
+                sift_down(&mut heap, 0, &cmp);
+            }
+        }
+        heap.sort_by(cmp);
+        let mut expected: Vec<(i32, usize)> = input
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(s, v)| (v, s))
+            .collect();
+        expected.sort_by(cmp);
+        expected.truncate(k);
+        assert_eq!(heap, expected);
+    }
+}
