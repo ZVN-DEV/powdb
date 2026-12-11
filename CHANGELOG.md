@@ -61,6 +61,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted only its sort scratch, so a very small budget can now refuse a query
   it used to serve. At the default 256 MiB budget this only matters when the
   returned rows themselves exceed the budget.
+- Grouped queries (`group`) now count their group state against the query
+  memory budget: the group table, the accumulators and the result rows, each
+  at its real size, charged before it is allocated. Earlier releases counted
+  only the input rows, so they accepted high-cardinality groupings whose real
+  memory went past the limit. At the default 256 MiB budget a grouping with
+  five aggregates over unique integer keys is answered up to about 520,000
+  groups when it streams from a table scan, and up to about 350,000 when its
+  input is an index scan, a join or a subquery filter. A larger grouping is
+  refused before it allocates, and `POWDB_QUERY_MEMORY_LIMIT` raises the
+  limit.
+- When a grouped query hits more than one error, the error it reports may
+  differ from earlier releases. The query still fails.
 
 ### Added
 

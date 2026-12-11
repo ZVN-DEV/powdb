@@ -7,7 +7,6 @@
 
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 
@@ -23,8 +22,9 @@ use crate::executor::compiled::{compile_predicate, CompiledPredicate, FastLayout
 use crate::executor::eval::{contains_subquery, eval_expr, eval_predicate, int_f64_cmp};
 use crate::executor::mem_budget;
 use crate::executor::plan_exec::aggregate::{
-    agg_overflow_error, non_numeric_agg_error, resolve_direct_group_expr, CompensatedSum,
-    GenericAcc,
+    agg_overflow_error, hash_insert_growth_bytes, hash_insert_peak_bytes, non_numeric_agg_error,
+    reserve_group_slots, resolve_direct_group_expr, result_row_bytes, value_heap_bytes,
+    CompensatedSum, GenericAcc,
 };
 use crate::executor::plan_exec::fast_paths::expr_forces_generic_on_overflow;
 use crate::executor::Engine;
@@ -843,18 +843,15 @@ enum TypedAcc {
     Generic(Box<GenericAcc>),
 }
 
-/// Conservative charge per entry in a `FxHashSet<T>` (accounts for 2x load
-/// factor / table doubling + control bytes).
-#[inline]
-const fn hash_set_entry_bytes<T>() -> usize {
-    std::mem::size_of::<T>() * 2 + 16
-}
-
-/// Conservative charge per entry in a `FxHashMap<K, V>` (accounts for 2x load
-/// factor / table doubling + control bytes).
-#[inline]
-const fn hash_map_entry_bytes<K, V>() -> usize {
-    (std::mem::size_of::<K>() + std::mem::size_of::<V>()) * 2 + 16
+/// Heap one group's `TypedAcc`s allocate up front: the boxed accumulator of
+/// each expression aggregate. (Distinct sets and min/max buffers charge their
+/// own growth as values arrive.)
+fn typed_acc_heap_bytes(plans: &[AggPlan]) -> usize {
+    plans
+        .iter()
+        .filter(|plan| matches!(plan, AggPlan::ExprAgg { .. }))
+        .count()
+        .saturating_mul(std::mem::size_of::<GenericAcc>())
 }
 
 /// Update an `ExtBytes` accumulator in place if `candidate` beats the current
@@ -1121,7 +1118,10 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                     }
                 };
                 if !set.contains(&v) {
-                    mem_budget::charge(hash_set_entry_bytes::<i64>(), memory_limit)?;
+                    mem_budget::charge(
+                        hash_insert_peak_bytes::<i64>(set.len(), set.capacity()),
+                        memory_limit,
+                    )?;
                     set.insert(v);
                 }
             }
@@ -1137,7 +1137,10 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                     }
                 };
                 if !set.contains(&bits) {
-                    mem_budget::charge(hash_set_entry_bytes::<u64>(), memory_limit)?;
+                    mem_budget::charge(
+                        hash_insert_peak_bytes::<u64>(set.len(), set.capacity()),
+                        memory_limit,
+                    )?;
                     set.insert(bits);
                 }
             }
@@ -1166,7 +1169,10 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                     }
                 };
                 if !set.contains(&v) {
-                    mem_budget::charge(hash_set_entry_bytes::<[u8; 16]>(), memory_limit)?;
+                    mem_budget::charge(
+                        hash_insert_peak_bytes::<[u8; 16]>(set.len(), set.capacity()),
+                        memory_limit,
+                    )?;
                     set.insert(v);
                 }
             }
@@ -1194,8 +1200,9 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                 if !set.contains(raw.as_ref()) {
                     let norm = normalize_utf8_bytes(&raw);
                     if !set.contains(norm.as_ref()) {
-                        let bytes = hash_set_entry_bytes::<CompactBytes>()
-                            .saturating_add(CompactBytes::estimated_heap_bytes_for(norm.len()));
+                        let bytes =
+                            hash_insert_peak_bytes::<CompactBytes>(set.len(), set.capacity())
+                                .saturating_add(CompactBytes::estimated_heap_bytes_for(norm.len()));
                         mem_budget::charge(bytes, memory_limit)?;
                         set.insert(CompactBytes::from_slice(&norm));
                     }
@@ -1226,7 +1233,7 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                     }
                 };
                 if !set.contains(raw.as_ref()) {
-                    let bytes = hash_set_entry_bytes::<CompactBytes>()
+                    let bytes = hash_insert_peak_bytes::<CompactBytes>(set.len(), set.capacity())
                         .saturating_add(CompactBytes::estimated_heap_bytes_for(raw.len()));
                     mem_budget::charge(bytes, memory_limit)?;
                     set.insert(CompactBytes::from_slice(&raw));
@@ -2478,16 +2485,16 @@ impl Engine {
         let key_null_byte = ctx.layout.null_byte[key_col];
         let key_null_mask = ctx.layout.null_mask[key_col];
         let key_v1_off = ctx.layout.v1_fixed_off[key_col];
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
-        let entry_bytes = hash_map_entry_bytes::<i64, (u32, i64)>().saturating_add(out_row_base);
+        // Per group: its result row and its slot in the first-seen order buffer.
+        let group_bytes = result_row_bytes(1 + ctx.agg_plans.len())
+            .saturating_add(std::mem::size_of::<(Value, i64)>());
 
         scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
             if (body[key_null_byte] & key_null_mask) != 0 {
                 match &mut null_group {
                     Some(entry) => entry.1 += 1,
                     None => {
-                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
                         null_group = Some((next_order, 1));
                         next_order += 1;
                     }
@@ -2495,15 +2502,14 @@ impl Engine {
             } else {
                 let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
                 let key = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
-                match map.entry(key) {
-                    Entry::Occupied(mut occ) => {
-                        occ.get_mut().1 += 1;
-                    }
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
-                        vac.insert((next_order, 1));
-                        next_order += 1;
-                    }
+                if let Some(entry) = map.get_mut(&key) {
+                    entry.1 += 1;
+                } else {
+                    let growth =
+                        hash_insert_growth_bytes::<(i64, (u32, i64))>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    map.insert(key, (next_order, 1));
+                    next_order += 1;
                 }
             }
             Ok(())
@@ -2540,11 +2546,8 @@ impl Engine {
         let key_null_byte = ctx.layout.null_byte[key_col];
         let key_null_mask = ctx.layout.null_mask[key_col];
         let key_v1_off = ctx.layout.v1_fixed_off[key_col];
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let group_bytes = hash_map_entry_bytes::<i64, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<FixedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row and its slot in the ordered key buffer.
+        let group_bytes = result_row_bytes(1 + stride).saturating_add(std::mem::size_of::<Value>());
 
         scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
             let gid = if (body[key_null_byte] & key_null_mask) != 0 {
@@ -2552,6 +2555,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -2562,16 +2566,17 @@ impl Engine {
             } else {
                 let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
                 let key = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
-                match map.entry(key) {
-                    Entry::Occupied(occ) => *occ.get(),
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
-                        let g = next_group;
-                        next_group += 1;
-                        vac.insert(g);
-                        accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
-                        g
-                    }
+                if let Some(&g) = map.get(&key) {
+                    g
+                } else {
+                    let growth = hash_insert_growth_bytes::<(i64, u32)>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(key, g);
+                    accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
+                    g
                 }
             };
             let base = gid as usize * stride;
@@ -2608,10 +2613,9 @@ impl Engine {
         let mut map: FxHashMap<CompactBytes, (u32, i64)> = FxHashMap::default();
         let mut null_group: Option<(u32, i64)> = None;
         let mut next_order: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
-        let base_entry_bytes =
-            hash_map_entry_bytes::<CompactBytes, (u32, i64)>().saturating_add(out_row_base);
+        // Per group: its result row and its slot in the first-seen order buffer.
+        let base_entry_bytes = result_row_bytes(1 + ctx.agg_plans.len())
+            .saturating_add(std::mem::size_of::<(Value, i64)>());
 
         scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
             if key_spec.is_null(body) {
@@ -2645,9 +2649,14 @@ impl Engine {
                             return Ok(());
                         }
                     }
+                    // The key's bytes are stored once: inline in the table and
+                    // copied out to the result, or on the heap and moved there.
                     let charge_bytes = base_entry_bytes
                         .saturating_add(key_bytes.len())
-                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                        .saturating_add(hash_insert_growth_bytes::<(CompactBytes, (u32, i64))>(
+                            map.len(),
+                            map.capacity(),
+                        ));
                     mem_budget::charge(charge_bytes, ctx.memory_limit)?;
                     map.insert(CompactBytes::from_slice(&key_bytes), (next_order, 1));
                     next_order += 1;
@@ -2681,11 +2690,9 @@ impl Engine {
         let mut null_group: Option<u32> = None;
         let mut accs: Vec<FixedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let base_group_bytes = hash_map_entry_bytes::<CompactBytes, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<FixedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row and its slot in the ordered key buffer.
+        let base_group_bytes =
+            result_row_bytes(1 + stride).saturating_add(std::mem::size_of::<Value>());
 
         scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
             let gid = if key_spec.is_null(body) {
@@ -2693,6 +2700,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(base_group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -2730,8 +2738,12 @@ impl Engine {
                     }
                     let charge_bytes = base_group_bytes
                         .saturating_add(key_bytes.len())
-                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                        .saturating_add(hash_insert_growth_bytes::<(CompactBytes, u32)>(
+                            map.len(),
+                            map.capacity(),
+                        ));
                     mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                     let g = next_group;
                     next_group += 1;
                     map.insert(CompactBytes::from_slice(&key_bytes), g);
@@ -2768,16 +2780,16 @@ impl Engine {
         let key_null_byte = ctx.layout.null_byte[key_col];
         let key_null_mask = ctx.layout.null_mask[key_col];
         let key_v1_off = ctx.layout.v1_fixed_off[key_col];
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
-        let entry_bytes = hash_map_entry_bytes::<u64, (u32, i64)>().saturating_add(out_row_base);
+        // Per group: its result row and its slot in the first-seen order buffer.
+        let group_bytes = result_row_bytes(1 + ctx.agg_plans.len())
+            .saturating_add(std::mem::size_of::<(Value, i64)>());
 
         scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
             if (body[key_null_byte] & key_null_mask) != 0 {
                 match &mut null_group {
                     Some(entry) => entry.1 += 1,
                     None => {
-                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
                         null_group = Some((next_order, 1));
                         next_order += 1;
                     }
@@ -2786,15 +2798,14 @@ impl Engine {
                 let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
                 let bits = f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"))
                     .to_bits();
-                match map.entry(bits) {
-                    Entry::Occupied(mut occ) => {
-                        occ.get_mut().1 += 1;
-                    }
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
-                        vac.insert((next_order, 1));
-                        next_order += 1;
-                    }
+                if let Some(entry) = map.get_mut(&bits) {
+                    entry.1 += 1;
+                } else {
+                    let growth =
+                        hash_insert_growth_bytes::<(u64, (u32, i64))>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    map.insert(bits, (next_order, 1));
+                    next_order += 1;
                 }
             }
             Ok(())
@@ -2821,11 +2832,11 @@ impl Engine {
         let mut null_group: Option<u32> = None;
         let mut accs: Vec<TypedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let group_bytes = hash_map_entry_bytes::<i64, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row, its slot in the ordered key buffer and the
+        // boxed accumulators of expression aggregates.
+        let group_bytes = result_row_bytes(1 + stride)
+            .saturating_add(std::mem::size_of::<Value>())
+            .saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
 
@@ -2835,6 +2846,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -2844,16 +2856,17 @@ impl Engine {
                 }
             } else {
                 let key = ctx.layout.read_i64(body, ovf, key_col);
-                match map.entry(key) {
-                    Entry::Occupied(occ) => *occ.get(),
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
-                        let g = next_group;
-                        next_group += 1;
-                        vac.insert(g);
-                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                        g
-                    }
+                if let Some(&g) = map.get(&key) {
+                    g
+                } else {
+                    let growth = hash_insert_growth_bytes::<(i64, u32)>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(key, g);
+                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                    g
                 }
             };
             update_group_accs::<HAS_OVERFLOW>(
@@ -2891,11 +2904,11 @@ impl Engine {
         let mut null_group: Option<u32> = None;
         let mut accs: Vec<TypedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let base_group_bytes = hash_map_entry_bytes::<CompactBytes, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row, its slot in the ordered key buffer and the
+        // boxed accumulators of expression aggregates.
+        let base_group_bytes = result_row_bytes(1 + stride)
+            .saturating_add(std::mem::size_of::<Value>())
+            .saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
 
@@ -2905,6 +2918,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(base_group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -2943,8 +2957,12 @@ impl Engine {
                     }
                     let charge_bytes = base_group_bytes
                         .saturating_add(key_bytes.len())
-                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                        .saturating_add(hash_insert_growth_bytes::<(CompactBytes, u32)>(
+                            map.len(),
+                            map.capacity(),
+                        ));
                     mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                     let g = next_group;
                     next_group += 1;
                     map.insert(CompactBytes::from_slice(&key_bytes), g);
@@ -2981,11 +2999,11 @@ impl Engine {
         let mut null_group: Option<u32> = None;
         let mut accs: Vec<TypedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let group_bytes = hash_map_entry_bytes::<u64, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row, its slot in the ordered key buffer and the
+        // boxed accumulators of expression aggregates.
+        let group_bytes = result_row_bytes(1 + stride)
+            .saturating_add(std::mem::size_of::<Value>())
+            .saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
 
@@ -2995,6 +3013,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -3004,16 +3023,17 @@ impl Engine {
                 }
             } else {
                 let bits = ctx.layout.read_f64(body, ovf, key_col).to_bits();
-                match map.entry(bits) {
-                    Entry::Occupied(occ) => *occ.get(),
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
-                        let g = next_group;
-                        next_group += 1;
-                        vac.insert(g);
-                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                        g
-                    }
+                if let Some(&g) = map.get(&bits) {
+                    g
+                } else {
+                    let growth = hash_insert_growth_bytes::<(u64, u32)>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(bits, g);
+                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                    g
                 }
             };
             update_group_accs::<HAS_OVERFLOW>(
@@ -3045,9 +3065,10 @@ impl Engine {
         let mut slots: [Option<u32>; 3] = [None; 3];
         let mut ordered_keys: Vec<Value> = Vec::with_capacity(3);
         let mut accs: Vec<TypedAcc> = Vec::new();
-        let group_bytes = stride
-            .saturating_mul(std::mem::size_of::<TypedAcc>() * 2)
-            .saturating_add(64);
+        // Per group: its result row and the boxed accumulators of expression
+        // aggregates (`ordered_keys` holds at most three keys, preallocated).
+        let group_bytes =
+            result_row_bytes(1 + stride).saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
 
@@ -3063,6 +3084,7 @@ impl Engine {
                 Some(g) => g,
                 None => {
                     mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                     let g = ordered_keys.len() as u32;
                     slots[bucket] = Some(g);
                     ordered_keys.push(match bucket {
@@ -3099,11 +3121,11 @@ impl Engine {
         let mut null_group: Option<u32> = None;
         let mut accs: Vec<TypedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let group_bytes = hash_map_entry_bytes::<[u8; 16], u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row, its slot in the ordered key buffer and the
+        // boxed accumulators of expression aggregates.
+        let group_bytes = result_row_bytes(1 + stride)
+            .saturating_add(std::mem::size_of::<Value>())
+            .saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
 
@@ -3113,6 +3135,7 @@ impl Engine {
                     Some(g) => g,
                     None => {
                         mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
                         null_group = Some(g);
@@ -3122,16 +3145,18 @@ impl Engine {
                 }
             } else {
                 let key = ctx.layout.read_uuid(body, ovf, key_col);
-                match map.entry(key) {
-                    Entry::Occupied(occ) => *occ.get(),
-                    Entry::Vacant(vac) => {
-                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
-                        let g = next_group;
-                        next_group += 1;
-                        vac.insert(g);
-                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                        g
-                    }
+                if let Some(&g) = map.get(&key) {
+                    g
+                } else {
+                    let growth =
+                        hash_insert_growth_bytes::<([u8; 16], u32)>(map.len(), map.capacity());
+                    mem_budget::charge(group_bytes.saturating_add(growth), ctx.memory_limit)?;
+                    reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(key, g);
+                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                    g
                 }
             };
             update_group_accs::<HAS_OVERFLOW>(
@@ -3165,11 +3190,11 @@ impl Engine {
         let mut map: FxHashMap<Vec<Value>, u32> = FxHashMap::default();
         let mut accs: Vec<TypedAcc> = Vec::new();
         let mut next_group: u32 = 0;
-        let out_row_base = std::mem::size_of::<Vec<Value>>()
-            .saturating_add((ctx.keys.len() + stride).saturating_mul(std::mem::size_of::<Value>()));
-        let base_group_bytes = hash_map_entry_bytes::<Vec<Value>, u32>()
-            .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
-            .saturating_add(out_row_base);
+        // Per group: its result row, its slot in the ordered key buffer and the
+        // boxed accumulators of expression aggregates.
+        let base_group_bytes = result_row_bytes(ctx.keys.len() + stride)
+            .saturating_add(std::mem::size_of::<Vec<Value>>())
+            .saturating_add(typed_acc_heap_bytes(&ctx.agg_plans));
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
         let mut key_buf: Vec<Value> = Vec::with_capacity(ctx.keys.len());
@@ -3207,9 +3232,17 @@ impl Engine {
             let gid = if let Some(&g) = map.get(key_buf.as_slice()) {
                 g
             } else {
-                let charge_bytes =
-                    base_group_bytes.saturating_add(mem_budget::estimate_row_size(&key_buf));
+                // The stored key is a clone of `key_buf`: exactly `len`
+                // values, plus each value's heap.
+                let key_bytes = key_buf
+                    .iter()
+                    .map(|v| std::mem::size_of::<Value>() + value_heap_bytes(v))
+                    .sum::<usize>();
+                let charge_bytes = base_group_bytes.saturating_add(key_bytes).saturating_add(
+                    hash_insert_growth_bytes::<(Vec<Value>, u32)>(map.len(), map.capacity()),
+                );
                 mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                reserve_group_slots(&mut accs, stride, ctx.memory_limit)?;
                 let g = next_group;
                 next_group += 1;
                 map.insert(key_buf.clone(), g);

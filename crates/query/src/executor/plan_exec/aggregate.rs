@@ -441,7 +441,7 @@ struct GroupProvenance {
 }
 
 #[inline]
-fn value_heap_bytes(v: &Value) -> usize {
+pub(super) fn value_heap_bytes(v: &Value) -> usize {
     match v {
         Value::Str(s) => s.capacity().max(s.len()),
         Value::Bytes(b) => b.capacity().max(b.len()),
@@ -450,19 +450,148 @@ fn value_heap_bytes(v: &Value) -> usize {
     }
 }
 
+// ─── group-state accounting ─────────────────────────────────────────────────
+//
+// A grouped aggregate holds three kinds of per-group state: the group hash
+// table, a flat accumulator buffer (`stride` slots per group) and, once it
+// finishes, one result row per group. The helpers below charge each of them at
+// its real size, right before the allocation that creates it, so the budget
+// follows what the query holds instead of a fixed worst-case multiple.
+//
+// The tables are `std::collections::HashMap` / `HashSet`, whose backing table
+// (hashbrown) holds at most 7/8 of its power-of-two bucket count (4 or 8
+// buckets below that) and doubles when an insert finds it full. Group state
+// never removes entries, so "full" is exactly `len == capacity`. The model
+// below mirrors that layout; if the standard library ever changes it, the
+// charge drifts by a small factor, never by orders of magnitude.
+
+/// Buckets a hash table allocates to hold `items` entries.
+#[inline]
+fn hash_table_buckets(items: usize) -> usize {
+    if items < 4 {
+        4
+    } else if items < 8 {
+        8
+    } else {
+        (items.saturating_mul(8) / 7).next_power_of_two()
+    }
+}
+
+/// Bytes of one hash table allocation with `buckets` slots of `T`: the slot
+/// array (aligned to the 16-byte control group) plus one control byte per
+/// bucket and a trailing control group.
+#[inline]
+fn hash_table_bytes<T>(buckets: usize) -> usize {
+    buckets
+        .saturating_mul(std::mem::size_of::<T>())
+        .next_multiple_of(16)
+        .saturating_add(buckets)
+        .saturating_add(16)
+}
+
+/// Bytes a hash table holding `len` entries of `T` (a map's `(K, V)` or a
+/// set's `T`) grows by when one more entry is inserted, given its current
+/// `capacity()`. Zero while the entry fits. Charge it before the insert.
+#[inline]
+pub(super) fn hash_insert_growth_bytes<T>(len: usize, capacity: usize) -> usize {
+    if len < capacity {
+        return 0;
+    }
+    let old = if capacity == 0 {
+        0
+    } else {
+        hash_table_bytes::<T>(hash_table_buckets(capacity))
+    };
+    hash_table_bytes::<T>(hash_table_buckets(capacity.saturating_add(1))).saturating_sub(old)
+}
+
+/// Like [`hash_insert_growth_bytes`], for a table whose rehash no other
+/// charge covers (a `count(distinct)` set can be the only large thing a query
+/// holds). A rehash keeps the old and the new table live together, so this
+/// charges each table's peak: after any growth the running total for the
+/// table is its previous size plus its current size.
+#[inline]
+pub(super) fn hash_insert_peak_bytes<T>(len: usize, capacity: usize) -> usize {
+    if len < capacity {
+        return 0;
+    }
+    // Charged so far: the previous table plus the current one. After this
+    // growth it must be the current table plus the new one, so the delta is
+    // the new table minus the previous one.
+    let previous = if capacity == 0 {
+        0
+    } else {
+        let buckets = hash_table_buckets(capacity);
+        if buckets > 4 {
+            hash_table_bytes::<T>(buckets / 2)
+        } else {
+            0
+        }
+    };
+    hash_table_bytes::<T>(hash_table_buckets(capacity.saturating_add(1))).saturating_sub(previous)
+}
+
+/// Make room in a flat per-group accumulator buffer for one more group of
+/// `stride` slots, charging any capacity growth before reallocating. The
+/// total charged over a scan equals the buffer's final capacity. Growth is by
+/// half again rather than doubling: appends stay amortized O(1), and the
+/// unused tail stays under a third of the buffer instead of half, which at
+/// high cardinality is the difference between fitting the budget or not.
+///
+/// A reallocation holds the old buffer and the new one for an instant. The
+/// streaming group paths charge each group's result row (at least one 32-byte
+/// `Value` per accumulator slot, the same size as a slot) when the group is
+/// created but allocate it only after the scan, so that charge always covers
+/// the old buffer. The materialized path's 64-byte slots are larger than that
+/// and use [`GroupAccChunks`] instead.
+#[inline]
+pub(super) fn reserve_group_slots<A>(
+    accs: &mut Vec<A>,
+    stride: usize,
+    memory_limit: usize,
+) -> Result<(), QueryError> {
+    let needed = accs.len().saturating_add(stride);
+    let cap = accs.capacity();
+    if needed <= cap {
+        return Ok(());
+    }
+    let new_cap = needed
+        .max(cap.saturating_add(cap / 2))
+        .max(stride.saturating_mul(4));
+    mem_budget::charge(
+        (new_cap - cap).saturating_mul(std::mem::size_of::<A>()),
+        memory_limit,
+    )?;
+    accs.reserve_exact(new_cap - accs.len());
+    Ok(())
+}
+
+/// Bytes one finished result row of `width` values takes: its slot in the
+/// output row vector plus the row's own value buffer. Value heap (strings) is
+/// charged where the value is first stored.
+#[inline]
+pub(super) fn result_row_bytes(width: usize) -> usize {
+    std::mem::size_of::<Vec<Value>>()
+        .saturating_add(width.saturating_mul(std::mem::size_of::<Value>()))
+}
+
 /// Accounted single-pass accumulator for arbitrary `Value` inputs (used by
 /// materialized `GroupBy` and expression-valued streaming aggregates).
+///
+/// The symmetric-aggregate `RowId` set is boxed: only `provenance` aggregates
+/// use it, and keeping it inline made every plain accumulator 96 bytes instead
+/// of 64.
 pub(super) enum GenericAcc {
     CountAll(i64),
     Count {
         count: i64,
-        seen_rids: Option<rustc_hash::FxHashSet<RowId>>,
+        seen_rids: Option<Box<rustc_hash::FxHashSet<RowId>>>,
     },
     CountDistinct(rustc_hash::FxHashSet<Value>),
     Numeric {
         agg: NumericAgg,
         is_sum: bool,
-        seen_rids: Option<rustc_hash::FxHashSet<RowId>>,
+        seen_rids: Option<Box<rustc_hash::FxHashSet<RowId>>>,
     },
     Min {
         extreme: Option<Value>,
@@ -477,7 +606,7 @@ pub(super) enum GenericAcc {
 impl GenericAcc {
     pub(super) fn new(func: AggFunc, count_all: bool, track_provenance: bool) -> Self {
         let seen_rids = if track_provenance {
-            Some(rustc_hash::FxHashSet::default())
+            Some(Box::default())
         } else {
             None
         };
@@ -537,12 +666,8 @@ impl GenericAcc {
                     return Ok(());
                 }
                 if !seen.contains(&value) {
-                    let bytes = mem_budget::estimate_value_size(&value)
-                        .saturating_add(match &value {
-                            Value::Json(b) => b.len(),
-                            _ => 0,
-                        })
-                        .saturating_add(32);
+                    let bytes = hash_insert_peak_bytes::<Value>(seen.len(), seen.capacity())
+                        .saturating_add(value_heap_bytes(&value));
                     mem_budget::charge(bytes, memory_limit)?;
                     seen.insert(value);
                 }
@@ -642,6 +767,69 @@ fn accept_symmetric_rid(
     Ok(true)
 }
 
+/// Groups per chunk in [`GroupAccChunks`].
+const ACC_CHUNK_GROUPS: usize = 32;
+
+/// The materialized group path's per-group accumulators, `stride` slots per
+/// group, in chunks of [`ACC_CHUNK_GROUPS`] groups that are allocated once at
+/// their final size. A doubling `Vec` would copy itself on each growth and
+/// briefly hold the old and the new buffer at once, and at 64 bytes a slot
+/// that copy can outgrow everything this path has charged but not yet
+/// allocated. Chunks never move, and only the last one can be partly empty.
+struct GroupAccChunks {
+    chunks: Vec<Vec<GenericAcc>>,
+    stride: usize,
+}
+
+impl GroupAccChunks {
+    fn new(stride: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            stride,
+        }
+    }
+
+    fn chunk_slots(&self) -> usize {
+        ACC_CHUNK_GROUPS * self.stride
+    }
+
+    /// Make room for one more group's slots, charging a new chunk before
+    /// allocating it.
+    fn reserve_group(&mut self, memory_limit: usize) -> Result<(), QueryError> {
+        let slots = self.chunk_slots();
+        if slots == 0 || self.chunks.last().is_some_and(|c| c.len() < slots) {
+            return Ok(());
+        }
+        mem_budget::charge(
+            slots.saturating_mul(std::mem::size_of::<GenericAcc>()),
+            memory_limit,
+        )?;
+        reserve_group_slots(&mut self.chunks, 1, memory_limit)?;
+        self.chunks.push(Vec::with_capacity(slots));
+        Ok(())
+    }
+
+    fn push(&mut self, acc: GenericAcc) {
+        self.chunks
+            .last_mut()
+            .expect("reserve_group allocates a chunk first")
+            .push(acc);
+    }
+
+    fn group_mut(&mut self, gid: usize) -> &mut [GenericAcc] {
+        if self.stride == 0 {
+            return &mut [];
+        }
+        let start = (gid % ACC_CHUNK_GROUPS) * self.stride;
+        &mut self.chunks[gid / ACC_CHUNK_GROUPS][start..start + self.stride]
+    }
+
+    /// Every slot in group order. Each chunk is freed as soon as it is drained.
+    fn into_slots(self) -> impl Iterator<Item = GenericAcc> {
+        self.chunks.into_iter().flatten()
+    }
+}
+
 fn exec_group_by_internal(
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
@@ -692,15 +880,26 @@ fn exec_group_by_internal(
         .collect::<Result<Vec<_>, _>>()?;
 
     let stride = aggregates.len();
-    let base_group_bytes = (std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<usize>())
-        .saturating_mul(2)
-        .saturating_add(16)
-        .saturating_add(stride.saturating_mul(std::mem::size_of::<GenericAcc>() * 2));
+    // Per-group bytes that do not depend on the key: the result row, its slot
+    // in the first-seen order buffer (and in the HAVING output, if any), and
+    // the boxed `RowId` set of each symmetric aggregate. The table entry, the
+    // key's own values and the accumulator slots are charged as they grow.
+    let symmetric_aggs = agg_source_indices.iter().filter(|s| s.is_some()).count();
+    let fixed_group_bytes = result_row_bytes(keys.len() + stride)
+        .saturating_add(std::mem::size_of::<Vec<Value>>())
+        .saturating_add(if having.is_some() {
+            std::mem::size_of::<Vec<Value>>()
+        } else {
+            0
+        })
+        .saturating_add(
+            symmetric_aggs.saturating_mul(std::mem::size_of::<rustc_hash::FxHashSet<RowId>>()),
+        );
 
     // Fold rows directly into per-group accumulators in one pass (preserving
     // first-seen insertion order via dense group indices).
     let mut group_map: rustc_hash::FxHashMap<Vec<Value>, usize> = rustc_hash::FxHashMap::default();
-    let mut group_accs: Vec<GenericAcc> = Vec::new();
+    let mut group_accs = GroupAccChunks::new(stride);
     let mut key_buf: Vec<Value> = Vec::with_capacity(keys.len());
     let mut next_group: usize = 0;
     let mut cancel = CancelCheck::new();
@@ -717,9 +916,20 @@ fn exec_group_by_internal(
         let gid = if let Some(&idx) = group_map.get(key_buf.as_slice()) {
             idx
         } else {
-            let key_bytes = mem_budget::estimate_row_size(&key_buf);
-            let charge_bytes = base_group_bytes.saturating_add(key_bytes);
+            // The stored key is a clone of `key_buf`: exactly `len` values,
+            // plus each value's heap.
+            let key_bytes = key_buf
+                .iter()
+                .map(|v| std::mem::size_of::<Value>() + value_heap_bytes(v))
+                .sum::<usize>();
+            let charge_bytes = fixed_group_bytes.saturating_add(key_bytes).saturating_add(
+                hash_insert_growth_bytes::<(Vec<Value>, usize)>(
+                    group_map.len(),
+                    group_map.capacity(),
+                ),
+            );
             mem_budget::charge(charge_bytes, memory_limit)?;
+            group_accs.reserve_group(memory_limit)?;
             let idx = next_group;
             next_group += 1;
             group_map.insert(key_buf.clone(), idx);
@@ -732,7 +942,7 @@ fn exec_group_by_internal(
             }
             idx
         };
-        let acc_slice = &mut group_accs[gid * stride..(gid + 1) * stride];
+        let acc_slice = group_accs.group_mut(gid);
         for (ai, (agg, acc)) in aggregates.iter().zip(acc_slice.iter_mut()).enumerate() {
             if agg_count_all[ai] {
                 acc.push(Value::Empty, None, memory_limit)?;
@@ -764,7 +974,7 @@ fn exec_group_by_internal(
 
     // Finalize accumulators per group, then apply HAVING.
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(next_group);
-    let mut acc_iter = group_accs.into_iter();
+    let mut acc_iter = group_accs.into_slots();
     for key_vals in ordered_keys {
         cancel.tick()?;
         let mut row = Vec::with_capacity(key_vals.len() + stride);
