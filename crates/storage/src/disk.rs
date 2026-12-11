@@ -240,8 +240,10 @@ impl DiskManager {
 
 /// Read and verify every requested page, preserving request order and duplicates.
 ///
-/// `depth` must be nonzero. Depth one is a serial loop; higher depths use at
-/// most `depth` scoped threads sharing the positioned-I/O disk handle. Each
+/// `depth` must be nonzero. Depth one is a serial loop; higher depths split
+/// the request into at most `depth` slices, read by the calling thread plus up
+/// to `depth - 1` scoped threads sharing the positioned-I/O disk handle. If the
+/// OS refuses a thread, the calling thread reads the slices nobody took. Each
 /// thread groups its slice into maximal runs of ids where each id is exactly
 /// one greater than the previous. A longer run is one positioned read of
 /// `run_len * PAGE_SIZE` bytes; a single page stays [`DiskManager::read_page`].
@@ -298,16 +300,47 @@ fn read_pages_in_chunks(
         return Ok(pages);
     }
     let chunk_size = page_ids.len().div_ceil(depth.min(page_ids.len()));
-    std::thread::scope(|scope| {
-        let mut joins = Vec::new();
-        for (ids, output) in page_ids
-            .chunks(chunk_size)
-            .zip(pages.chunks_mut(chunk_size))
-        {
-            joins.push(scope.spawn(move || -> io::Result<()> { fill(ids, output) }));
+    // Chunks sit in a shared queue rather than being handed to a thread at
+    // spawn time. `Scope::spawn` panics when the OS refuses a thread, and the
+    // release profile aborts on panic, so a refused spawn would kill the
+    // process in the middle of a read query. Here a refused spawn only stops
+    // spawning: the calling thread drains every chunk no worker took.
+    let mut queue: Vec<(&[u32], &mut [[u8; PAGE_SIZE]])> = page_ids
+        .chunks(chunk_size)
+        .zip(pages.chunks_mut(chunk_size))
+        .collect();
+    queue.reverse();
+    let workers = queue.len() - 1;
+    let queue = std::sync::Mutex::new(queue);
+    let drain = || -> io::Result<()> {
+        loop {
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Some((ids, output)) = next else {
+                return Ok(());
+            };
+            if let Err(error) = fill(ids, output) {
+                // The batch has failed. Leave nothing for the others to read.
+                queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return Err(error);
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        let mut joins = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            match spawn_page_reader(scope, drain) {
+                Ok(join) => joins.push(join),
+                Err(_) => break,
+            }
+        }
+        let mut result = drain();
         // Join every worker even on error so no unjoined panic escapes scope.
-        let mut result = Ok(());
         for join in joins {
             let worker = join
                 .join()
@@ -320,6 +353,32 @@ fn read_pages_in_chunks(
         result
     })?;
     Ok(pages)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: make [`spawn_page_reader`] report the OS refusing a thread.
+    static REFUSE_PAGE_READER_SPAWNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Start one batch reader thread. An `Err` means the OS refused the thread.
+fn spawn_page_reader<'scope, F>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: F,
+) -> io::Result<std::thread::ScopedJoinHandle<'scope, io::Result<()>>>
+where
+    F: FnOnce() -> io::Result<()> + Send + 'scope,
+{
+    #[cfg(test)]
+    if REFUSE_PAGE_READER_SPAWNS.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "injected thread spawn refusal",
+        ));
+    }
+    std::thread::Builder::new()
+        .name("powdb-page-read".into())
+        .spawn_scoped(scope, work)
 }
 
 // Maximal runs: each id is exactly one greater than the previous. A gap, a
@@ -421,6 +480,24 @@ mod tests {
                 io::ErrorKind::UnexpectedEof
             );
         }
+    }
+
+    /// A refused thread spawn must not panic (the release profile aborts on
+    /// panic). The calling thread reads every slice instead.
+    #[test]
+    fn batch_completes_on_the_calling_thread_when_spawns_are_refused() {
+        let (_dir, mut disk) = batch_fixture();
+        let ids = [8, 0, 5, 2, 1, 7, 3, 6, 4, 0, 8];
+        let expected: Vec<_> = ids.iter().map(|&id| disk.read_page(id).unwrap()).collect();
+        REFUSE_PAGE_READER_SPAWNS.with(|refuse| refuse.set(true));
+        let healthy = read_pages_verified(&disk, &ids, 4);
+        let mut bytes = disk.read_page(5).unwrap();
+        bytes[100] ^= 1;
+        disk.write_page(5, &bytes).unwrap();
+        let corrupt = read_pages_verified(&disk, &ids, 16);
+        REFUSE_PAGE_READER_SPAWNS.with(|refuse| refuse.set(false));
+        assert_eq!(healthy.unwrap(), expected);
+        assert!(corrupt.is_err(), "a corrupt page still fails the batch");
     }
 
     #[test]
