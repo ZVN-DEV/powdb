@@ -4318,16 +4318,37 @@ mod tests {
 
     #[test]
     fn bounded_estimation_never_walks_whole_skewed_tree() {
-        let mut comp = temp_btree_v2("bounded_est_comp");
-        let mut unique = temp_btree_v2("bounded_est_unique");
-        // 20,000 rows: 19,000 carry key=0 (95% hot), 1,000 carry keys 1..=1000.
-        for i in 0..20_000i64 {
+        // Miri interprets every insert: two 20,000-entry trees alone ran the
+        // `btree-stats` miri shard past its 20 minute limit. 2,000 rows still
+        // put the hot key and the broad range far past the walk cap, so the
+        // bounded paths are what the assertions exercise at either size.
+        bounded_estimation_case(if cfg!(miri) { 2_000 } else { 20_000 });
+    }
+
+    /// The miri size must keep proving the bound natively too, or shrinking it
+    /// could quietly turn every assertion into an exact walk.
+    #[test]
+    #[cfg(not(miri))]
+    fn bounded_estimation_miri_size_still_exercises_the_bound() {
+        bounded_estimation_case(2_000);
+    }
+
+    fn bounded_estimation_case(n: i64) {
+        let tag = format!("bounded_est_{n}");
+        let mut comp = temp_btree_v2(&format!("{tag}_comp"));
+        let mut unique = temp_btree_v2(&format!("{tag}_unique"));
+        // 95% of rows carry key=0 (hot); the rest carry keys 1..=rare_n.
+        let hot_n = n * 95 / 100;
+        let rare_n = n - hot_n;
+        assert!(hot_n > DEFAULT_ESTIMATE_WALK_CAP as i64 && rare_n >= 42);
+        for i in 0..n {
             let rid = stat_rid((i / 256) as u32, (i % 256) as u16);
-            let k = if i < 19_000 { 0 } else { i - 18_999 };
+            let k = if i < hot_n { 0 } else { i - hot_n + 1 };
             comp.insert_non_unique_int(k, rid);
             unique.insert_int(i, rid);
         }
-        // Hot prefix: bounded walk stops at <= 8 leaves, positional rank sees > 10,000 rows.
+        // Hot prefix: bounded walk stops at <= 8 leaves, positional rank sees
+        // most of the table.
         let hot = comp.estimate_prefix(&Value::Int(0), DEFAULT_ESTIMATE_WALK_CAP);
         assert!(
             hot.visited_leaves <= DEFAULT_ESTIMATE_MAX_LEAVES,
@@ -4336,8 +4357,8 @@ mod tests {
         );
         assert!(!hot.exact);
         assert!(
-            hot.estimated_rows >= 14_000 && hot.estimated_rows <= 20_000,
-            "hot estimate should reflect ~19,000 rows, got {}",
+            hot.estimated_rows >= (n * 7 / 10) as u64 && hot.estimated_rows <= n as u64,
+            "hot estimate should reflect ~{hot_n} rows, got {}",
             hot.estimated_rows
         );
         // Rare prefix: exact count = 1 in <= 2 leaves.
@@ -4346,10 +4367,11 @@ mod tests {
         assert_eq!(rare.estimated_rows, 1);
         assert!(rare.visited_leaves <= 2);
 
-        // Selective composite range [991, 1000]: exact = 10 in <= 2 leaves.
+        // Selective composite range over the last 10 rare keys: exact = 10 in
+        // <= 2 leaves.
         let sel_range = comp.estimate_composite_range(
-            Some((&Value::Int(991), true)),
-            Some((&Value::Int(1_000), true)),
+            Some((&Value::Int(rare_n - 9), true)),
+            Some((&Value::Int(rare_n), true)),
             DEFAULT_ESTIMATE_WALK_CAP,
         );
         assert!(sel_range.exact);
@@ -4365,24 +4387,25 @@ mod tests {
         assert!(excl_range.exact);
         assert_eq!(excl_range.estimated_rows, 4);
 
-        // Broad unique range [100, 19_900]: <= 8 leaves walked, estimates ~19,800.
+        // Broad unique range [100, n - 100]: <= 8 leaves walked, estimates
+        // most of the table.
         let broad = unique.estimate_raw_range(
             Bound::Included(&Value::Int(100)),
-            Bound::Included(&Value::Int(19_900)),
+            Bound::Included(&Value::Int(n - 100)),
             DEFAULT_ESTIMATE_WALK_CAP,
         );
         assert!(broad.visited_leaves <= DEFAULT_ESTIMATE_MAX_LEAVES);
         assert!(!broad.exact);
         assert!(
-            broad.estimated_rows >= 15_000 && broad.estimated_rows <= 20_000,
+            broad.estimated_rows >= (n * 3 / 4) as u64 && broad.estimated_rows <= n as u64,
             "broad range estimate got {}",
             broad.estimated_rows
         );
 
-        // Selective unique range [19_950, 19_999]: exact = 50.
+        // Selective unique range over the last 50 keys: exact = 50.
         let tight = unique.estimate_raw_range(
-            Bound::Included(&Value::Int(19_950)),
-            Bound::Included(&Value::Int(19_999)),
+            Bound::Included(&Value::Int(n - 50)),
+            Bound::Included(&Value::Int(n - 1)),
             DEFAULT_ESTIMATE_WALK_CAP,
         );
         assert!(tight.exact);
