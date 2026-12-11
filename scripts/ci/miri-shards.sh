@@ -82,7 +82,7 @@ SHARD_NAMES=(
 )
 SHARD_FILTERS=(
   "btree::tests::test_insert btree::tests::test_lookup btree::tests::test_many btree::tests::test_large btree::tests::test_duplicate btree::tests::test_range btree::tests::test_reverse btree::tests::test_string btree::tests::test_save_load"
-  "btree::tests::test_non_unique btree::tests::test_delete btree::tests::nonunique_twin btree::tests::lookup_prefix btree::tests::escape_"
+  "btree::tests::test_non_unique btree::tests::test_delete btree::tests::nonunique_twin btree::tests::lookup_prefix btree::tests::escape_ btree::tests::range_skip_ btree::tests::composite_range_"
   "btree::tests::stats_ btree::tests::bounded_ btree::tests::count_"
   "row::tests page::tests"
   "pj1::tests stored_json_path::tests types::tests view::tests"
