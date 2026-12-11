@@ -2132,10 +2132,32 @@ impl Engine {
                     })
                 }
                 AlterAction::DropIndex { target, if_exists } => {
-                    let IndexTarget::JsonPath(path) = target else {
-                        return Err(QueryError::Execution(
-                            "dropping stored-column indexes is not supported".to_string(),
-                        ));
+                    let path = match target {
+                        IndexTarget::JsonPath(path) => path,
+                        IndexTarget::Column(column) => {
+                            if self.catalog.get_table(table).is_none() {
+                                return Err(QueryError::TableNotFound(table.to_string()));
+                            }
+                            if !self.catalog.has_index(table, column) {
+                                if *if_exists {
+                                    return Ok(QueryResult::Executed {
+                                        message: format!(
+                                            "index on '{table}.{column}' does not exist (skipped)"
+                                        ),
+                                    });
+                                }
+                                return Err(QueryError::Execution(format!(
+                                    "index on '{table}.{column}' does not exist"
+                                )));
+                            }
+                            crate::cancel::check()?;
+                            self.catalog
+                                .drop_index(table, column)
+                                .map_err(QueryError::from_storage_io)?;
+                            return Ok(QueryResult::Executed {
+                                message: format!("index on '{table}.{column}' dropped"),
+                            });
+                        }
                     };
                     let Some(existing) = resolve_expression_index(&self.catalog, table, path)
                     else {

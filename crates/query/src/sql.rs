@@ -1797,6 +1797,7 @@ impl SqlParser {
                 }
                 if self.eat_kw("like") {
                     let rhs = self.expr_bp(6, stop)?;
+                    self.like_escape_clause()?;
                     lhs = format!("{lhs} not like {rhs}");
                     continue;
                 }
@@ -1844,6 +1845,7 @@ impl SqlParser {
                     break;
                 }
                 let rhs = self.expr_bp(r_bp, stop)?;
+                self.like_escape_clause()?;
                 lhs = format!("{lhs} like {rhs}");
                 continue;
             }
@@ -1892,6 +1894,33 @@ impl SqlParser {
         }
         self.depth -= 1;
         Ok(lhs)
+    }
+
+    /// The optional `ESCAPE '<char>'` after a LIKE pattern.
+    ///
+    /// PowDB's LIKE always treats a backslash as its escape character (see
+    /// `executor::eval::LIKE_ESCAPE`), in PowQL and SQL alike, so the clause
+    /// changes nothing when it names the backslash and is accepted for the
+    /// ORMs that spell it out. Any other escape character is refused rather
+    /// than ignored: ignoring `ESCAPE '#'` would read `a#_` as `a#` followed
+    /// by a wildcard, a silent wrong answer.
+    fn like_escape_clause(&mut self) -> Result<(), ParseError> {
+        if !self.eat_kw("escape") {
+            return Ok(());
+        }
+        match self.bump() {
+            Some(SqlTok::String(escape)) if escape == "\\" => Ok(()),
+            Some(SqlTok::String(_)) => Err(ParseError::Unsupported {
+                feature: "SQL LIKE ... ESCAPE supports only the backslash ('\\\\'); a \
+                          PowDB LIKE pattern always escapes %, _ and \\ with a backslash"
+                    .into(),
+            }),
+            other => Err(ParseError::UnexpectedToken {
+                expected: "a string literal after ESCAPE".into(),
+                got: other.map(|t| t.display()).unwrap_or_else(|| "<eof>".into()),
+                position: None,
+            }),
+        }
     }
 
     fn primary_expr(&mut self) -> Result<String, ParseError> {

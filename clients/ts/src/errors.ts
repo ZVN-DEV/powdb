@@ -110,11 +110,25 @@ export class PowDBError extends Error {
    * violations); `undefined` for client-side errors and legacy servers.
    */
   readonly wireErrorClass?: number;
+  /**
+   * `true` when the request had already been written to the connection and
+   * no reply came back for it: the caller aborted it, or the connection
+   * closed under it. The server may or may not have run it, so a write may
+   * have been applied. Reconcile (read the state back) before retrying a
+   * write; a read is safe to run again. The client never retries a request
+   * itself. `false` (or absent) means the request was never sent, so it
+   * certainly did not run.
+   */
+  readonly outcomeUnknown: boolean;
 
   constructor(
     message: string,
     code: PowDBErrorCode,
-    options?: { cause?: unknown; wireErrorClass?: number },
+    options?: {
+      cause?: unknown;
+      wireErrorClass?: number;
+      outcomeUnknown?: boolean;
+    },
   ) {
     // ErrorOptions.cause is supported in Node 16.9+; we require Node 18+.
     // Only forward `cause` when the caller supplied one, so a bare options
@@ -128,6 +142,7 @@ export class PowDBError extends Error {
     this.name = "PowDBError";
     this.code = code;
     this.wireErrorClass = options?.wireErrorClass;
+    this.outcomeUnknown = options?.outcomeUnknown ?? false;
     // Preserve the prototype chain across `target: es2020` and friends.
     Object.setPrototypeOf(this, PowDBError.prototype);
   }
@@ -167,9 +182,14 @@ export class PowDBScriptError extends PowDBError {
       statement: string;
       results: QueryResult[];
       cause?: unknown;
+      /** Whether the failing statement may have run (see `PowDBError.outcomeUnknown`). */
+      outcomeUnknown?: boolean;
     },
   ) {
-    super(message, code, { cause: details.cause });
+    super(message, code, {
+      cause: details.cause,
+      outcomeUnknown: details.outcomeUnknown ?? false,
+    });
     this.name = "PowDBScriptError";
     this.statementIndex = details.statementIndex;
     this.statement = details.statement;

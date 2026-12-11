@@ -1885,31 +1885,123 @@ pub(super) fn eval_binop_mode(left: &Value, op: BinOp, right: &Value, mode: CmpM
             _ => Value::Empty,
         },
         BinOp::Like => match (left, right) {
-            (Value::Str(text), Value::Str(pattern)) => Value::Bool(like_match(text, pattern)),
+            (Value::Str(text), Value::Str(pattern)) => match like_match(text, pattern) {
+                Ok(matched) => Value::Bool(matched),
+                // A pattern only a row can supply (a column, a computed
+                // value) is judged here; a literal one was already refused
+                // at validation. Answering `false` would be a silent wrong
+                // answer for `not like`, so the statement fails instead.
+                Err(error) => {
+                    arith_fault::record(error.to_string());
+                    Value::Empty
+                }
+            },
             _ => Value::Bool(false),
         },
     }
 }
 
-/// SQL LIKE pattern match. `%` matches any sequence (including empty),
-/// `_` matches exactly one character. No escape character. Iterative
-/// two-pointer with backtracking — O(n·m) time, O(1) stack (a recursive
-/// matcher stack-overflows / backtracks exponentially on adversarial input).
-pub(super) fn like_match(text: &str, pattern: &str) -> bool {
+/// The escape character of every LIKE pattern, in PowQL and in SQL alike.
+///
+/// A backslash makes the next `%`, `_` or `\` match itself. It is the
+/// convention PostgreSQL and MySQL use by default and the one ORMs emit for a
+/// `startsWith` / `endsWith` / `contains` over user text (`ld\_%` for values
+/// starting with `ld_`). Before this, PowDB had no escape character at all, so
+/// that pattern matched a literal backslash and silently returned nothing.
+pub(crate) const LIKE_ESCAPE: char = '\\';
+
+/// Why a LIKE pattern was refused. Both cases are refused rather than guessed
+/// at, because either guess is a silent change of meaning for somebody: an
+/// escape before an ordinary character, and a pattern ending in a lone
+/// backslash, are what an unescaped literal backslash looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LikePatternError {
+    /// `\` followed by something other than `%`, `_` or `\`.
+    InvalidEscape(char),
+    /// The pattern ends in a lone `\`.
+    TrailingEscape,
+}
+
+impl std::fmt::Display for LikePatternError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LikePatternError::InvalidEscape(c) => write!(
+                f,
+                "invalid LIKE pattern: '\\{c}' is not an escape; in a LIKE pattern a \
+                 backslash escapes only %, _ or another backslash"
+            ),
+            LikePatternError::TrailingEscape => write!(
+                f,
+                "invalid LIKE pattern: it ends with a lone backslash; a backslash escapes \
+                 the next %, _ or backslash, so match a literal backslash with two"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LikeToken {
+    /// Unescaped `%`: any sequence, including the empty one.
+    AnySequence,
+    /// Unescaped `_`: exactly one character.
+    AnyChar,
+    /// Any other character, or an escaped `%`, `_` or `\`.
+    Literal(char),
+}
+
+fn compile_like_pattern(pattern: &str) -> Result<Vec<LikeToken>, LikePatternError> {
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        tokens.push(match c {
+            '%' => LikeToken::AnySequence,
+            '_' => LikeToken::AnyChar,
+            LIKE_ESCAPE => match chars.next() {
+                Some(escaped @ ('%' | '_' | LIKE_ESCAPE)) => LikeToken::Literal(escaped),
+                Some(other) => return Err(LikePatternError::InvalidEscape(other)),
+                None => return Err(LikePatternError::TrailingEscape),
+            },
+            other => LikeToken::Literal(other),
+        });
+    }
+    Ok(tokens)
+}
+
+/// Check a LIKE pattern without matching anything: the validation-time half
+/// of [`like_match`], so a literal pattern is refused before any row is read.
+pub(crate) fn validate_like_pattern(pattern: &str) -> Result<(), LikePatternError> {
+    compile_like_pattern(pattern).map(|_| ())
+}
+
+/// SQL LIKE pattern match. Unescaped `%` matches any sequence (including
+/// empty), unescaped `_` matches exactly one character, and [`LIKE_ESCAPE`]
+/// makes the next `%`, `_` or backslash match itself. Matching is
+/// case-sensitive and counts characters, not bytes. Iterative two-pointer
+/// with backtracking: O(n·m) time, O(1) stack (a recursive matcher
+/// stack-overflows / backtracks exponentially on adversarial input).
+pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool, LikePatternError> {
+    let p = compile_like_pattern(pattern)?;
     let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
-    let mut star: Option<usize> = None; // index in p of the last '%'
+    let mut star: Option<usize> = None; // index in p of the last unescaped '%'
     let mut star_ti = 0usize; // text index when that '%' was taken
     while ti < t.len() {
         // `%` must be tested before the literal branch: a literal `%` in the
         // TEXT would otherwise consume a pattern `%` as an ordinary character
         // and record no backtrack point (LIKE '%' then failed to match "%a").
-        if pi < p.len() && p[pi] == '%' {
+        // Escaping happens at compile time, so an escaped `%` is a
+        // `Literal('%')` here and never takes this branch.
+        if pi < p.len() && p[pi] == LikeToken::AnySequence {
             star = Some(pi);
             star_ti = ti;
             pi += 1;
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+        } else if pi < p.len()
+            && match p[pi] {
+                LikeToken::AnyChar => true,
+                LikeToken::Literal(c) => c == t[ti],
+                LikeToken::AnySequence => false,
+            }
+        {
             ti += 1;
             pi += 1;
         } else if let Some(s) = star {
@@ -1917,13 +2009,13 @@ pub(super) fn like_match(text: &str, pattern: &str) -> bool {
             star_ti += 1;
             ti = star_ti;
         } else {
-            return false;
+            return Ok(false);
         }
     }
-    while pi < p.len() && p[pi] == '%' {
+    while pi < p.len() && p[pi] == LikeToken::AnySequence {
         pi += 1;
     }
-    pi == p.len()
+    Ok(pi == p.len())
 }
 
 #[cfg(test)]
@@ -1972,15 +2064,15 @@ mod tests {
 
     #[test]
     fn test_like_match_correctness() {
-        assert!(like_match("abc", "a%c"));
-        assert!(like_match("abc", "a_c"));
-        assert!(like_match("abc", "a%"));
-        assert!(like_match("abc", "%b%"));
-        assert!(like_match("abc", "abc"));
-        assert!(!like_match("abc", "a%d"));
-        assert!(like_match("", "%"));
-        assert!(like_match("ax", "a_"));
-        assert!(!like_match("a", "a_"));
+        assert!(like_match("abc", "a%c").unwrap());
+        assert!(like_match("abc", "a_c").unwrap());
+        assert!(like_match("abc", "a%").unwrap());
+        assert!(like_match("abc", "%b%").unwrap());
+        assert!(like_match("abc", "abc").unwrap());
+        assert!(!like_match("abc", "a%d").unwrap());
+        assert!(like_match("", "%").unwrap());
+        assert!(like_match("ax", "a_").unwrap());
+        assert!(!like_match("a", "a_").unwrap());
     }
 
     #[test]
@@ -1990,13 +2082,16 @@ mod tests {
         // was consumed as an ordinary character with no backtrack point
         // recorded. `LIKE '%'` must match every non-null string, including
         // strings that start with `%`.
-        assert!(like_match("%a", "%"));
-        assert!(like_match("%%", "%"));
-        assert!(like_match("%", "%"));
-        assert!(like_match("%", "%_"), "'%_' matches any 1+ char string");
-        assert!(like_match("%abc", "%abc"));
-        assert!(like_match("a%b", "a%b"));
-        assert!(!like_match("", "%_"));
+        assert!(like_match("%a", "%").unwrap());
+        assert!(like_match("%%", "%").unwrap());
+        assert!(like_match("%", "%").unwrap());
+        assert!(
+            like_match("%", "%_").unwrap(),
+            "'%_' matches any 1+ char string"
+        );
+        assert!(like_match("%abc", "%abc").unwrap());
+        assert!(like_match("a%b", "a%b").unwrap());
+        assert!(!like_match("", "%_").unwrap());
     }
 
     #[test]
@@ -2004,6 +2099,6 @@ mod tests {
         // A recursive / exponential matcher would overflow the stack or hang
         // here. The iterative two-pointer matcher returns quickly.
         let text = "a".repeat(50_000);
-        assert!(!like_match(&text, "%a%a%a%b"));
+        assert!(!like_match(&text, "%a%a%a%b").unwrap());
     }
 }

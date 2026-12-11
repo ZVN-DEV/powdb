@@ -53,8 +53,8 @@ fn probes() -> Vec<String> {
         "T order .id limit -1",
         // upsert on a non-unique key
         "upsert T on .s { id := 9, s := \"q\" }",
-        // dropping a stored-column index
-        "alter Emp drop index .dept_id",
+        // dropping a stored-column index that does not exist
+        "alter Emp drop index .id",
         // non-scalar expression-index key
         "alter P add index (.j->k)",
         // refresh of an unknown view
