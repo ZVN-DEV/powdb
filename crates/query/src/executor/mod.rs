@@ -2391,29 +2391,7 @@ impl Engine {
                 let result = self.dispatch_readonly(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
-                        let proj_columns: Vec<String> = fields
-                            .iter()
-                            .map(|f| {
-                                f.alias
-                                    .clone()
-                                    .unwrap_or_else(|| projection_output_name(&f.expr))
-                            })
-                            .collect();
-                        let mut cancel = crate::cancel::CancelCheck::new();
-                        let mut proj_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-                        for row in &rows {
-                            cancel.tick()?;
-                            proj_rows.push(
-                                fields
-                                    .iter()
-                                    .map(|f| eval_expr(&f.expr, row, &columns))
-                                    .collect(),
-                            );
-                        }
-                        Ok(QueryResult::Rows {
-                            columns: proj_columns,
-                            rows: proj_rows,
-                        })
+                        plan_exec::project_materialized_rows(columns, rows, fields)
                     }
                     _ => Err("project requires row input".into()),
                 }

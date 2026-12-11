@@ -829,6 +829,7 @@ pub(super) struct CompensatedSum {
 }
 
 impl CompensatedSum {
+    #[inline(always)]
     pub(super) fn add(&mut self, value: f64) {
         let total = self.sum + value;
         if total.is_finite() {
@@ -847,6 +848,7 @@ impl CompensatedSum {
         self.sum = total;
     }
 
+    #[inline(always)]
     pub(super) fn total(&self) -> f64 {
         self.sum + self.compensation
     }

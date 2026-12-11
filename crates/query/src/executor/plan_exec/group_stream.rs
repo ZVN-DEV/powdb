@@ -6,6 +6,7 @@
 //! whose memory is charged to `mem_budget` before allocation.
 
 use std::borrow::{Borrow, Cow};
+use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
@@ -16,10 +17,10 @@ use powdb_storage::table::OnDiskSlot;
 use powdb_storage::types::{fixed_size, is_fixed_size, Schema, TypeId, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ast::{AggFunc, Expr, GroupKey};
+use crate::ast::{AggFunc, BinOp, Expr, GroupKey, Literal};
 use crate::cancel::CancelCheck;
-use crate::executor::compiled::{CompiledPredicate, FastLayout};
-use crate::executor::eval::{contains_subquery, eval_expr, eval_predicate};
+use crate::executor::compiled::{compile_predicate, CompiledPredicate, FastLayout};
+use crate::executor::eval::{contains_subquery, eval_expr, eval_predicate, int_f64_cmp};
 use crate::executor::mem_budget;
 use crate::executor::plan_exec::aggregate::{
     agg_overflow_error, non_numeric_agg_error, resolve_direct_group_expr, CompensatedSum,
@@ -60,7 +61,7 @@ impl CompactBytes {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn as_slice(&self) -> &[u8] {
         match self {
             CompactBytes::Inline { len, buf } => &buf[..*len as usize],
@@ -110,14 +111,14 @@ impl CompactBytes {
 }
 
 impl Borrow<[u8]> for CompactBytes {
-    #[inline]
+    #[inline(always)]
     fn borrow(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
 impl PartialEq for CompactBytes {
-    #[inline]
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
@@ -126,7 +127,7 @@ impl PartialEq for CompactBytes {
 impl Eq for CompactBytes {}
 
 impl Hash for CompactBytes {
-    #[inline]
+    #[inline(always)]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
     }
@@ -199,29 +200,29 @@ impl RawLayout {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn is_null(&self, body: &[u8], col: usize) -> bool {
         (body[self.null_byte[col]] & self.null_mask[col]) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_i64(&self, body: &[u8], ovf: usize, col: usize) -> i64 {
         let off = self.v1_fixed_off[col] + ovf;
         i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int slice"))
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_f64(&self, body: &[u8], ovf: usize, col: usize) -> f64 {
         let off = self.v1_fixed_off[col] + ovf;
         f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float slice"))
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bool(&self, body: &[u8], ovf: usize, col: usize) -> bool {
         body[self.v1_fixed_off[col] + ovf] != 0
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_uuid(&self, body: &[u8], ovf: usize, col: usize) -> [u8; 16] {
         let off = self.v1_fixed_off[col] + ovf;
         body[off..off + 16].try_into().expect("16-byte uuid slice")
@@ -312,7 +313,77 @@ impl RawLayout {
     }
 }
 
-#[inline]
+/// Baked var-column offsets for zero-Vec-indirection reads in tight hot loops.
+#[derive(Clone, Copy)]
+struct VarColSpec {
+    null_byte: usize,
+    null_mask: u8,
+    vi: usize,
+    v1_off_pos: usize,
+    v1_var_data_start: usize,
+    bitmap_size: usize,
+}
+
+impl VarColSpec {
+    fn new(layout: &RawLayout, col: usize) -> Self {
+        let vi = layout.var_idx[col].expect("var column");
+        Self {
+            null_byte: layout.null_byte[col],
+            null_mask: layout.null_mask[col],
+            vi,
+            v1_off_pos: layout.v1_offset_table_start + vi * 2,
+            v1_var_data_start: layout.v1_var_data_start,
+            bitmap_size: layout.bitmap_size,
+        }
+    }
+
+    #[inline(always)]
+    fn is_null(&self, body: &[u8]) -> bool {
+        (body[self.null_byte] & self.null_mask) != 0
+    }
+
+    #[inline(always)]
+    fn read_inline<'a>(&self, body: &'a [u8]) -> &'a [u8] {
+        let off_pos = self.v1_off_pos;
+        let start = u16::from_le_bytes([body[off_pos], body[off_pos + 1]]) as usize;
+        let end = u16::from_le_bytes([body[off_pos + 2], body[off_pos + 3]]) as usize;
+        &body[self.v1_var_data_start + start..self.v1_var_data_start + end]
+    }
+
+    #[inline]
+    fn read_maybe_overflow<'a, const HAS_OVERFLOW: bool>(
+        &self,
+        slot: &OnDiskSlot<'a>,
+        body: &'a [u8],
+        is_v2: bool,
+        ovf: usize,
+        memory_limit: usize,
+    ) -> Result<Cow<'a, [u8]>, QueryError> {
+        if !HAS_OVERFLOW || !is_v2 {
+            return Ok(Cow::Borrowed(self.read_inline(body)));
+        }
+        let off_pos = self.v1_off_pos + ovf;
+        let start = u16::from_le_bytes([body[off_pos], body[off_pos + 1]]) as usize;
+        let end = u16::from_le_bytes([body[off_pos + 2], body[off_pos + 3]]) as usize;
+        let var_data_start = self.v1_var_data_start + ovf;
+        let raw = &body[var_data_start + start..var_data_start + end];
+        let ovf_byte = body[2 + self.bitmap_size + (self.vi >> 3)];
+        if (ovf_byte >> (self.vi & 7)) & 1 != 0 {
+            let stub = OverflowStub::from_bytes(raw).ok_or_else(|| {
+                QueryError::from(StorageError::CorruptData("malformed overflow stub".into()))
+            })?;
+            let needed = usize::try_from(stub.total_len).unwrap_or(usize::MAX);
+            if needed > mem_budget::remaining(memory_limit) {
+                mem_budget::charge(needed, memory_limit)?;
+            }
+            let bytes = slot.read_overflow(&stub)?;
+            return Ok(Cow::Owned(bytes));
+        }
+        Ok(Cow::Borrowed(raw))
+    }
+}
+
+#[inline(always)]
 fn split_row_body<const HAS_OVERFLOW: bool>(
     data: &[u8],
     ovf_bitmap_size: usize,
@@ -323,6 +394,274 @@ fn split_row_body<const HAS_OVERFLOW: bool>(
         (&data[ROW_PREFIX_SIZE..], false, 0)
     } else {
         (data, false, 0)
+    }
+}
+
+/// Compact pre-baked descriptor for an infallible fixed-width aggregate.
+/// Avoids all `RawLayout` `Vec` lookups, `Result` plumbing, and cold match arms
+/// inside tight grouped/constant multi-aggregate scan loops.
+#[derive(Clone, Copy)]
+struct FixedAggPlan {
+    kind: FixedAggKind,
+    null_byte: u16,
+    null_mask: u8,
+    v1_off: u16,
+}
+
+#[derive(Clone, Copy)]
+enum FixedAggKind {
+    CountAll,
+    CountCol,
+    SumInt,
+    AvgInt,
+    SumFloat,
+    AvgFloat,
+    MinInt { is_datetime: bool },
+    MaxInt { is_datetime: bool },
+    MinFloat,
+    MaxFloat,
+    MinBool,
+    MaxBool,
+}
+
+/// Infallible `Copy` accumulator paired 1:1 with [`FixedAggPlan`].
+#[derive(Clone, Copy)]
+enum FixedAcc {
+    Count(i64),
+    SumInt { sum: i128, seen: bool },
+    AvgInt { sum: i128, count: u64 },
+    SumFloat { sum: CompensatedSum, seen: bool },
+    AvgFloat { sum: CompensatedSum, count: u64 },
+    ExtInt(Option<i64>),
+    ExtFloat(Option<f64>),
+    ExtBool(Option<bool>),
+}
+
+impl FixedAggPlan {
+    fn try_from_agg_plan(plan: &AggPlan, layout: &RawLayout) -> Option<Self> {
+        let make = |kind: FixedAggKind, col: usize| -> Option<Self> {
+            let null_byte = u16::try_from(layout.null_byte[col]).ok()?;
+            let v1_off = u16::try_from(layout.v1_fixed_off[col]).ok()?;
+            Some(Self {
+                kind,
+                null_byte,
+                null_mask: layout.null_mask[col],
+                v1_off,
+            })
+        };
+        match *plan {
+            AggPlan::CountAll => Some(Self {
+                kind: FixedAggKind::CountAll,
+                null_byte: 0,
+                null_mask: 0,
+                v1_off: 0,
+            }),
+            AggPlan::CountCol { col } => Some(Self {
+                kind: FixedAggKind::CountCol,
+                null_byte: u16::try_from(layout.null_byte[col]).ok()?,
+                null_mask: layout.null_mask[col],
+                v1_off: 0,
+            }),
+            AggPlan::SumInt { col } => make(FixedAggKind::SumInt, col),
+            AggPlan::AvgInt { col } => make(FixedAggKind::AvgInt, col),
+            AggPlan::SumFloat { col } => make(FixedAggKind::SumFloat, col),
+            AggPlan::AvgFloat { col } => make(FixedAggKind::AvgFloat, col),
+            AggPlan::MinInt { col } => make(FixedAggKind::MinInt { is_datetime: false }, col),
+            AggPlan::MaxInt { col } => make(FixedAggKind::MaxInt { is_datetime: false }, col),
+            AggPlan::MinDateTime { col } => make(FixedAggKind::MinInt { is_datetime: true }, col),
+            AggPlan::MaxDateTime { col } => make(FixedAggKind::MaxInt { is_datetime: true }, col),
+            AggPlan::MinFloat { col } => make(FixedAggKind::MinFloat, col),
+            AggPlan::MaxFloat { col } => make(FixedAggKind::MaxFloat, col),
+            AggPlan::MinBool { col } => make(FixedAggKind::MinBool, col),
+            AggPlan::MaxBool { col } => make(FixedAggKind::MaxBool, col),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn new_acc(&self) -> FixedAcc {
+        match self.kind {
+            FixedAggKind::CountAll | FixedAggKind::CountCol => FixedAcc::Count(0),
+            FixedAggKind::SumInt => FixedAcc::SumInt {
+                sum: 0,
+                seen: false,
+            },
+            FixedAggKind::AvgInt => FixedAcc::AvgInt { sum: 0, count: 0 },
+            FixedAggKind::SumFloat => FixedAcc::SumFloat {
+                sum: CompensatedSum::default(),
+                seen: false,
+            },
+            FixedAggKind::AvgFloat => FixedAcc::AvgFloat {
+                sum: CompensatedSum::default(),
+                count: 0,
+            },
+            FixedAggKind::MinInt { .. } | FixedAggKind::MaxInt { .. } => FixedAcc::ExtInt(None),
+            FixedAggKind::MinFloat | FixedAggKind::MaxFloat => FixedAcc::ExtFloat(None),
+            FixedAggKind::MinBool | FixedAggKind::MaxBool => FixedAcc::ExtBool(None),
+        }
+    }
+
+    fn finalize(&self, acc: FixedAcc) -> Result<Value, QueryError> {
+        Ok(match (self.kind, acc) {
+            (FixedAggKind::CountAll | FixedAggKind::CountCol, FixedAcc::Count(c)) => Value::Int(c),
+            (FixedAggKind::SumInt, FixedAcc::SumInt { sum, seen }) => {
+                if !seen {
+                    Value::Empty
+                } else {
+                    Value::Int(i64::try_from(sum).map_err(|_| agg_overflow_error("sum"))?)
+                }
+            }
+            (FixedAggKind::AvgInt, FixedAcc::AvgInt { sum, count }) => {
+                if count == 0 {
+                    Value::Empty
+                } else {
+                    Value::Float((sum as f64) / (count as f64))
+                }
+            }
+            (FixedAggKind::SumFloat, FixedAcc::SumFloat { sum, seen }) => {
+                if !seen {
+                    Value::Empty
+                } else {
+                    Value::Float(sum.total() + 0.0)
+                }
+            }
+            (FixedAggKind::AvgFloat, FixedAcc::AvgFloat { sum, count }) => {
+                if count == 0 {
+                    Value::Empty
+                } else {
+                    Value::Float((sum.total() + 0.0) / (count as f64))
+                }
+            }
+            (
+                FixedAggKind::MinInt { is_datetime } | FixedAggKind::MaxInt { is_datetime },
+                FixedAcc::ExtInt(v),
+            ) => match v {
+                None => Value::Empty,
+                Some(x) if is_datetime => Value::DateTime(x),
+                Some(x) => Value::Int(x),
+            },
+            (FixedAggKind::MinFloat | FixedAggKind::MaxFloat, FixedAcc::ExtFloat(v)) => {
+                v.map(Value::Float).unwrap_or(Value::Empty)
+            }
+            (FixedAggKind::MinBool | FixedAggKind::MaxBool, FixedAcc::ExtBool(v)) => {
+                v.map(Value::Bool).unwrap_or(Value::Empty)
+            }
+            _ => unreachable!("FixedAggPlan and FixedAcc always match"),
+        })
+    }
+}
+
+/// Tight, infallible fixed-width multi-aggregate updater. No `RawLayout` Vec
+/// indirections, no `Result` error branches, and `i128` accumulation cannot
+/// overflow within `< 2^64` rows (final `i64` conversion checks overflow once).
+#[inline(always)]
+fn update_fixed_accs<const HAS_OVERFLOW: bool>(
+    plans: &[FixedAggPlan],
+    accs: &mut [FixedAcc],
+    body: &[u8],
+    ovf: usize,
+) {
+    let shift = if HAS_OVERFLOW { ovf } else { 0 };
+    for (plan, acc) in plans.iter().zip(accs.iter_mut()) {
+        match (plan.kind, acc) {
+            (FixedAggKind::CountAll, FixedAcc::Count(c)) => {
+                *c += 1;
+            }
+            (FixedAggKind::CountCol, FixedAcc::Count(c)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    *c += 1;
+                }
+            }
+            (FixedAggKind::SumInt, FixedAcc::SumInt { sum, seen }) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                    *sum += i128::from(v);
+                    *seen = true;
+                }
+            }
+            (FixedAggKind::AvgInt, FixedAcc::AvgInt { sum, count }) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                    *sum += i128::from(v);
+                    *count += 1;
+                }
+            }
+            (FixedAggKind::SumFloat, FixedAcc::SumFloat { sum, seen }) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v =
+                        f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                    sum.add(v);
+                    *seen = true;
+                }
+            }
+            (FixedAggKind::AvgFloat, FixedAcc::AvgFloat { sum, count }) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v =
+                        f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                    sum.add(v);
+                    *count += 1;
+                }
+            }
+            (FixedAggKind::MinInt { .. }, FixedAcc::ExtInt(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                    if cur.is_none_or(|c| v < c) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            (FixedAggKind::MaxInt { .. }, FixedAcc::ExtInt(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                    if cur.is_none_or(|c| v > c) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            (FixedAggKind::MinFloat, FixedAcc::ExtFloat(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v =
+                        f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                    if cur.is_none_or(|c| v.total_cmp(&c).is_lt()) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            (FixedAggKind::MaxFloat, FixedAcc::ExtFloat(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let off = plan.v1_off as usize + shift;
+                    let v =
+                        f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                    if cur.is_none_or(|c| v.total_cmp(&c).is_gt()) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            (FixedAggKind::MinBool, FixedAcc::ExtBool(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let v = body[plan.v1_off as usize + shift] != 0;
+                    if cur.is_none_or(|c| !v && c) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            (FixedAggKind::MaxBool, FixedAcc::ExtBool(cur)) => {
+                if (body[plan.null_byte as usize] & plan.null_mask) == 0 {
+                    let v = body[plan.v1_off as usize + shift] != 0;
+                    if cur.is_none_or(|c| v && !c) {
+                        *cur = Some(v);
+                    }
+                }
+            }
+            _ => unreachable!("FixedAggPlan and FixedAcc always match"),
+        }
     }
 }
 
@@ -842,7 +1181,6 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                     *col,
                     memory_limit,
                 )?;
-                let norm = normalize_utf8_bytes(&raw);
                 let set = match set_opt {
                     Some(s) => s,
                     None => {
@@ -853,11 +1191,14 @@ fn update_acc<const HAS_OVERFLOW: bool>(
                         set_opt.insert(Box::new(FxHashSet::default()))
                     }
                 };
-                if !set.contains(norm.as_ref()) {
-                    let bytes = hash_set_entry_bytes::<CompactBytes>()
-                        .saturating_add(CompactBytes::estimated_heap_bytes_for(norm.len()));
-                    mem_budget::charge(bytes, memory_limit)?;
-                    set.insert(CompactBytes::from_slice(&norm));
+                if !set.contains(raw.as_ref()) {
+                    let norm = normalize_utf8_bytes(&raw);
+                    if !set.contains(norm.as_ref()) {
+                        let bytes = hash_set_entry_bytes::<CompactBytes>()
+                            .saturating_add(CompactBytes::estimated_heap_bytes_for(norm.len()));
+                        mem_budget::charge(bytes, memory_limit)?;
+                        set.insert(CompactBytes::from_slice(&norm));
+                    }
                 }
             }
         }
@@ -1018,6 +1359,220 @@ fn finalize_acc(plan: &AggPlan, acc: TypedAcc) -> Result<Value, QueryError> {
     })
 }
 
+/// Zero-vtable inline filter for single-column fixed-width predicates.
+/// Operates directly on the already-parsed `(body, ovf)` so v0, v1, and v2 rows
+/// all take the exact same fast path without re-parsing `PROW` or calling a
+/// boxed closure.
+#[derive(Clone, Copy)]
+enum InlineFilter {
+    IntCmp {
+        null_byte: usize,
+        null_mask: u8,
+        v1_off: usize,
+        op: CmpOp,
+        lit: i64,
+    },
+    /// Fast IEEE float compare for finite non-zero literals (identical to
+    /// `is_nan` + `total_cmp` across all 2^64 bit patterns because `-0.0` vs
+    /// `+0.0` cannot match a non-zero literal and IEEE `NaN <op> lit` is false
+    /// except `!=` which is true).
+    FloatCmpFast {
+        null_byte: usize,
+        null_mask: u8,
+        v1_off: usize,
+        op: CmpOp,
+        lit: f64,
+    },
+    /// Exact `is_nan` + `total_cmp` fallback for `0.0` / `-0.0` / `NaN` literals.
+    FloatCmpTotal {
+        null_byte: usize,
+        null_mask: u8,
+        v1_off: usize,
+        op: CmpOp,
+        lit: f64,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Gt,
+    Lte,
+    Gte,
+}
+
+impl CmpOp {
+    fn from_binop(op: BinOp) -> Option<Self> {
+        match op {
+            BinOp::Eq => Some(CmpOp::Eq),
+            BinOp::Neq => Some(CmpOp::Neq),
+            BinOp::Lt => Some(CmpOp::Lt),
+            BinOp::Gt => Some(CmpOp::Gt),
+            BinOp::Lte => Some(CmpOp::Lte),
+            BinOp::Gte => Some(CmpOp::Gte),
+            _ => None,
+        }
+    }
+
+    fn flip(self) -> Self {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Lte => CmpOp::Gte,
+            CmpOp::Gte => CmpOp::Lte,
+            other => other,
+        }
+    }
+}
+
+impl InlineFilter {
+    #[inline(always)]
+    fn matches<const HAS_OVERFLOW: bool>(&self, body: &[u8], ovf: usize) -> bool {
+        let shift = if HAS_OVERFLOW { ovf } else { 0 };
+        match *self {
+            InlineFilter::IntCmp {
+                null_byte,
+                null_mask,
+                v1_off,
+                op,
+                lit,
+            } => {
+                let off = v1_off + shift;
+                if body.len() < off + 8 || (body[null_byte] & null_mask) != 0 {
+                    return false;
+                }
+                let v = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                match op {
+                    CmpOp::Eq => v == lit,
+                    CmpOp::Neq => v != lit,
+                    CmpOp::Lt => v < lit,
+                    CmpOp::Gt => v > lit,
+                    CmpOp::Lte => v <= lit,
+                    CmpOp::Gte => v >= lit,
+                }
+            }
+            InlineFilter::FloatCmpFast {
+                null_byte,
+                null_mask,
+                v1_off,
+                op,
+                lit,
+            } => {
+                let off = v1_off + shift;
+                if body.len() < off + 8 || (body[null_byte] & null_mask) != 0 {
+                    return false;
+                }
+                let v = f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                match op {
+                    CmpOp::Eq => v == lit,
+                    CmpOp::Neq => v != lit,
+                    CmpOp::Lt => v < lit,
+                    CmpOp::Gt => v > lit,
+                    CmpOp::Lte => v <= lit,
+                    CmpOp::Gte => v >= lit,
+                }
+            }
+            InlineFilter::FloatCmpTotal {
+                null_byte,
+                null_mask,
+                v1_off,
+                op,
+                lit,
+            } => {
+                let off = v1_off + shift;
+                if body.len() < off + 8 || (body[null_byte] & null_mask) != 0 {
+                    return false;
+                }
+                let v = f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"));
+                if v.is_nan() || lit.is_nan() {
+                    return matches!(op, CmpOp::Neq);
+                }
+                let ord = v.total_cmp(&lit);
+                match op {
+                    CmpOp::Eq => ord.is_eq(),
+                    CmpOp::Neq => !ord.is_eq(),
+                    CmpOp::Lt => ord.is_lt(),
+                    CmpOp::Gt => ord.is_gt(),
+                    CmpOp::Lte => !ord.is_gt(),
+                    CmpOp::Gte => !ord.is_lt(),
+                }
+            }
+        }
+    }
+}
+
+fn try_build_inline_filter(
+    expr: &Expr,
+    columns: &[String],
+    layout: &RawLayout,
+    schema: &Schema,
+) -> Option<InlineFilter> {
+    let Expr::BinaryOp(left, op, right) = expr else {
+        return None;
+    };
+    let cmp_op = CmpOp::from_binop(*op)?;
+
+    let (name, lit_expr, cmp_op) = match (left.as_ref(), right.as_ref()) {
+        (Expr::Field(name), lit @ Expr::Literal(_)) => (name, lit, cmp_op),
+        (lit @ Expr::Literal(_), Expr::Field(name)) => (name, lit, cmp_op.flip()),
+        _ => return None,
+    };
+
+    let col = columns.iter().position(|c| c == name)?;
+    let null_byte = layout.null_byte[col];
+    let null_mask = layout.null_mask[col];
+    let v1_off = layout.v1_fixed_off[col];
+
+    match (schema.columns[col].type_id, lit_expr) {
+        (TypeId::Int | TypeId::DateTime, Expr::Literal(Literal::Int(lit))) => {
+            Some(InlineFilter::IntCmp {
+                null_byte,
+                null_mask,
+                v1_off,
+                op: cmp_op,
+                lit: *lit,
+            })
+        }
+        (TypeId::Float, Expr::Literal(Literal::Float(lit))) => {
+            let lit = *lit;
+            if !lit.is_nan() && lit != 0.0 {
+                Some(InlineFilter::FloatCmpFast {
+                    null_byte,
+                    null_mask,
+                    v1_off,
+                    op: cmp_op,
+                    lit,
+                })
+            } else {
+                Some(InlineFilter::FloatCmpTotal {
+                    null_byte,
+                    null_mask,
+                    v1_off,
+                    op: cmp_op,
+                    lit,
+                })
+            }
+        }
+        (TypeId::Float, Expr::Literal(Literal::Int(v))) => {
+            let w = *v as f64;
+            if *v != 0 && int_f64_cmp(*v, w) == Ordering::Equal {
+                Some(InlineFilter::FloatCmpFast {
+                    null_byte,
+                    null_mask,
+                    v1_off,
+                    op: cmp_op,
+                    lit: w,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn expr_is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::ValueLit(_) | Expr::Null => true,
@@ -1173,6 +1728,8 @@ fn build_agg_plan(
 /// Fused filter evaluator for streaming scans.
 enum StreamFilter<'a> {
     None,
+    /// Inline fixed-width comparison with zero indirect call overhead.
+    Inline(InlineFilter),
     /// Compiled predicate safe for every row (either table has no overflow, or
     /// predicate only references fixed columns which never spill).
     Compiled(CompiledPredicate),
@@ -1210,6 +1767,7 @@ impl<'a> StreamFilter<'a> {
     ) -> Result<bool, QueryError> {
         match self {
             StreamFilter::None => Ok(true),
+            StreamFilter::Inline(f) => Ok(f.matches::<HAS_OVERFLOW>(body, ovf)),
             StreamFilter::Compiled(pred) => Ok(pred(data)),
             StreamFilter::CompiledWithV2Fallback {
                 compiled,
@@ -1249,6 +1807,13 @@ impl<'a> StreamFilter<'a> {
             }
         }
     }
+
+    fn needs_scratch(&self) -> bool {
+        matches!(
+            self,
+            StreamFilter::CompiledWithV2Fallback { .. } | StreamFilter::Selective { .. }
+        )
+    }
 }
 
 /// Shared execution context passed into the specialized streaming scan loops.
@@ -1261,6 +1826,7 @@ struct StreamCtx<'a> {
     keys: &'a [GroupKey],
     aggregates: &'a [GroupAgg],
     agg_plans: Vec<AggPlan>,
+    fixed_plans: Option<Vec<FixedAggPlan>>,
     having: &'a Option<Expr>,
     filter: StreamFilter<'a>,
     scratch_cols: Vec<usize>,
@@ -1293,6 +1859,144 @@ impl BytesKeyKind {
             BytesKeyKind::Json => key.into_json_value(),
         }
     }
+}
+
+/// Run a streaming on-disk scan with the filter check monomorphized outside the
+/// hot loop so unfiltered scans pay zero filter overhead and inline int/float
+/// filters execute with zero indirect calls.
+fn scan_filtered_rows<const HAS_OVERFLOW: bool>(
+    engine: &Engine,
+    ctx: &StreamCtx<'_>,
+    mut on_row: impl FnMut(&OnDiskSlot<'_>, &[u8], bool, usize) -> Result<(), QueryError>,
+) -> Result<(), QueryError> {
+    let poll_cancel = crate::cancel::has_active_install();
+    let mut cancel = CancelCheck::new();
+    let mut error: Option<QueryError> = None;
+    let ovf_bitmap_size = ctx.layout.ovf_bitmap_size;
+
+    match &ctx.filter {
+        StreamFilter::None => {
+            engine
+                .catalog
+                .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
+                    if poll_cancel {
+                        if let Err(err) = cancel.tick() {
+                            error = Some(err);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    let (body, is_v2, ovf) =
+                        split_row_body::<HAS_OVERFLOW>(slot.bytes(), ovf_bitmap_size);
+                    if let Err(err) = on_row(&slot, body, is_v2, ovf) {
+                        error = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(QueryError::from_storage_io)?;
+        }
+        StreamFilter::Inline(inline) => {
+            let filter = *inline;
+            engine
+                .catalog
+                .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
+                    if poll_cancel {
+                        if let Err(err) = cancel.tick() {
+                            error = Some(err);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    let (body, is_v2, ovf) =
+                        split_row_body::<HAS_OVERFLOW>(slot.bytes(), ovf_bitmap_size);
+                    if !filter.matches::<HAS_OVERFLOW>(body, ovf) {
+                        return ControlFlow::Continue(());
+                    }
+                    if let Err(err) = on_row(&slot, body, is_v2, ovf) {
+                        error = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(QueryError::from_storage_io)?;
+        }
+        StreamFilter::Compiled(pred) => {
+            engine
+                .catalog
+                .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
+                    if poll_cancel {
+                        if let Err(err) = cancel.tick() {
+                            error = Some(err);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    let data = slot.bytes();
+                    if !pred(data) {
+                        return ControlFlow::Continue(());
+                    }
+                    let (body, is_v2, ovf) = split_row_body::<HAS_OVERFLOW>(data, ovf_bitmap_size);
+                    if let Err(err) = on_row(&slot, body, is_v2, ovf) {
+                        error = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(QueryError::from_storage_io)?;
+        }
+        StreamFilter::CompiledWithV2Fallback { .. } | StreamFilter::Selective { .. } => {
+            let mut pred_scratch =
+                make_scratch_if(ctx.filter.needs_scratch(), ctx.schema.columns.len());
+            engine
+                .catalog
+                .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
+                    #[cfg(feature = "testing")]
+                    crate::executor::work_stats::record_seq_row();
+                    if poll_cancel {
+                        if let Err(err) = cancel.tick() {
+                            error = Some(err);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    let data = slot.bytes();
+                    let (body, is_v2, ovf) = split_row_body::<HAS_OVERFLOW>(data, ovf_bitmap_size);
+                    match ctx.filter.matches::<HAS_OVERFLOW>(
+                        data,
+                        &slot,
+                        body,
+                        is_v2,
+                        ovf,
+                        ctx.schema,
+                        &ctx.layout,
+                        &ctx.columns,
+                        &mut pred_scratch,
+                        ctx.memory_limit,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => return ControlFlow::Continue(()),
+                        Err(err) => {
+                            error = Some(err);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    if let Err(err) = on_row(&slot, body, is_v2, ovf) {
+                        error = Some(err);
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(QueryError::from_storage_io)?;
+        }
+    }
+
+    if let Some(err) = error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl Engine {
@@ -1433,8 +2137,6 @@ impl Engine {
             }
         };
 
-        // Collect columns that expression-valued keys or expression-valued
-        // aggregates require in the reusable scratch row.
         let mut scratch_cols: Vec<usize> = Vec::new();
         if let KeyStrategy::MultiOrExpr { ref key_cols } = key_strategy {
             for (k, col_opt) in keys.iter().zip(key_cols) {
@@ -1451,48 +2153,54 @@ impl Engine {
         scratch_cols.sort_unstable();
         scratch_cols.dedup();
 
+        let layout = RawLayout::new(schema);
+        let fixed_plans: Option<Vec<FixedAggPlan>> = agg_plans
+            .iter()
+            .map(|p| FixedAggPlan::try_from_agg_plan(p, &layout))
+            .collect();
+
         let has_overflow = self.catalog.table_has_overflow(table);
         let filter = match predicate {
             None => StreamFilter::None,
             Some(pred) => {
-                // `compile_predicate` only matches bare `Expr::Field` against
-                // schema column names. For `SeqScan` we compile directly;
-                // `AliasScan` or non-compilable shapes stream with selective decode.
-                let compiled = if alias.is_none() {
-                    let fast = FastLayout::new(schema);
-                    self.compile_predicate_unless_forced(
-                        "aggregate:stream-group-by:predicate",
-                        pred,
-                        &columns,
-                        &fast,
-                        schema,
-                    )
-                } else {
-                    None
-                };
-                match compiled {
-                    Some(cp) => {
-                        if has_overflow && expr_forces_generic_on_overflow(pred, schema) {
-                            let mut cols = Vec::new();
-                            collect_expr_col_indices(pred, &columns, &mut cols);
-                            cols.sort_unstable();
-                            cols.dedup();
-                            StreamFilter::CompiledWithV2Fallback {
-                                compiled: cp,
-                                expr: pred,
-                                cols,
+                if alias.is_none()
+                    && !self.generic_path_forced("aggregate:stream-group-by:predicate")
+                {
+                    if let Some(inline) = try_build_inline_filter(pred, &columns, &layout, schema) {
+                        StreamFilter::Inline(inline)
+                    } else {
+                        let fast = FastLayout::new(schema);
+                        match compile_predicate(pred, &columns, &fast, schema) {
+                            Some(cp) => {
+                                if has_overflow && expr_forces_generic_on_overflow(pred, schema) {
+                                    let mut cols = Vec::new();
+                                    collect_expr_col_indices(pred, &columns, &mut cols);
+                                    cols.sort_unstable();
+                                    cols.dedup();
+                                    StreamFilter::CompiledWithV2Fallback {
+                                        compiled: cp,
+                                        expr: pred,
+                                        cols,
+                                    }
+                                } else {
+                                    StreamFilter::Compiled(cp)
+                                }
                             }
-                        } else {
-                            StreamFilter::Compiled(cp)
+                            None => {
+                                let mut cols = Vec::new();
+                                collect_expr_col_indices(pred, &columns, &mut cols);
+                                cols.sort_unstable();
+                                cols.dedup();
+                                StreamFilter::Selective { expr: pred, cols }
+                            }
                         }
                     }
-                    None => {
-                        let mut cols = Vec::new();
-                        collect_expr_col_indices(pred, &columns, &mut cols);
-                        cols.sort_unstable();
-                        cols.dedup();
-                        StreamFilter::Selective { expr: pred, cols }
-                    }
+                } else {
+                    let mut cols = Vec::new();
+                    collect_expr_col_indices(pred, &columns, &mut cols);
+                    cols.sort_unstable();
+                    cols.dedup();
+                    StreamFilter::Selective { expr: pred, cols }
                 }
             }
         };
@@ -1526,12 +2234,13 @@ impl Engine {
         let ctx = StreamCtx {
             table,
             schema,
-            layout: RawLayout::new(schema),
+            layout,
             columns,
             out_columns,
             keys,
             aggregates,
             agg_plans,
+            fixed_plans,
             having,
             filter,
             scratch_cols,
@@ -1558,11 +2267,40 @@ impl Engine {
 
         match strategy {
             KeyStrategy::Constant(const_keys) => {
+                if let Some(fixed_plans) = ctx.fixed_plans.as_deref() {
+                    return self.stream_constant_fixed::<HAS_OVERFLOW>(
+                        &ctx,
+                        const_keys,
+                        fixed_plans,
+                    );
+                }
+                if ctx.agg_plans.len() == 1 {
+                    match ctx.agg_plans[0] {
+                        AggPlan::MaxStr { col } => {
+                            return self.stream_constant_extreme_str::<HAS_OVERFLOW>(
+                                &ctx, const_keys, col, false,
+                            );
+                        }
+                        AggPlan::MinStr { col } => {
+                            return self.stream_constant_extreme_str::<HAS_OVERFLOW>(
+                                &ctx, const_keys, col, true,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 self.stream_constant_group::<HAS_OVERFLOW>(&ctx, const_keys)
             }
             KeyStrategy::SingleInt { col, is_datetime } => {
                 if count_all_only {
                     self.stream_single_int_count_only::<HAS_OVERFLOW>(&ctx, col, is_datetime)
+                } else if let Some(fixed_plans) = ctx.fixed_plans.as_deref() {
+                    self.stream_single_int_fixed::<HAS_OVERFLOW>(
+                        &ctx,
+                        col,
+                        is_datetime,
+                        fixed_plans,
+                    )
                 } else {
                     self.stream_single_int_multi::<HAS_OVERFLOW>(&ctx, col, is_datetime)
                 }
@@ -1570,6 +2308,8 @@ impl Engine {
             KeyStrategy::SingleBytes { col, kind } => {
                 if count_all_only {
                     self.stream_single_bytes_count_only::<HAS_OVERFLOW>(&ctx, col, kind)
+                } else if let Some(fixed_plans) = ctx.fixed_plans.as_deref() {
+                    self.stream_single_bytes_fixed::<HAS_OVERFLOW>(&ctx, col, kind, fixed_plans)
                 } else {
                     self.stream_single_bytes_multi::<HAS_OVERFLOW>(&ctx, col, kind)
                 }
@@ -1589,8 +2329,114 @@ impl Engine {
         }
     }
 
-    /// Constant-key or zero-key group: zero hash table overhead, single flat
-    /// accumulator vector.
+    /// Constant-key fixed-width multi-aggregate fast loop (e.g. `group 1` with
+    /// count/sum/avg/min/max over fixed columns).
+    fn stream_constant_fixed<const HAS_OVERFLOW: bool>(
+        &self,
+        ctx: &StreamCtx<'_>,
+        const_keys: Vec<Value>,
+        fixed_plans: &[FixedAggPlan],
+    ) -> Result<QueryResult, QueryError> {
+        let mut accs: Vec<FixedAcc> = fixed_plans.iter().map(FixedAggPlan::new_acc).collect();
+        let mut seen = false;
+
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
+            seen = true;
+            update_fixed_accs::<HAS_OVERFLOW>(fixed_plans, &mut accs, body, ovf);
+            Ok(())
+        })?;
+
+        let mut rows = Vec::new();
+        if seen {
+            let mut row = Vec::with_capacity(const_keys.len() + fixed_plans.len());
+            row.extend(const_keys);
+            for (plan, acc) in fixed_plans.iter().zip(accs) {
+                row.push(plan.finalize(acc)?);
+            }
+            if ctx
+                .having
+                .as_ref()
+                .is_none_or(|h| eval_predicate(h, &row, &ctx.out_columns))
+            {
+                rows.push(row);
+            }
+        }
+        Ok(QueryResult::Rows {
+            columns: ctx.out_columns.clone(),
+            rows,
+        })
+    }
+
+    /// Single-aggregate `min(.str)` / `max(.str)` constant-group fast loop.
+    /// Uses a 1-byte ASCII fast-reject check so >90% of rows skip UTF-8
+    /// validation and full byte comparisons entirely.
+    fn stream_constant_extreme_str<const HAS_OVERFLOW: bool>(
+        &self,
+        ctx: &StreamCtx<'_>,
+        const_keys: Vec<Value>,
+        col: usize,
+        is_min: bool,
+    ) -> Result<QueryResult, QueryError> {
+        let spec = VarColSpec::new(&ctx.layout, col);
+        let mut best: Option<Vec<u8>> = None;
+        let mut seen = false;
+
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            seen = true;
+            if spec.is_null(body) {
+                return Ok(());
+            }
+            let raw =
+                spec.read_maybe_overflow::<HAS_OVERFLOW>(slot, body, is_v2, ovf, ctx.memory_limit)?;
+            let slice = raw.as_ref();
+            if let Some(cur) = best.as_deref() {
+                // Fast ASCII leading-byte reject: an ASCII byte (< 0x80) never
+                // turns into U+FFFD (0xEF) under lossy UTF-8 decoding, so if
+                // byte 0 already loses we skip scanning the rest of the string.
+                if let (Some(&b0), Some(&c0)) = (slice.first(), cur.first()) {
+                    if !is_min && b0 < 0x80 && b0 < c0 {
+                        return Ok(());
+                    }
+                    if is_min && c0 < 0x80 && b0 > c0 {
+                        return Ok(());
+                    }
+                }
+            }
+            let norm = normalize_utf8_bytes(slice);
+            update_ext_bytes(&mut best, &norm, is_min, false, ctx.memory_limit)
+        })?;
+
+        let mut rows = Vec::new();
+        if seen {
+            let mut row = Vec::with_capacity(const_keys.len() + 1);
+            row.extend(const_keys);
+            let val = match best {
+                None => Value::Empty,
+                Some(bytes) => {
+                    let s = match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    };
+                    Value::Str(s)
+                }
+            };
+            row.push(val);
+            if ctx
+                .having
+                .as_ref()
+                .is_none_or(|h| eval_predicate(h, &row, &ctx.out_columns))
+            {
+                rows.push(row);
+            }
+        }
+        Ok(QueryResult::Rows {
+            columns: ctx.out_columns.clone(),
+            rows,
+        })
+    }
+
+    /// General constant-key or zero-key group (mixed fixed/var/distinct/expr
+    /// aggregates).
     fn stream_constant_group<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
@@ -1598,93 +2444,21 @@ impl Engine {
     ) -> Result<QueryResult, QueryError> {
         let mut accs: Vec<TypedAcc> = ctx.agg_plans.iter().map(AggPlan::new_acc).collect();
         let mut seen = false;
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                seen = true;
-                if !ctx.scratch_cols.is_empty() {
-                    for &ci in &ctx.scratch_cols {
-                        match ctx.layout.decode_value::<HAS_OVERFLOW>(
-                            ctx.schema,
-                            &slot,
-                            body,
-                            is_v2,
-                            ovf,
-                            ci,
-                            ctx.memory_limit,
-                        ) {
-                            Ok(v) => expr_scratch[ci] = v,
-                            Err(err) => {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                        }
-                    }
-                }
-                for (plan, acc) in ctx.agg_plans.iter().zip(accs.iter_mut()) {
-                    if let Err(err) = update_acc::<HAS_OVERFLOW>(
-                        plan,
-                        acc,
-                        &ctx.layout,
-                        &slot,
-                        body,
-                        is_v2,
-                        ovf,
-                        ctx.aggregates,
-                        &ctx.columns,
-                        &expr_scratch,
-                        ctx.memory_limit,
-                    ) {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            seen = true;
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs,
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         let mut rows = Vec::new();
         if seen {
@@ -1708,7 +2482,6 @@ impl Engine {
     }
 
     /// Single `Int`/`DateTime` group key with only `count(*)` (or 0) aggregates.
-    /// Stores `(first_seen_order, count)` inline in the map value.
     fn stream_single_int_count_only<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
@@ -1718,84 +2491,39 @@ impl Engine {
         let mut map: FxHashMap<i64, (u32, i64)> = FxHashMap::default();
         let mut null_group: Option<(u32, i64)> = None;
         let mut next_order: u32 = 0;
+        let key_null_byte = ctx.layout.null_byte[key_col];
+        let key_null_mask = ctx.layout.null_mask[key_col];
+        let key_v1_off = ctx.layout.v1_fixed_off[key_col];
         let out_row_base = std::mem::size_of::<Vec<Value>>()
             .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
         let entry_bytes = hash_map_entry_bytes::<i64, (u32, i64)>().saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
+            if (body[key_null_byte] & key_null_mask) != 0 {
+                match &mut null_group {
+                    Some(entry) => entry.1 += 1,
+                    None => {
+                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        null_group = Some((next_order, 1));
+                        next_order += 1;
                     }
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+            } else {
+                let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
+                let key = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                match map.entry(key) {
+                    Entry::Occupied(mut occ) => {
+                        occ.get_mut().1 += 1;
+                    }
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        vac.insert((next_order, 1));
+                        next_order += 1;
                     }
                 }
-                if ctx.layout.is_null(body, key_col) {
-                    match &mut null_group {
-                        Some(entry) => entry.1 += 1,
-                        None => {
-                            if let Err(err) = mem_budget::charge(entry_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            null_group = Some((next_order, 1));
-                            next_order += 1;
-                        }
-                    }
-                } else {
-                    let key = ctx.layout.read_i64(body, ovf, key_col);
-                    match map.entry(key) {
-                        Entry::Occupied(mut occ) => {
-                            occ.get_mut().1 += 1;
-                        }
-                        Entry::Vacant(vac) => {
-                            if let Err(err) = mem_budget::charge(entry_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            vac.insert((next_order, 1));
-                            next_order += 1;
-                        }
-                    }
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            }
+            Ok(())
+        })?;
 
         finalize_count_only_groups(
             next_order as usize,
@@ -1812,15 +2540,87 @@ impl Engine {
         )
     }
 
+    /// Single `Int`/`DateTime` group key with fixed-width multi-aggregates.
+    fn stream_single_int_fixed<const HAS_OVERFLOW: bool>(
+        &self,
+        ctx: &StreamCtx<'_>,
+        key_col: usize,
+        is_datetime: bool,
+        fixed_plans: &[FixedAggPlan],
+    ) -> Result<QueryResult, QueryError> {
+        let stride = fixed_plans.len();
+        let mut map: FxHashMap<i64, u32> = FxHashMap::default();
+        let mut null_group: Option<u32> = None;
+        let mut accs: Vec<FixedAcc> = Vec::new();
+        let mut next_group: u32 = 0;
+        let key_null_byte = ctx.layout.null_byte[key_col];
+        let key_null_mask = ctx.layout.null_mask[key_col];
+        let key_v1_off = ctx.layout.v1_fixed_off[key_col];
+        let out_row_base = std::mem::size_of::<Vec<Value>>()
+            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
+        let group_bytes = hash_map_entry_bytes::<i64, u32>()
+            .saturating_add(stride.saturating_mul(std::mem::size_of::<FixedAcc>() * 2))
+            .saturating_add(out_row_base);
+
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
+            let gid = if (body[key_null_byte] & key_null_mask) != 0 {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        null_group = Some(g);
+                        accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
+                        g
+                    }
+                }
+            } else {
+                let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
+                let key = i64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte int"));
+                match map.entry(key) {
+                    Entry::Occupied(occ) => *occ.get(),
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        vac.insert(g);
+                        accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
+                        g
+                    }
+                }
+            };
+            let base = gid as usize * stride;
+            update_fixed_accs::<HAS_OVERFLOW>(
+                fixed_plans,
+                &mut accs[base..base + stride],
+                body,
+                ovf,
+            );
+            Ok(())
+        })?;
+
+        let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
+        for (k, g) in map {
+            ordered_keys[g as usize] = if is_datetime {
+                Value::DateTime(k)
+            } else {
+                Value::Int(k)
+            };
+        }
+        finalize_single_key_fixed_groups(ordered_keys, accs, fixed_plans, ctx)
+    }
+
     /// Single `Str`/`Bytes`/`Json` group key with only `count(*)` (or 0)
-    /// aggregates. Probes by `&[u8]` with zero allocation on cache hits and
-    /// inline storage for keys <= 22 bytes.
+    /// aggregates. Probes directly by raw `&[u8]` without UTF-8 validation on
+    /// cache hits; normalizes UTF-8 only on cache misses.
     fn stream_single_bytes_count_only<const HAS_OVERFLOW: bool>(
         &self,
         ctx: &StreamCtx<'_>,
         key_col: usize,
         kind: BytesKeyKind,
     ) -> Result<QueryResult, QueryError> {
+        let key_spec = VarColSpec::new(&ctx.layout, key_col);
         let mut map: FxHashMap<CompactBytes, (u32, i64)> = FxHashMap::default();
         let mut null_group: Option<(u32, i64)> = None;
         let mut next_order: u32 = 0;
@@ -1828,101 +2628,49 @@ impl Engine {
             .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
         let base_entry_bytes =
             hash_map_entry_bytes::<CompactBytes, (u32, i64)>().saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                if ctx.layout.is_null(body, key_col) {
-                    match &mut null_group {
-                        Some(entry) => entry.1 += 1,
-                        None => {
-                            if let Err(err) = mem_budget::charge(base_entry_bytes, ctx.memory_limit)
-                            {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            null_group = Some((next_order, 1));
-                            next_order += 1;
-                        }
-                    }
-                } else {
-                    let raw = match ctx.layout.read_var_bytes::<HAS_OVERFLOW>(
-                        &slot,
-                        body,
-                        is_v2,
-                        ovf,
-                        key_col,
-                        ctx.memory_limit,
-                    ) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            error = Some(err);
-                            return ControlFlow::Break(());
-                        }
-                    };
-                    let key_bytes = match kind {
-                        BytesKeyKind::Str => normalize_utf8_bytes(&raw),
-                        BytesKeyKind::Bytes | BytesKeyKind::Json => raw,
-                    };
-                    if let Some(entry) = map.get_mut(key_bytes.as_ref()) {
-                        entry.1 += 1;
-                    } else {
-                        let charge_bytes = base_entry_bytes
-                            .saturating_add(key_bytes.len())
-                            .saturating_add(CompactBytes::estimated_heap_bytes_for(
-                                key_bytes.len(),
-                            ));
-                        if let Err(err) = mem_budget::charge(charge_bytes, ctx.memory_limit) {
-                            error = Some(err);
-                            return ControlFlow::Break(());
-                        }
-                        map.insert(CompactBytes::from_slice(&key_bytes), (next_order, 1));
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            if key_spec.is_null(body) {
+                match &mut null_group {
+                    Some(entry) => entry.1 += 1,
+                    None => {
+                        mem_budget::charge(base_entry_bytes, ctx.memory_limit)?;
+                        null_group = Some((next_order, 1));
                         next_order += 1;
                     }
                 }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            } else {
+                let raw = key_spec.read_maybe_overflow::<HAS_OVERFLOW>(
+                    slot,
+                    body,
+                    is_v2,
+                    ovf,
+                    ctx.memory_limit,
+                )?;
+                let raw_slice = raw.as_ref();
+                if let Some(entry) = map.get_mut(raw_slice) {
+                    entry.1 += 1;
+                } else {
+                    let key_bytes = match kind {
+                        BytesKeyKind::Str => normalize_utf8_bytes(raw_slice),
+                        BytesKeyKind::Bytes | BytesKeyKind::Json => Cow::Borrowed(raw_slice),
+                    };
+                    if matches!(key_bytes, Cow::Owned(_)) {
+                        if let Some(entry) = map.get_mut(key_bytes.as_ref()) {
+                            entry.1 += 1;
+                            return Ok(());
+                        }
+                    }
+                    let charge_bytes = base_entry_bytes
+                        .saturating_add(key_bytes.len())
+                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                    mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                    map.insert(CompactBytes::from_slice(&key_bytes), (next_order, 1));
+                    next_order += 1;
+                }
+            }
+            Ok(())
+        })?;
 
         finalize_count_only_groups(
             next_order as usize,
@@ -1931,6 +2679,97 @@ impl Engine {
                 .map(|(k, (order, count))| (order, kind.into_value(k), count)),
             ctx,
         )
+    }
+
+    /// Single `Str`/`Bytes`/`Json` group key with fixed-width multi-aggregates.
+    /// Zero UTF-8 validation on cache hits and tight infallible fixed-width
+    /// accumulation in the inner loop.
+    fn stream_single_bytes_fixed<const HAS_OVERFLOW: bool>(
+        &self,
+        ctx: &StreamCtx<'_>,
+        key_col: usize,
+        kind: BytesKeyKind,
+        fixed_plans: &[FixedAggPlan],
+    ) -> Result<QueryResult, QueryError> {
+        let key_spec = VarColSpec::new(&ctx.layout, key_col);
+        let stride = fixed_plans.len();
+        let mut map: FxHashMap<CompactBytes, u32> = FxHashMap::default();
+        let mut null_group: Option<u32> = None;
+        let mut accs: Vec<FixedAcc> = Vec::new();
+        let mut next_group: u32 = 0;
+        let out_row_base = std::mem::size_of::<Vec<Value>>()
+            .saturating_add((1 + stride).saturating_mul(std::mem::size_of::<Value>()));
+        let base_group_bytes = hash_map_entry_bytes::<CompactBytes, u32>()
+            .saturating_add(stride.saturating_mul(std::mem::size_of::<FixedAcc>() * 2))
+            .saturating_add(out_row_base);
+
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let gid = if key_spec.is_null(body) {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(base_group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        null_group = Some(g);
+                        accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
+                        g
+                    }
+                }
+            } else {
+                let raw = key_spec.read_maybe_overflow::<HAS_OVERFLOW>(
+                    slot,
+                    body,
+                    is_v2,
+                    ovf,
+                    ctx.memory_limit,
+                )?;
+                let raw_slice = raw.as_ref();
+                if let Some(&g) = map.get(raw_slice) {
+                    g
+                } else {
+                    let key_bytes = match kind {
+                        BytesKeyKind::Str => normalize_utf8_bytes(raw_slice),
+                        BytesKeyKind::Bytes | BytesKeyKind::Json => Cow::Borrowed(raw_slice),
+                    };
+                    if matches!(key_bytes, Cow::Owned(_)) {
+                        if let Some(&g) = map.get(key_bytes.as_ref()) {
+                            let base = g as usize * stride;
+                            update_fixed_accs::<HAS_OVERFLOW>(
+                                fixed_plans,
+                                &mut accs[base..base + stride],
+                                body,
+                                ovf,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    let charge_bytes = base_group_bytes
+                        .saturating_add(key_bytes.len())
+                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                    mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(CompactBytes::from_slice(&key_bytes), g);
+                    accs.extend(fixed_plans.iter().map(FixedAggPlan::new_acc));
+                    g
+                }
+            };
+            let base = gid as usize * stride;
+            update_fixed_accs::<HAS_OVERFLOW>(
+                fixed_plans,
+                &mut accs[base..base + stride],
+                body,
+                ovf,
+            );
+            Ok(())
+        })?;
+
+        let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
+        for (k, g) in map {
+            ordered_keys[g as usize] = kind.into_value(k);
+        }
+        finalize_single_key_fixed_groups(ordered_keys, accs, fixed_plans, ctx)
     }
 
     /// Single `Float` group key with only `count(*)` (or 0) aggregates.
@@ -1942,84 +2781,40 @@ impl Engine {
         let mut map: FxHashMap<u64, (u32, i64)> = FxHashMap::default();
         let mut null_group: Option<(u32, i64)> = None;
         let mut next_order: u32 = 0;
+        let key_null_byte = ctx.layout.null_byte[key_col];
+        let key_null_mask = ctx.layout.null_mask[key_col];
+        let key_v1_off = ctx.layout.v1_fixed_off[key_col];
         let out_row_base = std::mem::size_of::<Vec<Value>>()
             .saturating_add((1 + ctx.agg_plans.len()).saturating_mul(std::mem::size_of::<Value>()));
         let entry_bytes = hash_map_entry_bytes::<u64, (u32, i64)>().saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |_slot, body, _is_v2, ovf| {
+            if (body[key_null_byte] & key_null_mask) != 0 {
+                match &mut null_group {
+                    Some(entry) => entry.1 += 1,
+                    None => {
+                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        null_group = Some((next_order, 1));
+                        next_order += 1;
                     }
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+            } else {
+                let off = key_v1_off + if HAS_OVERFLOW { ovf } else { 0 };
+                let bits = f64::from_le_bytes(body[off..off + 8].try_into().expect("8-byte float"))
+                    .to_bits();
+                match map.entry(bits) {
+                    Entry::Occupied(mut occ) => {
+                        occ.get_mut().1 += 1;
+                    }
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(entry_bytes, ctx.memory_limit)?;
+                        vac.insert((next_order, 1));
+                        next_order += 1;
                     }
                 }
-                if ctx.layout.is_null(body, key_col) {
-                    match &mut null_group {
-                        Some(entry) => entry.1 += 1,
-                        None => {
-                            if let Err(err) = mem_budget::charge(entry_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            null_group = Some((next_order, 1));
-                            next_order += 1;
-                        }
-                    }
-                } else {
-                    let bits = ctx.layout.read_f64(body, ovf, key_col).to_bits();
-                    match map.entry(bits) {
-                        Entry::Occupied(mut occ) => {
-                            occ.get_mut().1 += 1;
-                        }
-                        Entry::Vacant(vac) => {
-                            if let Err(err) = mem_budget::charge(entry_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            vac.insert((next_order, 1));
-                            next_order += 1;
-                        }
-                    }
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            }
+            Ok(())
+        })?;
 
         finalize_count_only_groups(
             next_order as usize,
@@ -2047,99 +2842,46 @@ impl Engine {
         let group_bytes = hash_map_entry_bytes::<i64, u32>()
             .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
             .saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let gid = if ctx.layout.is_null(body, key_col) {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        null_group = Some(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+            } else {
+                let key = ctx.layout.read_i64(body, ovf, key_col);
+                match map.entry(key) {
+                    Entry::Occupied(occ) => *occ.get(),
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        vac.insert(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let gid = if ctx.layout.is_null(body, key_col) {
-                    match null_group {
-                        Some(g) => g,
-                        None => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            null_group = Some(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                } else {
-                    let key = ctx.layout.read_i64(body, ovf, key_col);
-                    match map.entry(key) {
-                        Entry::Occupied(occ) => *occ.get(),
-                        Entry::Vacant(vac) => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            vac.insert(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                };
-                if let Err(err) = update_group_accs::<HAS_OVERFLOW>(
-                    ctx,
-                    &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    &mut expr_scratch,
-                ) {
-                    error = Some(err);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            };
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
         for (k, g) in map {
@@ -2159,6 +2901,7 @@ impl Engine {
         key_col: usize,
         kind: BytesKeyKind,
     ) -> Result<QueryResult, QueryError> {
+        let key_spec = VarColSpec::new(&ctx.layout, key_col);
         let stride = ctx.agg_plans.len();
         let mut map: FxHashMap<CompactBytes, u32> = FxHashMap::default();
         let mut null_group: Option<u32> = None;
@@ -2169,121 +2912,72 @@ impl Engine {
         let base_group_bytes = hash_map_entry_bytes::<CompactBytes, u32>()
             .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
             .saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let gid = if ctx.layout.is_null(body, key_col) {
-                    match null_group {
-                        Some(g) => g,
-                        None => {
-                            if let Err(err) = mem_budget::charge(base_group_bytes, ctx.memory_limit)
-                            {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            null_group = Some(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                } else {
-                    let raw = match ctx.layout.read_var_bytes::<HAS_OVERFLOW>(
-                        &slot,
-                        body,
-                        is_v2,
-                        ovf,
-                        key_col,
-                        ctx.memory_limit,
-                    ) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            error = Some(err);
-                            return ControlFlow::Break(());
-                        }
-                    };
-                    let key_bytes = match kind {
-                        BytesKeyKind::Str => normalize_utf8_bytes(&raw),
-                        BytesKeyKind::Bytes | BytesKeyKind::Json => raw,
-                    };
-                    if let Some(&g) = map.get(key_bytes.as_ref()) {
-                        g
-                    } else {
-                        let charge_bytes = base_group_bytes
-                            .saturating_add(key_bytes.len())
-                            .saturating_add(CompactBytes::estimated_heap_bytes_for(
-                                key_bytes.len(),
-                            ));
-                        if let Err(err) = mem_budget::charge(charge_bytes, ctx.memory_limit) {
-                            error = Some(err);
-                            return ControlFlow::Break(());
-                        }
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let gid = if key_spec.is_null(body) {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(base_group_bytes, ctx.memory_limit)?;
                         let g = next_group;
                         next_group += 1;
-                        map.insert(CompactBytes::from_slice(&key_bytes), g);
+                        null_group = Some(g);
                         accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
                         g
                     }
-                };
-                if let Err(err) = update_group_accs::<HAS_OVERFLOW>(
-                    ctx,
-                    &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
-                    &slot,
+                }
+            } else {
+                let raw = key_spec.read_maybe_overflow::<HAS_OVERFLOW>(
+                    slot,
                     body,
                     is_v2,
                     ovf,
-                    &mut expr_scratch,
-                ) {
-                    error = Some(err);
-                    return ControlFlow::Break(());
+                    ctx.memory_limit,
+                )?;
+                let raw_slice = raw.as_ref();
+                if let Some(&g) = map.get(raw_slice) {
+                    g
+                } else {
+                    let key_bytes = match kind {
+                        BytesKeyKind::Str => normalize_utf8_bytes(raw_slice),
+                        BytesKeyKind::Bytes | BytesKeyKind::Json => Cow::Borrowed(raw_slice),
+                    };
+                    if matches!(key_bytes, Cow::Owned(_)) {
+                        if let Some(&g) = map.get(key_bytes.as_ref()) {
+                            return update_group_accs::<HAS_OVERFLOW>(
+                                ctx,
+                                &mut accs[g as usize * stride..(g as usize + 1) * stride],
+                                slot,
+                                body,
+                                is_v2,
+                                ovf,
+                                &mut expr_scratch,
+                            );
+                        }
+                    }
+                    let charge_bytes = base_group_bytes
+                        .saturating_add(key_bytes.len())
+                        .saturating_add(CompactBytes::estimated_heap_bytes_for(key_bytes.len()));
+                    mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                    let g = next_group;
+                    next_group += 1;
+                    map.insert(CompactBytes::from_slice(&key_bytes), g);
+                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                    g
                 }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            };
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
         for (k, g) in map {
@@ -2308,99 +3002,46 @@ impl Engine {
         let group_bytes = hash_map_entry_bytes::<u64, u32>()
             .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
             .saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let gid = if ctx.layout.is_null(body, key_col) {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        null_group = Some(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+            } else {
+                let bits = ctx.layout.read_f64(body, ovf, key_col).to_bits();
+                match map.entry(bits) {
+                    Entry::Occupied(occ) => *occ.get(),
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        vac.insert(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let gid = if ctx.layout.is_null(body, key_col) {
-                    match null_group {
-                        Some(g) => g,
-                        None => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            null_group = Some(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                } else {
-                    let bits = ctx.layout.read_f64(body, ovf, key_col).to_bits();
-                    match map.entry(bits) {
-                        Entry::Occupied(occ) => *occ.get(),
-                        Entry::Vacant(vac) => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            vac.insert(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                };
-                if let Err(err) = update_group_accs::<HAS_OVERFLOW>(
-                    ctx,
-                    &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    &mut expr_scratch,
-                ) {
-                    error = Some(err);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            };
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
         for (bits, g) in map {
@@ -2423,92 +3064,42 @@ impl Engine {
         let group_bytes = stride
             .saturating_mul(std::mem::size_of::<TypedAcc>() * 2)
             .saturating_add(64);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let bucket = if ctx.layout.is_null(body, key_col) {
+                0
+            } else if ctx.layout.read_bool(body, ovf, key_col) {
+                2
+            } else {
+                1
+            };
+            let gid = match slots[bucket] {
+                Some(g) => g,
+                None => {
+                    mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                    let g = ordered_keys.len() as u32;
+                    slots[bucket] = Some(g);
+                    ordered_keys.push(match bucket {
+                        0 => Value::Empty,
+                        1 => Value::Bool(false),
+                        _ => Value::Bool(true),
+                    });
+                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                    g
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let bucket = if ctx.layout.is_null(body, key_col) {
-                    0
-                } else if ctx.layout.read_bool(body, ovf, key_col) {
-                    2
-                } else {
-                    1
-                };
-                let gid = match slots[bucket] {
-                    Some(g) => g,
-                    None => {
-                        if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                            error = Some(err);
-                            return ControlFlow::Break(());
-                        }
-                        let g = ordered_keys.len() as u32;
-                        slots[bucket] = Some(g);
-                        ordered_keys.push(match bucket {
-                            0 => Value::Empty,
-                            1 => Value::Bool(false),
-                            _ => Value::Bool(true),
-                        });
-                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                        g
-                    }
-                };
-                if let Err(err) = update_group_accs::<HAS_OVERFLOW>(
-                    ctx,
-                    &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    &mut expr_scratch,
-                ) {
-                    error = Some(err);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            };
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         finalize_single_key_multi_groups(ordered_keys, accs, ctx)
     }
@@ -2529,99 +3120,46 @@ impl Engine {
         let group_bytes = hash_map_entry_bytes::<[u8; 16], u32>()
             .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
             .saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            let gid = if ctx.layout.is_null(body, key_col) {
+                match null_group {
+                    Some(g) => g,
+                    None => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        null_group = Some(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
+            } else {
+                let key = ctx.layout.read_uuid(body, ovf, key_col);
+                match map.entry(key) {
+                    Entry::Occupied(occ) => *occ.get(),
+                    Entry::Vacant(vac) => {
+                        mem_budget::charge(group_bytes, ctx.memory_limit)?;
+                        let g = next_group;
+                        next_group += 1;
+                        vac.insert(g);
+                        accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                        g
                     }
                 }
-                let gid = if ctx.layout.is_null(body, key_col) {
-                    match null_group {
-                        Some(g) => g,
-                        None => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            null_group = Some(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                } else {
-                    let key = ctx.layout.read_uuid(body, ovf, key_col);
-                    match map.entry(key) {
-                        Entry::Occupied(occ) => *occ.get(),
-                        Entry::Vacant(vac) => {
-                            if let Err(err) = mem_budget::charge(group_bytes, ctx.memory_limit) {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                            let g = next_group;
-                            next_group += 1;
-                            vac.insert(g);
-                            accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                            g
-                        }
-                    }
-                };
-                if let Err(err) = update_group_accs::<HAS_OVERFLOW>(
-                    ctx,
-                    &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    &mut expr_scratch,
-                ) {
-                    error = Some(err);
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            };
+            update_group_accs::<HAS_OVERFLOW>(
+                ctx,
+                &mut accs[gid as usize * stride..(gid as usize + 1) * stride],
+                slot,
+                body,
+                is_v2,
+                ovf,
+                &mut expr_scratch,
+            )
+        })?;
 
         let mut ordered_keys: Vec<Value> = vec![Value::Empty; next_group as usize];
         for (k, g) in map {
@@ -2648,134 +3186,73 @@ impl Engine {
         let base_group_bytes = hash_map_entry_bytes::<Vec<Value>, u32>()
             .saturating_add(stride.saturating_mul(std::mem::size_of::<TypedAcc>() * 2))
             .saturating_add(out_row_base);
-        let mut pred_scratch = make_scratch_if(
-            !matches!(ctx.filter, StreamFilter::None | StreamFilter::Compiled(_)),
-            ctx.schema.columns.len(),
-        );
         let mut expr_scratch =
             make_scratch_if(!ctx.scratch_cols.is_empty(), ctx.schema.columns.len());
         let mut key_buf: Vec<Value> = Vec::with_capacity(ctx.keys.len());
-        let poll_cancel = crate::cancel::has_active_install();
-        let mut cancel = CancelCheck::new();
-        let mut error: Option<QueryError> = None;
 
-        self.catalog
-            .try_for_each_on_disk_row(ctx.table, |_rid, slot| {
-                #[cfg(feature = "testing")]
-                crate::executor::work_stats::record_seq_row();
-                if poll_cancel {
-                    if let Err(err) = cancel.tick() {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                let data = slot.bytes();
-                let (body, is_v2, ovf) =
-                    split_row_body::<HAS_OVERFLOW>(data, ctx.layout.ovf_bitmap_size);
-                match ctx.filter.matches::<HAS_OVERFLOW>(
-                    data,
-                    &slot,
-                    body,
-                    is_v2,
-                    ovf,
-                    ctx.schema,
-                    &ctx.layout,
-                    &ctx.columns,
-                    &mut pred_scratch,
-                    ctx.memory_limit,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ControlFlow::Continue(()),
-                    Err(err) => {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                }
-                if !ctx.scratch_cols.is_empty() {
-                    for &ci in &ctx.scratch_cols {
-                        match ctx.layout.decode_value::<HAS_OVERFLOW>(
-                            ctx.schema,
-                            &slot,
-                            body,
-                            is_v2,
-                            ovf,
-                            ci,
-                            ctx.memory_limit,
-                        ) {
-                            Ok(v) => expr_scratch[ci] = v,
-                            Err(err) => {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                        }
-                    }
-                }
-                key_buf.clear();
-                for (key, col_opt) in ctx.keys.iter().zip(key_cols) {
-                    let v = match col_opt {
-                        Some(col) => match ctx.layout.decode_value::<HAS_OVERFLOW>(
-                            ctx.schema,
-                            &slot,
-                            body,
-                            is_v2,
-                            ovf,
-                            *col,
-                            ctx.memory_limit,
-                        ) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                error = Some(err);
-                                return ControlFlow::Break(());
-                            }
-                        },
-                        None => eval_expr(&key.expr, &expr_scratch, &ctx.columns),
-                    };
-                    key_buf.push(v);
-                }
-                let gid = if let Some(&g) = map.get(key_buf.as_slice()) {
-                    g
-                } else {
-                    let charge_bytes =
-                        base_group_bytes.saturating_add(mem_budget::estimate_row_size(&key_buf));
-                    if let Err(err) = mem_budget::charge(charge_bytes, ctx.memory_limit) {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
-                    let g = next_group;
-                    next_group += 1;
-                    map.insert(key_buf.clone(), g);
-                    accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
-                    g
-                };
-                for (plan, acc) in ctx
-                    .agg_plans
-                    .iter()
-                    .zip(&mut accs[gid as usize * stride..(gid as usize + 1) * stride])
-                {
-                    if let Err(err) = update_acc::<HAS_OVERFLOW>(
-                        plan,
-                        acc,
-                        &ctx.layout,
-                        &slot,
+        scan_filtered_rows::<HAS_OVERFLOW>(self, ctx, |slot, body, is_v2, ovf| {
+            if !ctx.scratch_cols.is_empty() {
+                for &ci in &ctx.scratch_cols {
+                    expr_scratch[ci] = ctx.layout.decode_value::<HAS_OVERFLOW>(
+                        ctx.schema,
+                        slot,
                         body,
                         is_v2,
                         ovf,
-                        ctx.aggregates,
-                        &ctx.columns,
-                        &expr_scratch,
+                        ci,
                         ctx.memory_limit,
-                    ) {
-                        error = Some(err);
-                        return ControlFlow::Break(());
-                    }
+                    )?;
                 }
-                ControlFlow::Continue(())
-            })
-            .map_err(QueryError::from_storage_io)?;
-
-        if let Some(err) = error {
-            return Err(err);
-        }
+            }
+            key_buf.clear();
+            for (key, col_opt) in ctx.keys.iter().zip(key_cols) {
+                let v = match col_opt {
+                    Some(col) => ctx.layout.decode_value::<HAS_OVERFLOW>(
+                        ctx.schema,
+                        slot,
+                        body,
+                        is_v2,
+                        ovf,
+                        *col,
+                        ctx.memory_limit,
+                    )?,
+                    None => eval_expr(&key.expr, &expr_scratch, &ctx.columns),
+                };
+                key_buf.push(v);
+            }
+            let gid = if let Some(&g) = map.get(key_buf.as_slice()) {
+                g
+            } else {
+                let charge_bytes =
+                    base_group_bytes.saturating_add(mem_budget::estimate_row_size(&key_buf));
+                mem_budget::charge(charge_bytes, ctx.memory_limit)?;
+                let g = next_group;
+                next_group += 1;
+                map.insert(key_buf.clone(), g);
+                accs.extend(ctx.agg_plans.iter().map(AggPlan::new_acc));
+                g
+            };
+            for (plan, acc) in ctx
+                .agg_plans
+                .iter()
+                .zip(&mut accs[gid as usize * stride..(gid as usize + 1) * stride])
+            {
+                update_acc::<HAS_OVERFLOW>(
+                    plan,
+                    acc,
+                    &ctx.layout,
+                    slot,
+                    body,
+                    is_v2,
+                    ovf,
+                    ctx.aggregates,
+                    &ctx.columns,
+                    &expr_scratch,
+                    ctx.memory_limit,
+                )?;
+            }
+            Ok(())
+        })?;
 
         let n_groups = next_group as usize;
         let mut ordered_keys: Vec<Vec<Value>> = vec![Vec::new(); n_groups];
@@ -2880,6 +3357,38 @@ fn finalize_count_only_groups(
         row.push(kv);
         for _ in 0..n_aggs {
             row.push(Value::Int(count));
+        }
+        if ctx
+            .having
+            .as_ref()
+            .is_none_or(|h| eval_predicate(h, &row, &ctx.out_columns))
+        {
+            out_rows.push(row);
+        }
+    }
+    Ok(QueryResult::Rows {
+        columns: ctx.out_columns.clone(),
+        rows: out_rows,
+    })
+}
+
+fn finalize_single_key_fixed_groups(
+    ordered_keys: Vec<Value>,
+    accs: Vec<FixedAcc>,
+    fixed_plans: &[FixedAggPlan],
+    ctx: &StreamCtx<'_>,
+) -> Result<QueryResult, QueryError> {
+    let stride = fixed_plans.len();
+    let mut out_rows = Vec::with_capacity(ordered_keys.len());
+    let mut cancel = CancelCheck::new();
+    let mut acc_iter = accs.into_iter();
+    for kv in ordered_keys {
+        cancel.tick()?;
+        let mut row = Vec::with_capacity(1 + stride);
+        row.push(kv);
+        for plan in fixed_plans {
+            let acc = acc_iter.next().expect("fixed accumulator slot per group");
+            row.push(plan.finalize(acc)?);
         }
         if ctx
             .having

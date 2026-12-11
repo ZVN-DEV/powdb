@@ -458,32 +458,7 @@ impl Engine {
                 let result = self.dispatch_mut(input)?;
                 match result {
                     QueryResult::Rows { columns, rows } => {
-                        let proj_columns: Vec<String> = fields
-                            .iter()
-                            .map(|f| {
-                                // Mission E1.2: `{ u.name }` projects as the
-                                // qualified column name so callers can still
-                                // disambiguate across the join output.
-                                f.alias
-                                    .clone()
-                                    .unwrap_or_else(|| projection_output_name(&f.expr))
-                            })
-                            .collect();
-                        let mut cancel = CancelCheck::new();
-                        let mut proj_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-                        for row in &rows {
-                            cancel.tick()?;
-                            proj_rows.push(
-                                fields
-                                    .iter()
-                                    .map(|f| eval_expr(&f.expr, row, &columns))
-                                    .collect(),
-                            );
-                        }
-                        Ok(QueryResult::Rows {
-                            columns: proj_columns,
-                            rows: proj_rows,
-                        })
+                        project_materialized_rows(columns, rows, fields)
                     }
                     _ => Err("project requires row input".into()),
                 }
