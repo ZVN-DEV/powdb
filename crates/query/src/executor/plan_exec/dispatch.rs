@@ -330,59 +330,20 @@ impl Engine {
                     }
                 }
 
-                // Fast path: Project(Limit(Sort(Filter(SeqScan)))) — bounded
-                // top-N heap. Decodes only the sort key + projected columns,
-                // keeps at most `limit` rows in a heap. Also handles the
-                // Project(Limit(Sort(SeqScan))) variant (no filter).
+                // Fast path: Project(Limit([Offset](Sort(...)))) — index-ordered
+                // early-stop first, then generalized bounded top-K with late
+                // projection.
                 if let PlanNode::Limit {
                     input: inner,
                     count: limit_expr,
                 } = input.as_ref()
                 {
-                    if let PlanNode::Sort {
-                        input: sort_input,
-                        keys,
-                    } = inner.as_ref()
-                    {
-                        if matches!(
-                            sort_input.as_ref(),
-                            PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }
-                        ) {
-                            if let Some(result) = self.try_bounded_index_page(plan)? {
-                                return Ok(result);
-                            }
+                    if is_ordered_limit_input(inner) {
+                        if let Some(result) = self.try_bounded_index_page(plan)? {
+                            return Ok(result);
                         }
-                        // Fast path only for single-key sorts, and only for a
-                        // bound this path may act on, an unreadable count is
-                        // the generic `Limit` arm's error to report.
-                        if keys.len() == 1 {
-                            if let (Expr::Field(sort_field), Some(limit)) =
-                                (&keys[0].expr, literal_limit(limit_expr))
-                            {
-                                let descending = keys[0].descending;
-                                let (table_opt, pred_opt): (Option<&str>, Option<&Expr>) =
-                                    match sort_input.as_ref() {
-                                        PlanNode::SeqScan { table } => (Some(table.as_str()), None),
-                                        PlanNode::Filter {
-                                            input: fi,
-                                            predicate,
-                                        } => {
-                                            if let PlanNode::SeqScan { table } = fi.as_ref() {
-                                                (Some(table.as_str()), Some(predicate))
-                                            } else {
-                                                (None, None)
-                                            }
-                                        }
-                                        _ => (None, None),
-                                    };
-                                if let Some(table) = table_opt {
-                                    if let Some(result) = self.project_filter_sort_limit_fast(
-                                        table, fields, sort_field, descending, limit, pred_opt,
-                                    )? {
-                                        return Ok(result);
-                                    }
-                                }
-                            }
+                        if let Some(result) = self.try_top_k_scan(plan)? {
+                            return Ok(result);
                         }
                     }
                     // Fast path: Project(Limit(Filter(SeqScan))) — stream,
@@ -558,10 +519,11 @@ impl Engine {
             }
 
             PlanNode::Limit { input, count } => {
-                if matches!(input.as_ref(), PlanNode::Sort { input: source, .. }
-                    if matches!(source.as_ref(), PlanNode::SeqScan { .. } | PlanNode::RangeScan { .. }))
-                {
+                if is_ordered_limit_input(input) {
                     if let Some(result) = self.try_bounded_index_page(plan)? {
+                        return Ok(result);
+                    }
+                    if let Some(result) = self.try_top_k_scan(plan)? {
                         return Ok(result);
                     }
                 }
