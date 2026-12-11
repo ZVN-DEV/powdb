@@ -4723,7 +4723,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_insert_delete_leaf_neighbor_matches_recount() {
+    fn stats_composite_insert_delete_leaf_neighbor_matches_recount() {
         let mut bt = temp_btree_v2("comp_neighbor");
         bt.key_kind = KeyKind::Composite;
         let mut inserted: Vec<(Value, RowId)> = Vec::new();
@@ -4783,7 +4783,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_many_sorted_composite_matches_per_key_and_recount() {
+    fn test_delete_many_sorted_composite_matches_per_key_and_recount() {
         let mut bt_batch = temp_btree_v2("del_many_comp_a");
         bt_batch.key_kind = KeyKind::Composite;
         let mut bt_single = temp_btree_v2("del_many_comp_b");
@@ -4875,7 +4875,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_many_sorted_raw_unique_str() {
+    fn test_delete_many_sorted_raw_unique_str() {
         let mut bt = temp_btree("del_many_raw_str");
         for i in 0..800u32 {
             bt.insert(Value::Str(format!("k{i:04}")), stat_rid(1, i as u16));
@@ -4898,7 +4898,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_many_sorted_composite_matches_per_key_after_deletes_and_reopen() {
+    fn test_non_unique_insert_many_sorted_after_deletes_and_reopen() {
         let mut bt_batch = temp_btree_v2("ins_many_comp_batch");
         bt_batch.format_version = BTREE_VERSION;
         bt_batch.key_kind = KeyKind::Composite;
@@ -4976,7 +4976,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_many_sorted_raw_from_empty_and_merge() {
+    fn test_insert_many_sorted_raw_from_empty_and_merge() {
         let mut bt = temp_btree("ins_many_raw");
         let first: Vec<(Value, RowId)> = (0..600i64)
             .rev()
