@@ -696,9 +696,9 @@ connection`, class 2). A connection that closes with an open transaction is
 rolled back implicitly. Inside a transaction a statement does not fsync: the
 durability point is the `commit`, so wrapping a bulk load in one transaction is
 dramatically faster while staying fully durable. Surface this to your users as
-the batching primitive, but do not promise them one fsync: the WAL flushes and
-fsyncs every 64 records whatever the transaction state, and a written row is one
-record, so a 5000-row transaction costs roughly 78.
+the batching primitive: the WAL fsyncs once, at `commit`, so a 5000-row
+transaction costs one fsync instead of 5000. Records of a transaction that never
+commits are not fsynced and are skipped on replay.
 
 Two more things a driver must know about an open transaction:
 

@@ -258,6 +258,8 @@ Read the full reproduction contract in [docs/benchmarks/paired-value-harness.md]
 
 PowDB is durable by default. The embedded `Engine` and `powdb-server` both run in `WalSyncMode::Full`: an autocommit statement appends to the write-ahead log and `fdatasync`s before the call returns, so an acknowledged write has reached stable storage. Reads pay zero fsync cost.
 
+On `powdb-server`, other connections can read a committed write while its `fdatasync` is still running (the writer's acknowledgement still waits for it), and a write seen that way can be lost only to an OS crash or power loss in that window, never to a process crash, because it has already reached the OS.
+
 The one thing worth knowing: **a single-row `insert` in autocommit costs one fsync.** That caps single-row autocommit at your disk's fsync rate (a few hundred rows/sec on a typical SSD). That is not an engine limit, just the price of durability per statement. The fix is to **batch writes in a transaction**, which collapses the batch into far fewer of them:
 
 ```
@@ -266,7 +268,7 @@ insert User { id := 1, name := "a" }
 insert User { id := 2, name := "b" }
 ...
 
-# ~50x faster, still fully durable: roughly one fsync per 64 rows
+# ~50x faster, still fully durable: one fsync, at commit
 begin
 insert User { id := 1, name := "a" }
 insert User { id := 2, name := "b" }
@@ -274,9 +276,9 @@ insert User { id := 2, name := "b" }
 commit
 ```
 
-Be exact about what a transaction costs, because it is not one fsync. A statement inside `begin` / `commit` does not fsync on its own: the durability point is the `commit`. But the WAL flushes and fsyncs whenever its append buffer reaches 64 records, inside a transaction as much as outside one, and a row is one record. So a 5000-row transaction costs roughly 78 fsyncs, not 5000 and not 1. The same applies to a multi-row `insert`: it is one statement, but a batch of 5000 rows is still 5000 WAL records.
+Here is exactly what a transaction costs. A statement inside `begin` / `commit` does not fsync on its own: the durability point is the `commit`, which fsyncs the WAL before it is acknowledged. Nothing before the `commit` is fsynced. When a large transaction outgrows the WAL's 64 KiB append buffer, its records are written to the OS but still not fsynced, and if the process or the machine dies before the `commit`, replay skips them because they have no commit record. So a 5000-row transaction costs one fsync, at `commit`, instead of 5000. The same applies to a multi-row `insert`: it is one statement, so a batch of 5000 rows costs one fsync, although each row is still its own WAL record.
 
-On a 2026 laptop SSD this is the difference between ~290 rows/sec (autocommit) and ~15,600 rows/sec (one transaction), a 54x speedup, with identical crash-safety either way (the fsync happens per 64 records and at `commit`, instead of once per row). Always wrap bulk loads and write bursts in a transaction.
+On a 2026 laptop SSD this was the difference between ~290 rows/sec (autocommit) and ~15,600 rows/sec (one transaction), a 54x speedup, measured when the WAL still fsynced every 64 records inside a transaction; the transaction side now fsyncs only at `commit`. Crash safety is identical either way: an acknowledged `commit` is on stable storage, and an unfinished transaction is discarded on replay. Always wrap bulk loads and write bursts in a transaction.
 
 The two weaker modes trade that guarantee away, and it is worth being exact about how much:
 
@@ -303,8 +305,8 @@ type User {
 # Insert (single row)
 insert User { name := "Alice", email := "alice@example.com", age := 30 }
 
-# Insert many rows in one statement (one round trip, all-or-nothing).
-# Large batches also fsync at each 64-record WAL buffer flush.
+# Insert many rows in one statement (one round trip, all-or-nothing,
+# one fsync when the statement commits).
 # Keep the whole statement on one line in the CLI REPL, which buffers input
 # across lines only while braces/parens stay open.
 insert User { name := "Bob", email := "bob@example.com", age := 22 }, { name := "Carol", email := "carol@example.com", age := 41 }
@@ -464,7 +466,7 @@ Before exposing `powdb-server` beyond `127.0.0.1`:
 - [ ] Mount `POWDB_DATA` on a persistent, durable volume. WAL replay assumes the directory is not wiped between restarts.
 - [ ] **Run under a process supervisor with auto-restart.** PowDB is crash-only by design: the release profile sets `panic = "abort"`, so on an unrecoverable error the server exits immediately rather than limping along on possibly-corrupt shared state. WAL replay rolls the data directory forward to the last consistent state on the next start, but only if something restarts the process. Use systemd `Restart=always`, Docker `restart: unless-stopped`, a Kubernetes Deployment, Fly `auto_start_machines`, Railway `restartPolicyType = "ON_FAILURE"`, or an ECS service with `desired_count`. Every template in [`examples/deploy/`](https://github.com/ZVN-DEV/powdb/blob/main/examples/deploy/README.md) ships with auto-restart already wired in.
 - [ ] Pin the version (`cargo install powdb-server --version 0.30.0 --locked` or the matching ghcr tag). Pin to a release that is still supported: [SECURITY.md](https://github.com/ZVN-DEV/powdb/blob/main/SECURITY.md) ships security fixes only for the latest minor series. PowDB is pre-1.0; minor bumps may add on-disk format versions. An older directory always opens on a newer release, but not the reverse. See [docs/STABILITY.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/STABILITY.md).
-- [ ] Wrap bulk loads and write bursts in a transaction (`begin` … `commit`): far fewer fsyncs than one per row (at each 64-record WAL buffer flush and at commit), ~50x measured write throughput with identical durability. See [Write throughput & durability](#write-throughput--durability). Run schema changes (`type`, `alter`, `drop`, `link`, `materialize`) **outside** the transaction: DDL is not transactional and is refused inside `begin`/`commit`. See [docs/POWQL.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#ddl-is-not-transactional).
+- [ ] Wrap bulk loads and write bursts in a transaction (`begin` … `commit`): one fsync at commit instead of one per row, ~50x measured write throughput with identical durability. See [Write throughput & durability](#write-throughput--durability). Run schema changes (`type`, `alter`, `drop`, `link`, `materialize`) **outside** the transaction: DDL is not transactional and is refused inside `begin`/`commit`. See [docs/POWQL.md](https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#ddl-is-not-transactional).
 - [ ] Verify quiescent directories before serving them and run restore drills before trusting backup media:
   `powdb-cli verify --data-dir DIR --format json` and
   `powdb-cli verify-backup BACKUP --restore-drill-dir FRESH_DEST --compare-source SOURCE --format json`.

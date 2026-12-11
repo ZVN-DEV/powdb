@@ -82,6 +82,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit.
 - When a grouped query hits more than one error, the error it reports may
   differ from earlier releases. The query still fails.
+- `powdb-server`: another connection can now read a committed autocommit
+  write while its WAL `fdatasync` is still running in nearly every case,
+  against about 44% of writes before, because group commit releases the
+  engine before the shared fsync. The writer's acknowledgement still waits
+  for the fsync. A write read that way has already reached the OS, so only
+  an OS crash or power loss in that window can lose it, never a process
+  crash.
+
+### Fixed
+
+- `powdb-server` graceful shutdown no longer waits out the full
+  `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
+  The connection loop now checks the shutdown signal before every frame, so
+  the connection is told `server shutting down` and closed at the next frame
+  boundary.
 
 ### Added
 
