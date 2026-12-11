@@ -2025,25 +2025,28 @@ impl BTree {
     ///
     /// Guards against corrupted or maliciously large files without capping
     /// the size of a valid index (ENG-9327: a fixed 512 MiB cap here once made
-    /// a large table's database refuse to open). The CRC32 trailer is verified
-    /// in a constant-memory streaming pass before a buffer the size of the
-    /// file is allocated, so a file PowDB did not write (garbage, truncated,
-    /// or a corrupted size) is refused without being read into memory. Node
+    /// a large table's database refuse to open). A file over
+    /// [`STREAMING_CHECKSUM_THRESHOLD`] has its CRC32 trailer verified in a
+    /// constant-memory streaming pass before a buffer the size of the file is
+    /// allocated, so a large file PowDB did not write (garbage, truncated, or
+    /// a corrupted size) is refused without being read into memory. Node
     /// counts above 10 million are rejected, and serialized counts must fit
     /// the remaining bytes before they can reserve vector capacity.
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut f = fs::File::open(path)?;
         let file_size = f.metadata()?.len();
-        verify_file_checksum(&mut f, file_size)?;
-        f.seek(SeekFrom::Start(0))?;
+        if file_size > STREAMING_CHECKSUM_THRESHOLD {
+            verify_file_checksum(&mut f, file_size)?;
+            f.seek(SeekFrom::Start(0))?;
+        }
         // `File::read_to_end` reserves the file size fallibly, so a valid
         // file too large for this machine's memory is an `OutOfMemory` error
         // rather than an abort.
         let mut buf = Vec::new();
         f.read_to_end(&mut buf)?;
 
-        // Verify CRC32 checksum (last 4 bytes of file) again over the bytes
-        // actually parsed: the file may have changed since the streaming pass.
+        // Verify CRC32 checksum (last 4 bytes of file) over the bytes actually
+        // parsed, even after a streaming pass: the file may have changed since.
         if buf.len() < MIN_BTREE_FILE_LEN {
             return Err(too_short_error());
         }
@@ -2229,6 +2232,13 @@ impl BTree {
 
 /// Minimum: 4 magic + 2 version + 4 root + 4 n_nodes + 4 crc = 18.
 const MIN_BTREE_FILE_LEN: usize = 18;
+
+/// Index files larger than this are checksummed by [`verify_file_checksum`]
+/// before `BTree::load` reads them into memory. Smaller files are read first
+/// and checked in memory, as they always were: allocating one of them before
+/// the check is harmless, and the extra pass (about a fifth of load time)
+/// stays off the common open path.
+const STREAMING_CHECKSUM_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 /// Read size of [`verify_file_checksum`]'s streaming pass.
 const CHECKSUM_CHUNK_LEN: usize = 64 * 1024;

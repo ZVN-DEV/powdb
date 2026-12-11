@@ -23,10 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table that outgrew it (about 35 million rows for an integer key, about 9
   million for a UUID-like string key) wrote an index it could never reopen,
   and opening the engine failed with `btree file too large`. The fixed cap is
-  gone. An index file's checksum is now verified in a constant-memory
-  streaming pass before the file is read into memory, so a file PowDB did not
-  write, including a truncated or oversize one, is still refused with a
-  checksum error without allocating its size. The on-disk format is unchanged.
+  gone. The checksum of an index file over 64 MiB is now verified in a
+  constant-memory streaming pass before the file is read into memory, so a
+  large file PowDB did not write, including a truncated or oversize one, is
+  still refused with a checksum error without allocating its size. Smaller
+  index files load exactly as before. The on-disk format is unchanged.
 - Repeated queries with literals in both a projection and a limit/offset no
   longer swap those values when clauses are written in different orders.
   These ambiguous shapes replan until source literal positions are preserved.
