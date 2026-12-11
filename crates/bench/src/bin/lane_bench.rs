@@ -436,6 +436,16 @@ fn seed_note(path: &Path, parents: usize) -> Result<()> {
     Ok(())
 }
 
+/// Write back every dirty page before a measurement. A fixture is seeded
+/// right before it is measured; without this, the kernel flushes the seed's
+/// tens of megabytes during the timed region, and on ext4 a durable write's
+/// fsync waits for that flush. The first hosted lane D runs showed bimodal
+/// write latencies (20 ms against 380 ms for the same 1,000-row insert) from
+/// exactly this. Best effort: a missing `sync` binary only costs noise.
+fn flush_os_writeback() {
+    let _ = Command::new("sync").status();
+}
+
 fn seed(fixture: &Fixture, path: &Path) -> Result<()> {
     match fixture.kind {
         Kind::Post(shape) => seed_post(path, fixture.rows, shape),
@@ -691,6 +701,7 @@ fn fresh_write_engine(work: &Path, rows: usize, tag: &str) -> Result<(Engine, Pa
         std::fs::remove_dir_all(&dir)?;
     }
     seed_post(&dir, rows, Shape::Narrow)?;
+    flush_os_writeback();
     let engine = Engine::new(&dir)?;
     Ok((engine, dir))
 }
@@ -1072,6 +1083,7 @@ fn run_mix(server_bin: &Path, work: &Path, spec: &MixSpec) -> Result<Json> {
         std::fs::remove_dir_all(&dir)?;
     }
     seed_post(&dir, spec.rows, Shape::Narrow)?;
+    flush_os_writeback();
     let server = ServerProcess::start(server_bin, &dir, work)?;
     let port = server.port;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1616,7 +1628,7 @@ fn orchestrate(args: &[String]) -> Result<()> {
     }
     let rounds: usize = arg_or(args, "--rounds", 3)?;
     let iters: usize = arg_or(args, "--iters", 5)?;
-    let write_iters: usize = arg_or(args, "--write-iters", 2)?;
+    let write_iters: usize = arg_or(args, "--write-iters", 3)?;
     let max_workload_ms: u128 = arg_or(args, "--max-workload-ms", 20_000)?;
     if rounds == 0 || rounds > 20 || iters == 0 || iters > 50 || write_iters == 0 {
         return Err("rounds must be 1..=20, iters 1..=50, write-iters >= 1".into());
@@ -1700,6 +1712,7 @@ fn orchestrate(args: &[String]) -> Result<()> {
         let t = Instant::now();
         eprintln!("seeding {} ...", f.label());
         seed(f, &dir)?;
+        flush_os_writeback();
         let bytes: u64 = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .filter_map(|e| e.metadata().ok())

@@ -16,7 +16,7 @@ name: lane bench
 # Run it:
 #   gh workflow run lane-bench.yml --ref <branch> \
 #     -f control_ref=2d8bcc5444caf3fc2e890b81a78e9ea2059241ce \
-#     -f preset=standard -f lanes=a,b,c,d -f rounds=3
+#     -f preset=full -f lanes=a,b,c,d -f rounds=3
 #
 # control_ref must be a branch, tag or FULL 40-character SHA; a short SHA
 # fails checkout.
@@ -36,7 +36,7 @@ on:
       preset:
         description: Fixture sizes (tiny, quick, standard, full)
         required: true
-        default: standard
+        default: full
         type: choice
         options: [tiny, quick, standard, full]
       lanes:
@@ -53,7 +53,7 @@ permissions:
 
 jobs:
   lanes:
-    name: paired lane bench (${{ inputs.preset || 'standard' }}, lanes ${{ inputs.lanes || 'a,b,c,d' }})
+    name: paired lane bench (${{ inputs.preset || 'full' }}, lanes ${{ inputs.lanes || 'a,b,c,d' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -61,7 +61,7 @@ jobs:
       RUST_BACKTRACE: 1
       RUSTFLAGS: -C target-cpu=x86-64-v2
       CONTROL_REF: ${{ inputs.control_ref || '2d8bcc5444caf3fc2e890b81a78e9ea2059241ce' }}
-      PRESET: ${{ inputs.preset || 'standard' }}
+      PRESET: ${{ inputs.preset || 'full' }}
       LANES: ${{ inputs.lanes || 'a,b,c,d' }}
       ROUNDS: ${{ inputs.rounds || '3' }}
     steps:
