@@ -10,19 +10,18 @@
 //! insertion order. The probe requires the keys to come back as `0..n`.
 //!
 //! ```text
-//! cargo run --release -p powdb-bench --bin cold-query-probe
+//! TMPDIR=/path/on/disk cargo run --release -p powdb-bench --bin cold-query-probe
 //! ```
 //!
-//! The fixture is created under `/mnt/models/powdb-grade-q1` and removed
-//! before exit. Optional: `POWDB_COLD_ROWS` (8192), `POWDB_COLD_PAYLOAD`
-//! (2048), `POWDB_COLD_SAMPLES` (5).
+//! The fixture is a temporary directory under `TMPDIR` (`tempfile::tempdir`)
+//! and is removed before exit. A tmpfs fixture is refused. Optional:
+//! `POWDB_COLD_ROWS` (8192), `POWDB_COLD_PAYLOAD` (2048), `POWDB_COLD_SAMPLES` (5).
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::Instant;
 
 use powdb_query::executor::Engine;
 use powdb_query::result::QueryResult;
@@ -31,7 +30,6 @@ use powdb_storage::types::Value;
 const DEFAULT_ROWS: usize = 8_192;
 const DEFAULT_PAYLOAD: usize = 2_048;
 const DEFAULT_SAMPLES: usize = 5;
-const FIXTURE_ROOT: &str = "/mnt/models/powdb-grade-q1";
 const QUERY: &str = "Gather filter .rk >= 0";
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -46,13 +44,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("invalid cold-query settings".into());
     }
 
-    let root = PathBuf::from(FIXTURE_ROOT);
-    std::fs::create_dir_all(&root)?;
-    let filesystem = filesystem(&root);
+    let dir = tempfile::tempdir()?;
+    let filesystem = filesystem(dir.path());
     if filesystem.as_deref() == Some("tmpfs") {
-        return Err("fixture root is tmpfs".into());
+        return Err("fixture is on tmpfs; set TMPDIR to a directory on the measured disk".into());
     }
-    let dir = tempfile::tempdir_in(&root)?;
     let compression_disabled = disable_btrfs_compression(dir.path());
     let heap_path = dir.path().join("Gather.heap");
 
@@ -106,13 +102,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         "rows": rows,
         "payload_bytes": payload_bytes,
         "heap_bytes": heap_bytes,
-        "fixture": dir.path(),
         "observations": observations,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     drop(engine);
     drop(dir);
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
 
@@ -191,22 +185,37 @@ fn verify_rows(result: &QueryResult, rows: usize, payload_bytes: usize) -> io::R
 }
 
 fn evict_cache(path: &Path) -> io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let file = File::open(path)?;
-    let advise = |file: &File| -> io::Result<()> {
-        // Safety: the descriptor is a file just opened, and the advice covers
-        // the whole file. It drops clean cache pages only.
-        let rc = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(rc))
-        }
-    };
-    advise(&file)?;
-    std::thread::sleep(Duration::from_millis(50));
-    advise(&file)?;
-    Ok(())
+    // `posix_fadvise` is not in macOS libc. Linux is the only measured target.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::fs::File;
+        use std::os::unix::io::AsRawFd;
+        use std::time::Duration;
+        let file = File::open(path)?;
+        let advise = |file: &File| -> io::Result<()> {
+            // Safety: the descriptor is a file just opened, and the advice covers
+            // the whole file. It drops clean cache pages only.
+            let rc =
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(rc))
+            }
+        };
+        advise(&file)?;
+        std::thread::sleep(Duration::from_millis(50));
+        advise(&file)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "POSIX_FADV_DONTNEED is required to evict the file cache",
+        ))
+    }
 }
 
 fn physical_read_bytes() -> Option<u64> {

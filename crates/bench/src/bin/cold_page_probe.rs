@@ -21,10 +21,9 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use powdb_query::executor::Engine;
 use powdb_storage::disk::{read_pages_verified, DiskManager};
@@ -316,9 +315,12 @@ fn fingerprint(bytes: &[u8; PAGE_SIZE]) -> u64 {
 }
 
 fn evict_cache(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
+    // `posix_fadvise` is not in macOS libc. Linux is the only measured target.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        use std::fs::File;
         use std::os::unix::io::AsRawFd;
+        use std::time::Duration;
         let file = File::open(path)?;
         // Safety: the descriptor is a live file we just opened, and the advice
         // covers the whole file (offset 0, len 0). It only drops clean cache pages.
@@ -336,7 +338,7 @@ fn evict_cache(path: &Path) -> io::Result<()> {
         advise(&file)?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = path;
         Err(io::Error::new(
@@ -471,7 +473,7 @@ fn mem_total_bytes() -> Option<u64> {
     Some(kilobytes.saturating_mul(1024))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
 
