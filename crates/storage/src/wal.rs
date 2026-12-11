@@ -44,6 +44,11 @@ pub fn wal_fsync_stats() -> WalFsyncStats {
     }
 }
 
+/// Buffer capacity for the WAL `BufWriter`. Large enough that multi-thousand-row
+/// bulk statements and explicit transactions batch into far fewer `write(2)`
+/// syscalls while single-statement commits still flush immediately on `COMMIT`.
+const WAL_BUF_CAPACITY: usize = 64 * 1024;
+
 /// Error every durability claim carries once the WAL is poisoned. Kept as
 /// a constant so tests can assert on the exact contract wording.
 const WAL_POISONED_MSG: &str = "WAL poisoned by an earlier fsync failure; commits can no \
@@ -395,6 +400,15 @@ pub struct Wal {
     /// a same-process reopen cannot replay uncommitted records.
     records_start: u64,
     synced_len: u64,
+    /// Bytes written to `writer` since `synced_len` was last updated, or `None`
+    /// if a prior write/flush error or mode transition requires re-reading the
+    /// file length via `metadata()`. Avoids an `fstat` syscall on every commit.
+    pending_bytes: Option<u64>,
+    /// True while a statement or explicit transaction is active. Suppresses
+    /// mid-transaction auto-fsyncs at `batch_size` because uncommitted records
+    /// have no durability obligation until `COMMIT` (and `Begin` always precedes
+    /// any spilled buffer bytes).
+    in_transaction: bool,
     /// Group-commit fsync coordination (see [`WalSyncShared`]).
     shared: Arc<WalSyncShared>,
     /// When `true`, a Full-mode `flush()` registers the generation it needs
@@ -517,13 +531,15 @@ impl Wal {
         let sync_fd = file.try_clone()?;
         Ok(Wal {
             path: path.to_path_buf(),
-            writer: Some(BufWriter::new(file)),
+            writer: Some(BufWriter::with_capacity(WAL_BUF_CAPACITY, file)),
             batch_size,
             pending: 0,
             sync_mode: WalSyncMode::default(),
             next_lsn: 1,
             records_start: WAL_FILE_HEADER_SIZE,
             synced_len: WAL_FILE_HEADER_SIZE,
+            pending_bytes: Some(0),
+            in_transaction: false,
             shared: Arc::new(WalSyncShared::new(Some(sync_fd))),
             defer_sync: false,
             deferred_gen: None,
@@ -542,13 +558,15 @@ impl Wal {
         let sync_fd = file.try_clone()?;
         Ok(Wal {
             path: path.to_path_buf(),
-            writer: Some(BufWriter::new(file)),
+            writer: Some(BufWriter::with_capacity(WAL_BUF_CAPACITY, file)),
             batch_size,
             pending: 0,
             sync_mode: WalSyncMode::default(),
             next_lsn: 1,
             records_start,
             synced_len,
+            pending_bytes: Some(0),
+            in_transaction: false,
             shared: Arc::new(WalSyncShared::new(Some(sync_fd))),
             defer_sync: false,
             deferred_gen: None,
@@ -563,6 +581,12 @@ impl Wal {
     pub fn set_sync_mode(&mut self, mode: WalSyncMode) {
         if mode == self.sync_mode {
             return;
+        }
+        if matches!(self.sync_mode, WalSyncMode::Off) {
+            // While `Off`, rollback paths may adjust `synced_len` without
+            // touching the underlying file; re-query `metadata()` on the next
+            // flush once logging resumes.
+            self.pending_bytes = None;
         }
         self.sync_mode = mode;
         match mode {
@@ -714,7 +738,16 @@ impl Wal {
         }
     }
 
-    /// Append a record to the WAL buffer. Auto-flushes when batch is full.
+    /// Mark whether a catalog transaction (statement or explicit) is active.
+    /// While active, `append` and `append_row_record` skip `batch_size`
+    /// auto-fsyncs; durability is established at `COMMIT` via `flush()`.
+    #[inline]
+    pub fn set_in_transaction(&mut self, active: bool) {
+        self.in_transaction = active;
+    }
+
+    /// Append a record to the WAL buffer. Auto-flushes when batch is full
+    /// outside an active transaction.
     ///
     /// In [`WalSyncMode::Off`] this is a zero-work no-op — see the enum's
     /// doc for the durability contract.
@@ -731,28 +764,120 @@ impl Wal {
         self.next_lsn += 1;
         let total_len = (WAL_HEADER_SIZE + data.len()) as u32;
 
-        // Compute CRC over tx_id + type + lsn + data
-        let mut crc_input = Vec::with_capacity(17 + data.len());
-        crc_input.extend_from_slice(&tx_id.to_le_bytes());
-        crc_input.push(record_type as u8);
-        crc_input.extend_from_slice(&lsn.to_le_bytes());
-        crc_input.extend_from_slice(data);
-        let crc = crc32fast::hash(&crc_input);
+        // Build header on the stack and compute CRC with a streaming hasher
+        // (zero heap allocation). CRC covers tx_id + type + lsn + data.
+        let mut header = [0u8; WAL_HEADER_SIZE];
+        header[0..4].copy_from_slice(&total_len.to_le_bytes());
+        header[8..16].copy_from_slice(&tx_id.to_le_bytes());
+        header[16] = record_type as u8;
+        header[17..25].copy_from_slice(&lsn.to_le_bytes());
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[8..25]);
+        if !data.is_empty() {
+            hasher.update(data);
+        }
+        let crc = hasher.finalize();
+        header[4..8].copy_from_slice(&crc.to_le_bytes());
 
         // Write: len + crc + tx_id + type + lsn + data
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| io::Error::other("WAL writer unavailable"))?;
-        writer.write_all(&total_len.to_le_bytes())?;
-        writer.write_all(&crc.to_le_bytes())?;
-        writer.write_all(&tx_id.to_le_bytes())?;
-        writer.write_all(&[record_type as u8])?;
-        writer.write_all(&lsn.to_le_bytes())?;
-        writer.write_all(data)?;
+        let write_res = writer.write_all(&header).and_then(|()| {
+            if !data.is_empty() {
+                writer.write_all(data)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = write_res {
+            self.pending_bytes = None;
+            return Err(e);
+        }
+        if let Some(pb) = self.pending_bytes.as_mut() {
+            *pb = pb.saturating_add(total_len as u64);
+        }
 
         self.pending += 1;
-        if self.pending >= self.batch_size {
+        if !self.in_transaction && self.pending >= self.batch_size {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation fast path for row mutation records (`Insert`, `Update`,
+    /// `Delete`). Writes the exact byte layout of `encode_wal_payload` +
+    /// [`Self::append`] directly into the WAL `BufWriter` using a streaming
+    /// CRC32 hasher.
+    pub fn append_row_record(
+        &mut self,
+        tx_id: u64,
+        record_type: WalRecordType,
+        table: &str,
+        page_id: u32,
+        slot_index: u16,
+        row_bytes: &[u8],
+    ) -> io::Result<()> {
+        if matches!(self.sync_mode, WalSyncMode::Off) {
+            return Ok(());
+        }
+        let name = table.as_bytes();
+        let payload_len = 4 + name.len() + 10 + row_bytes.len();
+        let lsn = self.next_lsn;
+        self.next_lsn += 1;
+        let total_len = (WAL_HEADER_SIZE + payload_len) as u32;
+
+        // 25-byte WAL record header + 4-byte table name length prefix.
+        let mut header = [0u8; WAL_HEADER_SIZE + 4];
+        header[0..4].copy_from_slice(&total_len.to_le_bytes());
+        header[8..16].copy_from_slice(&tx_id.to_le_bytes());
+        header[16] = record_type as u8;
+        header[17..25].copy_from_slice(&lsn.to_le_bytes());
+        header[25..29].copy_from_slice(&(name.len() as u32).to_le_bytes());
+
+        // Fixed middle fields of the row payload: page_id(4) + slot_index(2) + row_len(4).
+        let mut mid = [0u8; 10];
+        mid[0..4].copy_from_slice(&page_id.to_le_bytes());
+        mid[4..6].copy_from_slice(&slot_index.to_le_bytes());
+        mid[6..10].copy_from_slice(&(row_bytes.len() as u32).to_le_bytes());
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[8..29]);
+        hasher.update(name);
+        hasher.update(&mid);
+        if !row_bytes.is_empty() {
+            hasher.update(row_bytes);
+        }
+        let crc = hasher.finalize();
+        header[4..8].copy_from_slice(&crc.to_le_bytes());
+
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| io::Error::other("WAL writer unavailable"))?;
+        let write_res = writer
+            .write_all(&header)
+            .and_then(|()| writer.write_all(name))
+            .and_then(|()| writer.write_all(&mid))
+            .and_then(|()| {
+                if !row_bytes.is_empty() {
+                    writer.write_all(row_bytes)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(e) = write_res {
+            self.pending_bytes = None;
+            return Err(e);
+        }
+        if let Some(pb) = self.pending_bytes.as_mut() {
+            *pb = pb.saturating_add(total_len as u64);
+        }
+
+        self.pending += 1;
+        if !self.in_transaction && self.pending >= self.batch_size {
             self.flush()?;
         }
         Ok(())
@@ -823,16 +948,26 @@ impl Wal {
         }
         // Borrow the writer only for the I/O, then drop it before touching the
         // generation counters (which borrow `self`).
+        let tracked_len = self
+            .pending_bytes
+            .map(|pb| self.synced_len.saturating_add(pb));
         let new_len = {
             let writer = self
                 .writer
                 .as_mut()
                 .ok_or_else(|| io::Error::other("WAL writer unavailable"))?;
-            writer.flush()?;
-            writer.get_ref().metadata()?.len()
+            if let Err(e) = writer.flush() {
+                self.pending_bytes = None;
+                return Err(e);
+            }
+            match tracked_len {
+                Some(len) => len,
+                None => writer.get_ref().metadata()?.len(),
+            }
         };
         self.synced_len = new_len;
         self.pending = 0;
+        self.pending_bytes = Some(0);
         if matches!(self.sync_mode, WalSyncMode::Off) {
             return Ok(None);
         }
@@ -864,6 +999,7 @@ impl Wal {
     pub fn discard_and_truncate_to(&mut self, len: u64) -> io::Result<()> {
         if matches!(self.sync_mode, WalSyncMode::Off) {
             self.pending = 0;
+            self.pending_bytes = None;
             self.synced_len = len;
             return Ok(());
         }
@@ -881,13 +1017,14 @@ impl Wal {
         file.seek(SeekFrom::End(0))?;
         file.sync_data()?;
         let sync_fd = file.try_clone()?;
-        self.writer = Some(BufWriter::new(file));
+        self.writer = Some(BufWriter::with_capacity(WAL_BUF_CAPACITY, file));
         // Everything that survived the truncation was just `sync_data`ed
         // above, and everything past `len` is intentionally discarded; settle
         // all registered generations and drop any deferred claim.
         self.deferred_gen = None;
         self.shared.replace_file(Some(sync_fd));
         self.pending = 0;
+        self.pending_bytes = Some(0);
         self.synced_len = len;
         Ok(())
     }
@@ -1114,13 +1251,13 @@ fn parse_record_at(file: &mut File, pos: u64, file_len: u64) -> io::Result<Parse
         file.read_exact(&mut data)?;
     }
 
-    // Verify CRC (includes lsn in the hash input)
-    let mut crc_input = Vec::with_capacity(17 + data.len());
-    crc_input.extend_from_slice(&tx_id.to_le_bytes());
-    crc_input.push(record_type as u8);
-    crc_input.extend_from_slice(&lsn.to_le_bytes());
-    crc_input.extend_from_slice(&data);
-    if crc32fast::hash(&crc_input) != stored_crc {
+    // Verify CRC (includes lsn in the hash input) without allocating a copy.
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&header[8..25]);
+    if !data.is_empty() {
+        hasher.update(&data);
+    }
+    if hasher.finalize() != stored_crc {
         return Ok(ParseOutcome::Corrupt {
             reason: "CRC32 mismatch",
             resume_at: Some(next_pos),
@@ -1208,6 +1345,8 @@ impl Wal {
             next_lsn: 1,
             records_start,
             synced_len: records_start,
+            pending_bytes: Some(0),
+            in_transaction: false,
             shared: Arc::new(WalSyncShared::new(None)),
             defer_sync: false,
             deferred_gen: None,
@@ -1231,12 +1370,13 @@ impl Wal {
             .open(&self.path)?;
         write_wal_file_header(&mut file)?;
         let sync_fd = file.try_clone()?;
-        self.writer = Some(BufWriter::new(file));
+        self.writer = Some(BufWriter::with_capacity(WAL_BUF_CAPACITY, file));
         // The old records are gone; settle their generations and swap the
         // fsync fd so outstanding tickets can never block on them.
         self.shared.replace_file(Some(sync_fd));
         self.records_start = WAL_FILE_HEADER_SIZE;
         self.pending = 0;
+        self.pending_bytes = Some(0);
         self.synced_len = WAL_FILE_HEADER_SIZE;
         Ok(())
     }
@@ -1252,6 +1392,7 @@ impl Wal {
     pub fn discard_pending(&mut self) -> io::Result<()> {
         if matches!(self.sync_mode, WalSyncMode::Off) {
             self.pending = 0;
+            self.pending_bytes = None;
             return Ok(());
         }
 
@@ -1268,12 +1409,13 @@ impl Wal {
         file.set_len(self.synced_len)?;
         file.sync_data()?;
         let sync_fd = file.try_clone()?;
-        self.writer = Some(BufWriter::new(file));
+        self.writer = Some(BufWriter::with_capacity(WAL_BUF_CAPACITY, file));
         // The surviving prefix was just `sync_data`ed; settle all registered
         // generations and drop any deferred claim over discarded bytes.
         self.deferred_gen = None;
         self.shared.replace_file(Some(sync_fd));
         self.pending = 0;
+        self.pending_bytes = None;
         self.synced_len = self.records_start;
         Ok(())
     }
@@ -1801,6 +1943,107 @@ mod tests {
             !WAL_FSYNC_FAILPOINTS.lock().unwrap().contains(&addr),
             "dropping the WAL must remove its armed failpoint"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn append_row_record_is_byte_identical_to_append() {
+        let (mut wal_a, path_a) = temp_wal("row_rec_a");
+        let (mut wal_b, path_b) = temp_wal("row_rec_b");
+
+        let table = "Post";
+        let page_id = 42u32;
+        let slot_index = 7u16;
+        let row_bytes = b"PROW\x01\x00hello-row-payload";
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        payload.extend_from_slice(table.as_bytes());
+        payload.extend_from_slice(&page_id.to_le_bytes());
+        payload.extend_from_slice(&slot_index.to_le_bytes());
+        payload.extend_from_slice(&(row_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(row_bytes);
+
+        wal_a.append(99, WalRecordType::Insert, &payload).unwrap();
+        wal_b
+            .append_row_record(
+                99,
+                WalRecordType::Insert,
+                table,
+                page_id,
+                slot_index,
+                row_bytes,
+            )
+            .unwrap();
+
+        // Also check empty payload (Delete shape).
+        let mut del_payload = Vec::new();
+        del_payload.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        del_payload.extend_from_slice(table.as_bytes());
+        del_payload.extend_from_slice(&page_id.to_le_bytes());
+        del_payload.extend_from_slice(&slot_index.to_le_bytes());
+        del_payload.extend_from_slice(&0u32.to_le_bytes());
+
+        wal_a
+            .append(100, WalRecordType::Delete, &del_payload)
+            .unwrap();
+        wal_b
+            .append_row_record(100, WalRecordType::Delete, table, page_id, slot_index, &[])
+            .unwrap();
+
+        wal_a.flush().unwrap();
+        wal_b.flush().unwrap();
+
+        let bytes_a = std::fs::read(&path_a).unwrap();
+        let bytes_b = std::fs::read(&path_b).unwrap();
+        assert_eq!(
+            bytes_a, bytes_b,
+            "append_row_record must be bit-identical to append"
+        );
+        assert_eq!(wal_b.synced_len().unwrap(), bytes_b.len() as u64);
+
+        drop(wal_a);
+        drop(wal_b);
+        std::fs::remove_file(&path_a).ok();
+        std::fs::remove_file(&path_b).ok();
+    }
+
+    #[test]
+    fn in_transaction_defers_batch_fsync_until_commit_and_tracks_len() {
+        let (mut wal, path) = temp_wal("in_tx_defer");
+        let base_fsyncs = wal.fsync_count();
+
+        wal.set_in_transaction(true);
+        wal.append(1, WalRecordType::Begin, &[]).unwrap();
+        let payload = vec![b'x'; 128];
+        // 1,000 records * ~153 bytes > 64 KiB buffer and >> batch_size (4).
+        for i in 0..1_000u32 {
+            wal.append_row_record(1, WalRecordType::Insert, "Post", i, 0, &payload)
+                .unwrap();
+        }
+        assert_eq!(
+            wal.fsync_count() - base_fsyncs,
+            0,
+            "mid-transaction appends must not trigger batch fsyncs"
+        );
+        wal.append(1, WalRecordType::Commit, &[]).unwrap();
+        wal.set_in_transaction(false);
+        wal.flush().unwrap();
+
+        assert_eq!(
+            wal.fsync_count() - base_fsyncs,
+            1,
+            "commit flush must issue exactly one fsync"
+        );
+        let disk_len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            wal.synced_len().unwrap(),
+            disk_len,
+            "tracked synced_len must match OS file length"
+        );
+        assert_eq!(wal.read_all().unwrap().len(), 1_002);
+
+        drop(wal);
         std::fs::remove_file(&path).ok();
     }
 }

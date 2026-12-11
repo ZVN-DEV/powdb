@@ -3,6 +3,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(super) fn encode_wal_payload(table: &str, rid: RowId, row_bytes: &[u8]) -> Vec<u8> {
     let name = table.as_bytes();
     let mut out = Vec::with_capacity(4 + name.len() + 4 + 2 + 4 + row_bytes.len());

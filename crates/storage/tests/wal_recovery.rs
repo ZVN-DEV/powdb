@@ -658,3 +658,154 @@ fn test_checkpoint_then_crash_no_duplicates() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A large uncommitted explicit transaction (>64 KiB so records spill out of
+/// the WAL BufWriter to the OS file) must perform zero mid-tx fsyncs and
+/// must NOT replay any of its rows after a hard crash, while preserving prior
+/// committed rows.
+#[test]
+fn large_uncommitted_transaction_exceeding_wal_buffer_does_not_replay_on_crash() {
+    let dir = temp_dir("large_uncommitted_spill");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.insert(
+            "users",
+            &vec![Value::Int(0), Value::Str("committed".into())],
+        )
+        .unwrap();
+        cat.commit_autocommit().unwrap();
+
+        let base_fsyncs = cat.wal_fsync_count();
+        cat.begin_transaction().unwrap();
+        let pad = "p".repeat(120);
+        for i in 1..=1_500i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            cat.wal_fsync_count() - base_fsyncs,
+            0,
+            "BEGIN and uncommitted inserts must not issue fsyncs before COMMIT"
+        );
+        // Verify bytes actually spilled past the 64 KiB BufWriter to the OS file.
+        let wal_size = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+        assert!(
+            wal_size > 64 * 1024,
+            "expected uncommitted tx to spill past 64 KiB buffer, got {wal_size} bytes"
+        );
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let rows: Vec<_> = cat.scan("users").unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "only the pre-tx committed row may survive an uncommitted tx crash"
+        );
+        assert_eq!(rows[0].1[0], Value::Int(0));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A large explicit transaction (>64 KiB WAL bytes) must pay exactly ONE
+/// fsync on COMMIT, and every acknowledged row must survive a hard crash.
+#[test]
+fn large_transaction_commit_uses_single_fsync_and_survives_crash() {
+    let dir = temp_dir("large_tx_single_fsync");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.checkpoint().unwrap();
+
+        let base_fsyncs = cat.wal_fsync_count();
+        cat.begin_transaction().unwrap();
+        let pad = "q".repeat(120);
+        for i in 0..1_500i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        assert_eq!(cat.wal_fsync_count() - base_fsyncs, 0);
+        cat.commit_transaction().unwrap();
+        assert_eq!(
+            cat.wal_fsync_count() - base_fsyncs,
+            1,
+            "entire transaction (BEGIN + 1500 rows + COMMIT) must cost exactly 1 fsync"
+        );
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let rows: Vec<_> = cat.scan("users").unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            rows.len(),
+            1_500,
+            "all 1500 committed rows must survive crash"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Rolling back a large explicit transaction that spilled past the 64 KiB
+/// BufWriter must cleanly truncate the WAL and leave subsequent commits intact
+/// across a hard crash.
+#[test]
+fn large_transaction_rollback_truncates_spilled_wal_records() {
+    let dir = temp_dir("large_tx_rollback_spill");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    {
+        let mut cat = Catalog::create(&dir).unwrap();
+        cat.create_table(user_schema()).unwrap();
+        cat.insert("users", &vec![Value::Int(1), Value::Str("before".into())])
+            .unwrap();
+        cat.commit_autocommit().unwrap();
+
+        cat.begin_transaction().unwrap();
+        let pad = "r".repeat(120);
+        for i in 10..1_510i64 {
+            cat.insert(
+                "users",
+                &vec![Value::Int(i), Value::Str(format!("{pad}_{i}"))],
+            )
+            .unwrap();
+        }
+        cat.rollback_to_last_sync().unwrap();
+
+        cat.insert("users", &vec![Value::Int(2), Value::Str("after".into())])
+            .unwrap();
+        cat.commit_autocommit().unwrap();
+        std::mem::forget(cat);
+    }
+
+    {
+        let cat = Catalog::open(&dir).unwrap();
+        let mut ids: Vec<i64> = cat
+            .scan("users")
+            .unwrap()
+            .map(|r| match r.unwrap().1[0] {
+                Value::Int(v) => v,
+                _ => panic!("expected Int"),
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1634,6 +1634,7 @@ impl Catalog {
         let id = self.next_tx_id;
         self.next_tx_id = self.next_tx_id.wrapping_add(1);
         self.active_tx_id = Some(id);
+        self.wal.set_in_transaction(true);
         self.dirty_budget.set_rollback_pinned(true);
         self.tx_start_len = Some(start_len);
         self.pending_autocommit_tx_ids.clear();
@@ -1661,6 +1662,7 @@ impl Catalog {
         let id = self.next_tx_id;
         self.next_tx_id = self.next_tx_id.wrapping_add(1);
         self.active_tx_id = Some(id);
+        self.wal.set_in_transaction(true);
         // From here until COMMIT/ROLLBACK the dirty pages are the only copy of
         // the transaction's state, so they may not be spilled to disk to
         // relieve the budget. See `DirtyPageBudget`.
@@ -1669,11 +1671,11 @@ impl Catalog {
         self.pending_autocommit_tx_ids.clear();
         self.begin_rollback_memento_if_wal_off();
         if !self.wal.is_off() {
-            if let Err(error) = self
-                .wal
-                .append(id, WalRecordType::Begin, &[])
-                .and_then(|_| self.wal.flush())
-            {
+            // Buffer BEGIN without issuing an upfront fsync: nothing in the
+            // transaction is durable until COMMIT, and because `start_len`
+            // already flushed prior pending bytes, BEGIN is guaranteed to
+            // precede any transaction records that spill from `BufWriter`.
+            if let Err(error) = self.wal.append(id, WalRecordType::Begin, &[]) {
                 self.abandon_untrusted_state();
                 return Err(error);
             }
@@ -1687,9 +1689,17 @@ impl Catalog {
         self.dirty_budget.set_rollback_pinned(false);
         if let Some(id) = self.active_tx_id.take() {
             if !self.wal.is_off() {
-                self.wal.append(id, WalRecordType::Commit, &[])?;
+                if let Err(e) = self.wal.append(id, WalRecordType::Commit, &[]) {
+                    self.wal.set_in_transaction(false);
+                    return Err(e);
+                }
+                self.wal.set_in_transaction(false);
                 self.wal.flush()?;
+            } else {
+                self.wal.set_in_transaction(false);
             }
+        } else {
+            self.wal.set_in_transaction(false);
         }
         self.tx_start_len = None;
         // The transaction committed: its rows are durable and can no longer be
@@ -1823,8 +1833,14 @@ impl Catalog {
         if self.wal.is_off() {
             return Ok(());
         }
-        let payload = encode_wal_payload(table, rid, row_bytes);
-        self.wal.append(tx_id, record_type, &payload)?;
+        self.wal.append_row_record(
+            tx_id,
+            record_type,
+            table,
+            rid.page_id,
+            rid.slot_index,
+            row_bytes,
+        )?;
         if self.active_tx_id.is_none() {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -1960,6 +1976,7 @@ impl Catalog {
             self.pending_free_overflow.clear();
             self.tx_start_len = None;
             self.active_tx_id = None;
+            self.wal.set_in_transaction(false);
             if let Err(error) = self
                 .wal
                 .discard_pending()
@@ -1987,6 +2004,7 @@ impl Catalog {
                 let _ = self.wal.append(id, WalRecordType::Rollback, &[]);
             }
         }
+        self.wal.set_in_transaction(false);
         if let Err(error) = self.wal.discard_and_truncate_to(start_len) {
             self.abandon_untrusted_state();
             return Err(error);
@@ -2076,6 +2094,7 @@ impl Catalog {
             self.pending_free_overflow.clear();
             self.tx_start_len = None;
             self.active_tx_id = None;
+            self.wal.set_in_transaction(false);
             self.wal.discard_pending()?;
             self.apply_pending_wal_sync_mode()?;
             return Ok(());
@@ -2086,6 +2105,7 @@ impl Catalog {
         }
         self.commit_rollback_memento();
         self.pending_autocommit_tx_ids.clear();
+        self.wal.set_in_transaction(false);
         let truncate_result = match self.tx_start_len.take() {
             Some(start_len) => self.wal.discard_and_truncate_to(start_len),
             None => self.wal.discard_pending(),
@@ -2099,6 +2119,7 @@ impl Catalog {
     /// skips checkpointing, but the WAL is left intact for reopen/recovery.
     pub fn abandon_untrusted_state(&mut self) {
         self.sync_poisoned = true;
+        self.wal.set_in_transaction(false);
         self.dirty_budget.set_rollback_pinned(false);
         for tbl in &mut self.tables {
             tbl.heap.discard_dirty();
@@ -2481,8 +2502,14 @@ impl Catalog {
         // Insert first so the WAL record carries the real RowId (see
         // `insert` for the ordering/durability argument).
         let new_rid = tbl.insert_encoded(values, &row_bytes)?;
-        let payload = encode_wal_payload(&tbl.schema.table_name, new_rid, &row_bytes);
-        wal.append(tx_id, WalRecordType::Insert, &payload)?;
+        wal.append_row_record(
+            tx_id,
+            WalRecordType::Insert,
+            &tbl.schema.table_name,
+            new_rid.page_id,
+            new_rid.slot_index,
+            &row_bytes,
+        )?;
         if autocommit {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -2567,8 +2594,14 @@ impl Catalog {
         }
         let tx_id = self.next_tx();
         for &rid in rids {
-            let payload = encode_wal_payload(table, rid, &[]);
-            self.wal.append(tx_id, WalRecordType::Delete, &payload)?;
+            self.wal.append_row_record(
+                tx_id,
+                WalRecordType::Delete,
+                table,
+                rid.page_id,
+                rid.slot_index,
+                &[],
+            )?;
         }
         if self.active_tx_id.is_none() && !rids.is_empty() {
             self.pending_autocommit_tx_ids.push(tx_id);
@@ -2647,29 +2680,24 @@ impl Catalog {
         // `wal` while the scan pins `tables[slot]` mutably.
         let Catalog { tables, wal, .. } = self;
         let tbl = &mut tables[slot];
-        // Pre-encode the table-name prefix of every WAL payload once —
-        // it doesn't vary row-to-row, and the per-row rid+row bytes are
-        // the only things we append inside the hook.
-        let name_bytes = table.as_bytes();
-        let count = tbl.scan_delete_matching_with_hook(pred, |rid, row_bytes| {
-            let mut payload: Vec<u8> =
-                Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
-            payload.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-            payload.extend_from_slice(name_bytes);
-            payload.extend_from_slice(&rid.page_id.to_le_bytes());
-            payload.extend_from_slice(&rid.slot_index.to_le_bytes());
-            // Delete records carry no row payload on replay, but we
-            // match the `encode_wal_payload` layout so `decode_wal_payload`
-            // (which is type-agnostic) parses them cleanly.
-            payload.extend_from_slice(&0u32.to_le_bytes());
-            // Best-effort append — if it errors we have no way to
-            // propagate from inside the hook; we swallow it here and
-            // the outer scan's `io::Result` will still succeed. In
-            // practice the `BufWriter`-backed `Wal::append` only errors
-            // on allocation failure or a disk-full fsync, both of
-            // which would fail the outer flush below as well.
-            let _ = wal.append(tx_id, WalRecordType::Delete, &payload);
+        let mut wal_err: Option<io::Error> = None;
+        let count = tbl.scan_delete_matching_with_hook(pred, |rid, _row_bytes| {
+            if wal_err.is_none() {
+                if let Err(e) = wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Delete,
+                    table,
+                    rid.page_id,
+                    rid.slot_index,
+                    &[],
+                ) {
+                    wal_err = Some(e);
+                }
+            }
         })?;
+        if let Some(e) = wal_err {
+            return Err(e);
+        }
         if autocommit && count > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -2708,18 +2736,24 @@ impl Catalog {
         let autocommit = self.active_tx_id.is_none();
         let Catalog { tables, wal, .. } = self;
         let tbl = &mut tables[slot];
-        let name_bytes = table.as_bytes();
+        let mut wal_err: Option<io::Error> = None;
         let result = tbl.scan_patch_matching_with_hook(pred, try_mutate, |rid, row_bytes| {
-            let mut payload: Vec<u8> =
-                Vec::with_capacity(4 + name_bytes.len() + 10 + row_bytes.len());
-            payload.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-            payload.extend_from_slice(name_bytes);
-            payload.extend_from_slice(&rid.page_id.to_le_bytes());
-            payload.extend_from_slice(&rid.slot_index.to_le_bytes());
-            payload.extend_from_slice(&(row_bytes.len() as u32).to_le_bytes());
-            payload.extend_from_slice(row_bytes);
-            let _ = wal.append(tx_id, WalRecordType::Update, &payload);
+            if wal_err.is_none() {
+                if let Err(e) = wal.append_row_record(
+                    tx_id,
+                    WalRecordType::Update,
+                    table,
+                    rid.page_id,
+                    rid.slot_index,
+                    row_bytes,
+                ) {
+                    wal_err = Some(e);
+                }
+            }
         })?;
+        if let Some(e) = wal_err {
+            return Err(e);
+        }
         if autocommit && result.0 > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
