@@ -16,6 +16,7 @@ use super::auth::Principal;
 use super::classify::error_response;
 use super::query::dispatch_query;
 use super::wire::write_msg_with_budget;
+use super::write_batcher::WriteBatcher;
 
 /// Fixed reader-permit pool. Read-only autocommit statements take one permit;
 /// writers, sync operations, and explicit transactions take the entire pool.
@@ -51,6 +52,8 @@ pub struct TxGate {
     pub(super) reader_bypass: Arc<AtomicBool>,
     pub(super) permit_count: u32,
     pub(super) max_tx_lifetime: Option<Duration>,
+    /// Shared coalescer for contended autocommit DML writes.
+    pub(super) write_batcher: Arc<WriteBatcher>,
 }
 
 pub const DEFAULT_TX_GATE_READER_PERMITS: u32 = 1024;
@@ -94,6 +97,7 @@ fn new_tx_gate_with_permits_and_max_tx_lifetime(
         reader_bypass: Arc::new(AtomicBool::new(false)),
         permit_count,
         max_tx_lifetime,
+        write_batcher: Arc::new(WriteBatcher::new()),
     }
 }
 

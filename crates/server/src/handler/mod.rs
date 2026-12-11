@@ -7,6 +7,7 @@ mod query;
 mod sync;
 mod transaction;
 mod wire;
+mod write_batcher;
 
 use crate::metrics::{Metrics, QueryOutcome, SyncOperation};
 use crate::protocol::{

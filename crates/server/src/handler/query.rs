@@ -25,6 +25,7 @@ use super::wire::{
     read_message_cancel_safe, ConnectionTermination, DecodedWireMessage, FrameReadError,
     FrameStream, WireResultMode,
 };
+use super::write_batcher::is_batchable_dml;
 
 /// Maximum query text length accepted from the wire (1 MB).
 pub(super) const MAX_QUERY_LENGTH: usize = 1024 * 1024;
@@ -923,6 +924,53 @@ where
     };
     let tx_control = transaction_control(&stmt);
     let autocommit_admission = statement_admission(&stmt);
+    if ctx.tx_permit.is_none()
+        && !ctx.engine_read_only
+        && tx_control.is_none()
+        && is_batchable_dml(&stmt)
+    {
+        if !ctx.tx_gate.write_batcher.is_active() {
+            if let Ok(permit) = ctx
+                .tx_gate
+                .clone()
+                .try_acquire_many_owned(ctx.tx_gate.permit_count())
+            {
+                let (resp, ticket, termination, _) = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: ctx.stream,
+                    },
+                    Some(permit),
+                    stmt,
+                    |engine, stmt, _principal| {
+                        execute_write_deferred(&engine, |eng| eng.execute_statement(stmt))
+                    },
+                )
+                .await;
+                return (resp, ticket, termination);
+            }
+        }
+        return ctx
+            .tx_gate
+            .write_batcher
+            .execute_batched(
+                ctx.engine,
+                &ctx.tx_gate,
+                stmt,
+                ctx.result_mode,
+                ctx.query_timeout,
+                query_deadline,
+                ctx.tx_wait_timeout,
+                ctx.metrics,
+                ctx.stream,
+            )
+            .await;
+    }
     let can_try_read = autocommit_admission == AdmissionMode::Reader;
     let is_rollback = tx_control == Some(TransactionControl::Rollback);
     let parsed_query = Arc::new(ParsedPowql {
@@ -1043,6 +1091,53 @@ where
     };
     let tx_control = transaction_control(&stmt);
     let autocommit_admission = statement_admission(&stmt);
+    if ctx.tx_permit.is_none()
+        && !ctx.engine_read_only
+        && tx_control.is_none()
+        && is_batchable_dml(&stmt)
+    {
+        if !ctx.tx_gate.write_batcher.is_active() {
+            if let Ok(permit) = ctx
+                .tx_gate
+                .clone()
+                .try_acquire_many_owned(ctx.tx_gate.permit_count())
+            {
+                let (resp, ticket, termination, _) = run_blocking_query_releasing(
+                    BlockingQuery {
+                        engine: ctx.engine,
+                        principal: ctx.principal,
+                        result_mode: ctx.result_mode,
+                        query_timeout: ctx.query_timeout,
+                        query_deadline,
+                        metrics: ctx.metrics,
+                        stream: ctx.stream,
+                    },
+                    Some(permit),
+                    stmt,
+                    |engine, stmt, _principal| {
+                        execute_write_deferred(&engine, |eng| eng.execute_statement(stmt))
+                    },
+                )
+                .await;
+                return (resp, ticket, termination);
+            }
+        }
+        return ctx
+            .tx_gate
+            .write_batcher
+            .execute_batched(
+                ctx.engine,
+                &ctx.tx_gate,
+                stmt,
+                ctx.result_mode,
+                ctx.query_timeout,
+                query_deadline,
+                ctx.tx_wait_timeout,
+                ctx.metrics,
+                ctx.stream,
+            )
+            .await;
+    }
     let can_try_read = autocommit_admission == AdmissionMode::Reader;
     let is_rollback = tx_control == Some(TransactionControl::Rollback);
     let parsed_query = Arc::new(ParsedPowqlParams {
@@ -1086,7 +1181,7 @@ pub(super) struct DeferredQueryMetric {
 }
 
 /// Durability ticket + the deferred metric of the statement that produced it.
-type PendingDurability = (WalDurabilityTicket, DeferredQueryMetric);
+pub(super) type PendingDurability = (WalDurabilityTicket, DeferredQueryMetric);
 
 pub(super) async fn run_blocking_query<T, F, R>(
     ctx: BlockingQuery<'_, R>,
@@ -1165,6 +1260,7 @@ where
     tokio::pin!(timeout);
     let join_result = loop {
         tokio::select! {
+            biased;
             result = &mut handle => break result,
             _ = &mut timeout => {
                 exceeded_timeout = true;
