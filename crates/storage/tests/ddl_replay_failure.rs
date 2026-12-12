@@ -56,6 +56,7 @@ fn seed_spilled_row(dir: &std::path::Path) -> u32 {
     let rid = tbl.scan().map(|r| r.unwrap()).next().unwrap().0;
     let raw = tbl.heap.get(rid).unwrap().expect("row on disk");
     let stub = powdb_storage::row::raw_stub(tbl.schema(), tbl.row_layout(), &raw, 1)
+        .unwrap()
         .expect("v spilled into a chain");
     stub.first_page
 }

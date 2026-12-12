@@ -2797,11 +2797,18 @@ impl Engine {
                         &schema,
                     ) {
                         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(64);
+                        let mut decode_err = None;
                         for_each_row_raw_cancellable(&self.catalog, table, |_rid, data| {
-                            if compiled(data) {
-                                rows.push(decode_row(&schema, data));
+                            if decode_err.is_none() && compiled(data) {
+                                match decode_row(&schema, data) {
+                                    Ok(row) => rows.push(row),
+                                    Err(e) => decode_err = Some(e),
+                                }
                             }
                         })?;
+                        if let Some(e) = decode_err {
+                            return Err(e.into());
+                        }
                         return Ok(QueryResult::Rows { columns, rows });
                     }
                 }
@@ -3002,11 +3009,18 @@ impl Engine {
                         &schema,
                     ) {
                         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(64);
+                        let mut decode_err = None;
                         for_each_row_raw_cancellable(&self.catalog, table, |_rid, data| {
-                            if compiled(data) {
-                                rows.push(decode_row(&schema, data));
+                            if decode_err.is_none() && compiled(data) {
+                                match decode_row(&schema, data) {
+                                    Ok(row) => rows.push(row),
+                                    Err(e) => decode_err = Some(e),
+                                }
                             }
                         })?;
+                        if let Some(e) = decode_err {
+                            return Err(e.into());
+                        }
                         return Ok(QueryResult::Rows { columns, rows });
                     }
                 }
@@ -3132,7 +3146,13 @@ impl Engine {
                                         return std::ops::ControlFlow::Break(());
                                     }
                                     if compiled(data) {
-                                        rows.push(decode_row(&schema, data));
+                                        match decode_row(&schema, data) {
+                                            Ok(row) => rows.push(row),
+                                            Err(e) => {
+                                                cancel_err = Some(e.into());
+                                                return std::ops::ControlFlow::Break(());
+                                            }
+                                        }
                                     }
                                     std::ops::ControlFlow::Continue(())
                                 })
@@ -3145,10 +3165,22 @@ impl Engine {
                                         cancel_err = Some(e);
                                         return std::ops::ControlFlow::Break(());
                                     }
-                                    let pred_row =
-                                        decode_selective(&schema, &row_layout, data, &pred_cols);
-                                    if eval_predicate(predicate, &pred_row, &columns) {
-                                        rows.push(decode_row(&schema, data));
+                                    let matched =
+                                        decode_selective(&schema, &row_layout, data, &pred_cols)
+                                            .and_then(|pred_row| {
+                                                if eval_predicate(predicate, &pred_row, &columns) {
+                                                    decode_row(&schema, data).map(Some)
+                                                } else {
+                                                    Ok(None)
+                                                }
+                                            });
+                                    match matched {
+                                        Ok(Some(row)) => rows.push(row),
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            cancel_err = Some(e.into());
+                                            return std::ops::ControlFlow::Break(());
+                                        }
                                     }
                                     std::ops::ControlFlow::Continue(())
                                 })
@@ -3575,21 +3607,32 @@ impl Engine {
 
                                 let pred_cols = predicate_column_indices_json(predicate, &columns);
                                 let mut count: i64 = 0;
+                                let mut decode_err = None;
                                 for_each_row_raw_cancellable(
                                     &self.catalog,
                                     table,
                                     |_rid, data| {
-                                        let pred_row = decode_selective(
+                                        if decode_err.is_some() {
+                                            return;
+                                        }
+                                        match decode_selective(
                                             &schema,
                                             &row_layout,
                                             data,
                                             &pred_cols,
-                                        );
-                                        if eval_predicate(predicate, &pred_row, &columns) {
-                                            count += 1;
+                                        ) {
+                                            Ok(pred_row) => {
+                                                if eval_predicate(predicate, &pred_row, &columns) {
+                                                    count += 1;
+                                                }
+                                            }
+                                            Err(e) => decode_err = Some(e),
                                         }
                                     },
                                 )?;
+                                if let Some(e) = decode_err {
+                                    return Err(e.into());
+                                }
                                 return Ok(QueryResult::Scalar(Value::Int(count)));
                             } else if let Some(count) = self.count_filtered_on_disk(
                                 table,

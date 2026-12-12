@@ -51,7 +51,7 @@ fn table_scan_matches_old_decoder_for_legacy_and_prefixed_rows() {
         let encoded = encode_row(&schema, values);
         for bytes in [&encoded[..], &encoded[ROW_PREFIX_SIZE..]] {
             table.heap.insert(bytes).unwrap();
-            expected.push(decode_row(&schema, bytes));
+            expected.push(decode_row(&schema, bytes).unwrap());
         }
     }
     assert_eq!(

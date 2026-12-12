@@ -675,7 +675,14 @@ impl Engine {
                                 cancel_err = Some(e);
                                 return ControlFlow::Break(());
                             }
-                            let pred_row = decode_selective(schema, &row_layout, data, &pred_cols);
+                            let pred_row =
+                                match decode_selective(schema, &row_layout, data, &pred_cols) {
+                                    Ok(pred_row) => pred_row,
+                                    Err(e) => {
+                                        cancel_err = Some(e.into());
+                                        return ControlFlow::Break(());
+                                    }
+                                };
                             if eval_predicate(predicate, &pred_row, &columns) {
                                 rids.push(rid);
                             }

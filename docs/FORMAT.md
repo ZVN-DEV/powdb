@@ -34,6 +34,59 @@ start at page id 1. The superblock stores `PHEAP`, heap format version, flags,
 page size, and the first data page id. Existing heap files whose page 0 is not a
 meta superblock are opened as legacy heap v1.
 
+Superblock layout, as byte offsets into page 0 (the 20-byte page header comes
+first):
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 20 | 5 | `PHEAP` |
+| 25 | 2 | heap format version (`u16` LE) |
+| 27 | 2 | flags (`u16` LE, 0) |
+| 29 | 2 | page size (`u16` LE, 4096) |
+| 31 | 4 | first data page (`u32` LE, 1) |
+| 35 | 4 | written-page count (`u32` LE), since v0.31.0 |
+
+The written-page count is the number of pages of the file known to be on disk:
+every page below it was written and then fsynced. The heap raises it after the
+fsync of a flush (a checkpoint, or a clean close), writing and fsyncing the
+superblock again, and never lowers it. It is not raised while a statement that
+can still roll back the file's length is open, on a read-only handle, or for a
+legacy v1 heap.
+
+Builds before v0.31.0 never wrote these 4 bytes, so they read as 0, which means
+"no count recorded" and checks nothing. Those builds also never read them, so a
+heap carrying a count opens on an older build unchanged (it simply goes
+unchecked there). This is not a format version bump.
+
+What the count decides:
+
+- A heap file shorter than its count was truncated. It is refused with
+  `CorruptData`: pages that were fsynced cannot disappear in a crash, and the
+  write-ahead log that described them was emptied by the checkpoint that
+  recorded the count.
+- Below the count, a page whose page type byte is 0 (a page that reads back as
+  all zeros) lost a write that had reached disk. It is refused with
+  `PageCorrupt`, at open and on every cold read, and by `verify_integrity`.
+- At or past the count, a page of zeros is still the state a crash leaves
+  (a page allocated after the last fsync), and so is a file that ends early.
+  The open sweep rewrites such a page as an empty data page, as it always has,
+  and WAL replay puts back every committed row it held.
+
+The rule asks for a page type, not for a checksum, so a legacy page written
+before page checksums still opens below the count (see "Page checksums").
+
+The count describes the file that recorded it. Restoring an incremental backup
+chain assembles a heap from pages of different snapshots, and an increment
+taken before v0.31.0 may not ship page 0, so the restored superblock can come
+from an earlier snapshot (even of a dropped table's longer heap). When page 0
+did not ship, the restore clears the count; the heap opens unchecked and
+records a fresh count at its first checkpoint.
+
+Since v0.31.0 a new heap page is allocated as a blank, stamped data page rather
+than a block of zeros, so a page that is allocated and then never filled (a
+rolled-back statement, a gap WAL replay grows the file through) is a valid
+empty page on disk, not a zero page.
+
 ### Schema-change rewrite file (`{table}.heap.rewrite`)
 
 `alter <T> add column` and `drop column` build the table's new heap in a
@@ -68,12 +121,30 @@ server into a permanent restart loop. There is no salvage or skip-corrupt-pages
 mode; recover by restoring a backup. `HeapFile::verify_integrity()` scans a whole
 file on demand for a scrub that does not depend on which read path serves a page.
 
+Verification is validate-if-present: a page whose checksum flag is clear is
+read as a legacy page written before checksums (v0.4.1) and is not checked. A
+writable open stamps such a page. A block of zeros also has the flag clear, so
+on its own this rule read a zeroed page as an empty legacy page. Since v0.31.0
+the heap's written-page count closes that gap (see "Heap files"): below the
+count, a page without a page type is refused.
+
+The count does not refuse a legacy page that carries its page type. A restored
+directory can hold one below its count: the open sweep stamps a legacy page in
+place without changing its LSN, so an incremental backup taken after that does
+not ship the stamped image, and the restore pairs the older image with the
+newer superblock.
+
 ## Rows
 
 New row bytes are `PROW` + `u16 version` + the legacy compact row body. The body
 still begins with its `u16` body length, followed by the null bitmap, fixed
 region, variable-offset table, and variable data. This keeps legacy row decoding
 available while giving new rows a front-door version guard.
+
+Since v0.31.0 a row whose bytes do not fit its table's column layout (an offset
+or a field outside the row) is a `CorruptData` error from every decoder, and so
+from the query that read it. Before, the decoder sliced out of bounds, which
+under the release profile's `panic = "abort"` killed the process on each read.
 
 ## WAL
 
