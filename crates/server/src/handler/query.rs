@@ -1054,17 +1054,17 @@ where
         }
         None => {
             let admission = autocommit_admission;
-            let permit = match acquire_autocommit_permit(
-                &tx_gate,
-                admission,
-                tx_wait_timeout,
-                metrics,
-            )
-            .await
-            {
-                Ok(permit) => permit,
-                Err(response) => return (response, None, None),
-            };
+            // An inline fallback may already have consumed part of the
+            // budget. Reader admission and a dirty-view writer retry share
+            // the rest, including time spent discovering the dirty view.
+            let now = Instant::now();
+            let gate_budget = tx_wait_timeout.min(query_deadline.saturating_duration_since(now));
+            let gate_deadline = now + gate_budget;
+            let permit =
+                match acquire_autocommit_permit(&tx_gate, admission, gate_budget, metrics).await {
+                    Ok(permit) => permit,
+                    Err(response) => return (response, None, None),
+                };
             // The parsed AST can be large. Share the first parse with the
             // rare dirty-view retry instead of cloning it on every successful
             // autocommit read.
@@ -1103,7 +1103,7 @@ where
                 let writer_permit = match acquire_autocommit_permit(
                     &tx_gate,
                     AdmissionMode::Writer,
-                    tx_wait_timeout,
+                    gate_deadline.saturating_duration_since(Instant::now()),
                     metrics,
                 )
                 .await
@@ -1948,6 +1948,50 @@ pub(super) async fn settle_durability_ticket(ticket: WalDurabilityTicket) -> Opt
         Ok(Err(_)) => Some(QueryError::CommitOutcomeUnknown.to_string()),
         Err(e) => Some(format!("internal error: {e}")),
     }
+}
+
+#[tokio::test]
+async fn dirty_view_writer_inherits_the_readers_expired_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = super::transaction::new_tx_gate_with_permits(2);
+    // Another reader allows the initial read but prevents a writer.
+    let _reader = gate.try_acquire_many_owned(1).unwrap();
+    let (client, _peer) = tokio::io::duplex(64);
+    let budget = Duration::from_millis(5);
+    let timeout = Duration::from_secs(60);
+    let (response, _, _) = run_wire_query_state_machine(
+        QueryContext {
+            engine: Arc::new(RwLock::new(Engine::new(dir.path()).unwrap())),
+            engine_read_only: false,
+            tx_gate: gate,
+            tx_permit: &mut None,
+            principal: None,
+            result_mode: WireResultMode::Native,
+            query_timeout: timeout,
+            tx_wait_timeout: budget,
+            metrics: &Arc::new(Metrics::new()),
+            stream: FrameStream {
+                reader: &mut tokio::io::BufReader::new(client),
+                buffered: &mut Vec::new(),
+                pending: &mut Default::default(),
+            },
+        },
+        ParsedFrame {
+            query: Arc::new(()),
+            tx_control: None,
+            autocommit_admission: AdmissionMode::Reader,
+            query_deadline: Instant::now() + timeout,
+        },
+        move |_, _, _, _| {
+            std::thread::sleep(budget);
+            (Err(QueryError::ReadonlyNeedsWrite), None)
+        },
+    )
+    .await;
+    assert!(
+        matches!(response, Message::ErrorWithClass { class: ErrorClass::Timeout, message }
+        if message.contains("after 0ms"))
+    );
 }
 
 #[tokio::test]
