@@ -88,3 +88,42 @@ fn wal_off_insert_many_without_a_spill_row_maintains_every_index() {
     cat.insert_many("T", &rows).unwrap();
     check(&cat, &rows);
 }
+
+#[test]
+fn logged_batch_matches_serial_heap_across_page_runs_and_spills() {
+    let rows: Vec<_> = (0..320i64)
+        .map(|i| {
+            let len = if i == 135 { 12_000 } else { 500 };
+            vec![
+                Value::Int(i),
+                Value::Int(i % 7),
+                Value::Str("x".repeat(len)),
+            ]
+        })
+        .collect();
+    let write = |batch: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema()).unwrap();
+        cat.create_index_unique("T", "id", true).unwrap();
+        cat.create_index("T", "g").unwrap();
+        cat.begin_transaction().unwrap();
+        if batch {
+            cat.insert_many("T", &rows).unwrap();
+        } else {
+            for row in &rows {
+                cat.insert("T", row).unwrap();
+            }
+        }
+        cat.commit_transaction().unwrap();
+        check(&cat, &rows);
+        drop(cat);
+        let reopened = Catalog::open(dir.path()).unwrap();
+        check(&reopened, &rows);
+        std::fs::read(dir.path().join("T.heap")).unwrap()
+    };
+    let serial = write(false);
+    let batch = write(true);
+    assert_eq!(batch.len(), serial.len());
+    assert!(batch == serial, "heap bytes diverged from serial inserts");
+}
