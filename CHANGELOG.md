@@ -84,6 +84,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Reduced indexed point-lookup latency without caching unverified heap pages or
+  changing on-disk or wire formats:
+  - `DiskManager::read_page_uninit` reads directly into a 64-byte-aligned
+    uninitialized buffer via `pread(2)` without zero-filling or copying a 4 KiB
+    page by value, and `Page::verify_bytes_mut` runs a single aligned CRC32 pass
+    over the full page while keeping every disk read fresh and checksum-verified.
+  - Pure-integer B+tree nodes now store dense 8-byte `i64` keys inside
+    64-byte cache-line-aligned nodes with branchless binary search (and x86_64
+    leaf software prefetching), promoting transparently to `Vec<Value>` if a
+    non-integer key is inserted.
+  - `RowLayout` precomputes a flat inline decode plan with an unswitched
+    zero-null path, and `PlanCache` adds a boundary-checked MRU prefix/suffix
+    template so repeated unique single-literal point lookups dispatch directly
+    without re-lexing, canonicalizing, or entering write-commit boilerplate
+    while preserving all engine-health, cancellation, view-staleness, and
+    transaction-abort checks.
 - Reduced WAL and bulk-write overhead at default durability (`WalSyncMode::Full`) without changing the on-disk, WAL, or wire formats:
   - Explicit transactions now flush and `fdatasync` once at `commit` rather than syncing `BEGIN` and each mid-transaction statement, while tracking pending WAL size incrementally instead of calling `fstat` per commit.
   - WAL record appends buffer through a 64 KiB `BufWriter`, stream CRC32 directly from record fields, and reuse encoding scratch buffers instead of allocating per row.
