@@ -33,6 +33,74 @@ pub const OVERFLOW_MIN: usize = 256;
 /// so the format itself has no cap). Values above this are a typed error.
 pub const MAX_VALUE_SIZE: usize = 64 * 1024 * 1024;
 
+/// A stored row whose bytes do not fit its table's column layout: a field, an
+/// offset-table entry or a variable-length value lies past the end of the
+/// row, or a value's offsets run backwards.
+///
+/// The decoders return this instead of slicing out of bounds. Under the
+/// release profile's `panic = "abort"` an out-of-bounds slice killed the
+/// whole server, on every restart if the row was read during recovery
+/// (ENG-9355). Rows reach that state when the catalog and the heap disagree
+/// about a table's layout, for example a schema change whose heap rewrite
+/// reached disk without its catalog record.
+///
+/// Zero-sized on purpose, so `Result<Value, RowLayoutMismatch>` is no larger
+/// than `Value` and the per-column decode loops carry no extra weight.
+/// Callers turn it into [`crate::error::StorageError::CorruptData`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLayoutMismatch;
+
+impl std::fmt::Display for RowLayoutMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "a stored row does not match its table's column layout \
+             (a field lies outside the row's bytes)",
+        )
+    }
+}
+
+impl std::error::Error for RowLayoutMismatch {}
+
+impl From<RowLayoutMismatch> for crate::error::StorageError {
+    fn from(error: RowLayoutMismatch) -> Self {
+        crate::error::StorageError::CorruptData(error.to_string())
+    }
+}
+
+impl From<RowLayoutMismatch> for io::Error {
+    fn from(error: RowLayoutMismatch) -> Self {
+        crate::error::StorageError::from(error).into()
+    }
+}
+
+/// `N` bytes of a stored row at `pos`, or [`RowLayoutMismatch`] if the row
+/// ends first. The length check is the one plain indexing already made; only
+/// the failure branch differs.
+#[inline(always)]
+fn field<const N: usize>(data: &[u8], pos: usize) -> Result<&[u8; N], RowLayoutMismatch> {
+    match data.get(pos..pos + N) {
+        Some(bytes) => bytes.try_into().map_err(|_| RowLayoutMismatch),
+        None => Err(RowLayoutMismatch),
+    }
+}
+
+/// One byte of a stored row (a null-bitmap or overflow-bitmap byte).
+#[inline(always)]
+fn byte_at(data: &[u8], pos: usize) -> Result<u8, RowLayoutMismatch> {
+    data.get(pos).copied().ok_or(RowLayoutMismatch)
+}
+
+/// The bytes of a variable-length value, `start..end` within the row.
+#[inline(always)]
+fn span(data: &[u8], start: usize, end: usize) -> Result<&[u8], RowLayoutMismatch> {
+    data.get(start..end).ok_or(RowLayoutMismatch)
+}
+
+#[inline(always)]
+fn offset_at(data: &[u8], pos: usize) -> Result<usize, RowLayoutMismatch> {
+    Ok(u16::from_le_bytes(*field::<2>(data, pos)?) as usize)
+}
+
 /// The permanent on-disk pointer to an out-of-line value (door D2). Persisted
 /// inside a v2 row's var-data slot in place of the spilled value.
 ///
@@ -683,7 +751,12 @@ impl RowLayout {
 /// on, this allows the type-id match to fold away when the caller knows the
 /// column type.
 #[inline]
-pub fn decode_column(schema: &Schema, layout: &RowLayout, data: &[u8], col_idx: usize) -> Value {
+pub fn decode_column(
+    schema: &Schema,
+    layout: &RowLayout,
+    data: &[u8],
+    col_idx: usize,
+) -> Result<Value, RowLayoutMismatch> {
     // v2 rows carry an extra overflow bitmap between the null bitmap and the
     // fixed region, shifting every downstream offset. Fixed columns and inline
     // var columns decode correctly once shifted. A SPILLED var column's slot
@@ -691,15 +764,18 @@ pub fn decode_column(schema: &Schema, layout: &RowLayout, data: &[u8], col_idx: 
     // pure decoder cannot reach, so this returns `Empty` for that case.
     // Callers wanting the real value of a spilled column use the heap-backed
     // reassembly (`Table::get` / `decode_row_v2` / `read_overflow_value`).
+    //
+    // Every read is bounds-checked against the row's own bytes: a row that
+    // does not fit the layout is a `RowLayoutMismatch`, never a slice panic.
     let is_v2 = row_is_v2(data);
     let data = row_body(data);
     let col = &schema.columns[col_idx];
 
     // Check null bitmap
     let bitmap_start = 2; // skip 2-byte length prefix
-    let is_null = (data[bitmap_start + col_idx / 8] >> (col_idx % 8)) & 1 == 1;
+    let is_null = (byte_at(data, bitmap_start + col_idx / 8)? >> (col_idx % 8)) & 1 == 1;
     if is_null {
-        return Value::Empty;
+        return Ok(Value::Empty);
     }
 
     let ovf_bitmap_size = if is_v2 {
@@ -712,61 +788,31 @@ pub fn decode_column(schema: &Schema, layout: &RowLayout, data: &[u8], col_idx: 
 
     if let Some(offset) = layout.fixed_offsets[col_idx] {
         let pos = fixed_start + offset;
-        match col.type_id {
-            TypeId::Int => Value::Int(i64::from_le_bytes(
-                data[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            TypeId::Float => Value::Float(f64::from_le_bytes(
-                data[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            TypeId::Bool => Value::Bool(data[pos] != 0),
-            TypeId::DateTime => Value::DateTime(i64::from_le_bytes(
-                data[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            TypeId::Uuid => {
-                let mut v = [0u8; 16];
-                v.copy_from_slice(&data[pos..pos + 16]);
-                Value::Uuid(v)
-            }
+        Ok(match col.type_id {
+            TypeId::Int => Value::Int(i64::from_le_bytes(*field(data, pos)?)),
+            TypeId::Float => Value::Float(f64::from_le_bytes(*field(data, pos)?)),
+            TypeId::Bool => Value::Bool(byte_at(data, pos)? != 0),
+            TypeId::DateTime => Value::DateTime(i64::from_le_bytes(*field(data, pos)?)),
+            TypeId::Uuid => Value::Uuid(*field::<16>(data, pos)?),
             _ => unreachable!(),
-        }
+        })
     } else {
         let vi = layout.var_index[col_idx]
             .expect("invariant: column is variable-length (not in fixed_offsets)");
         // A spilled var column in a v2 row holds only a stub here — the pure
         // decoder cannot reassemble the value, so report it as absent.
-        if is_v2 {
-            let ovf_bitmap = &data[ovf_start..ovf_start + ovf_bitmap_size];
-            if (ovf_bitmap[vi >> 3] >> (vi & 7)) & 1 == 1 {
-                return Value::Empty;
-            }
+        if is_v2 && (byte_at(data, ovf_start + (vi >> 3))? >> (vi & 7)) & 1 == 1 {
+            return Ok(Value::Empty);
         }
         let offset_table_start = fixed_start + layout.fixed_region_size;
         let off_pos = offset_table_start + vi * 2;
-        let next_off_pos = offset_table_start + (vi + 1) * 2;
-        let var_offset = u16::from_le_bytes(
-            data[off_pos..off_pos + 2]
-                .try_into()
-                .expect("invariant: 2-byte slice"),
-        ) as usize;
-        let var_next = u16::from_le_bytes(
-            data[next_off_pos..next_off_pos + 2]
-                .try_into()
-                .expect("invariant: 2-byte slice"),
-        ) as usize;
+        let var_offset = offset_at(data, off_pos)?;
+        let var_next = offset_at(data, off_pos + 2)?;
 
         let var_data_start = offset_table_start + (layout.n_var + 1) * 2;
-        let start = var_data_start + var_offset;
-        let end = var_data_start + var_next;
-        let bytes = &data[start..end];
+        let bytes = span(data, var_data_start + var_offset, var_data_start + var_next)?;
 
-        match col.type_id {
+        Ok(match col.type_id {
             // Safety fix: use lossy UTF-8 decoding to prevent undefined
             // behavior from corrupted on-disk data. The ~5-15ns cost per
             // string is negligible compared to the safety win. Under normal
@@ -778,7 +824,7 @@ pub fn decode_column(schema: &Schema, layout: &RowLayout, data: &[u8], col_idx: 
             TypeId::Bytes => Value::Bytes(bytes.to_vec()),
             TypeId::Json => Value::Json(bytes.into()),
             _ => unreachable!(),
-        }
+        })
     }
 }
 
@@ -828,20 +874,31 @@ pub fn patch_var_column_in_place(
     let offset_table_start = base + 2 + layout.bitmap_size + layout.fixed_region_size;
     let var_data_start = offset_table_start + (n_var + 1) * 2;
 
-    // Read old offsets for this var column from the offset table.
+    // Read old offsets for this var column from the offset table. A row
+    // whose offsets do not fit its own bytes is refused here (the caller
+    // falls back to the decoding path, which reports it as corruption)
+    // rather than sliced out of bounds below.
     let off_pos = offset_table_start + var_idx * 2;
     let next_off_pos = offset_table_start + (var_idx + 1) * 2;
-    let old_var_offset = u16::from_le_bytes(
-        bytes[off_pos..off_pos + 2]
-            .try_into()
-            .expect("invariant: 2-byte slice"),
-    ) as usize;
-    let old_var_next = u16::from_le_bytes(
-        bytes[next_off_pos..next_off_pos + 2]
-            .try_into()
-            .expect("invariant: 2-byte slice"),
-    ) as usize;
-    let old_var_len = old_var_next - old_var_offset;
+    let old_var_offset = offset_at(bytes, off_pos).ok()?;
+    let old_var_next = offset_at(bytes, next_off_pos).ok()?;
+    let old_var_len = old_var_next.checked_sub(old_var_offset)?;
+    if var_data_start > bytes.len() || var_data_start + old_var_next > bytes.len() {
+        return None;
+    }
+    // Every later offset must be monotonic and inside the row, or the shift
+    // below would wrap one of them and write a damaged row back.
+    let mut prev = old_var_next;
+    for vi in (var_idx + 2)..=n_var {
+        let off = offset_at(bytes, offset_table_start + vi * 2).ok()?;
+        if off < prev {
+            return None;
+        }
+        prev = off;
+    }
+    if var_data_start + prev > bytes.len() {
+        return None;
+    }
 
     let new_var_len = new_value.map(|v| v.len()).unwrap_or(0);
     if new_var_len > old_var_len {
@@ -1009,7 +1066,7 @@ pub fn patch_var_column_into(
 /// reassemble the chain); callers needing the real value use the heap-backed
 /// [`decode_row_v2`] / `Table::get`.
 #[inline]
-pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
+pub fn decode_row(schema: &Schema, data: &[u8]) -> Result<Row, RowLayoutMismatch> {
     let is_v2 = row_is_v2(data);
     let data = row_body(data);
     let n_cols = schema.columns.len();
@@ -1024,13 +1081,13 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
     let mut pos = 2; // skip length prefix
 
     // Read null bitmap
-    let null_bitmap = &data[pos..pos + bitmap_size];
+    let null_bitmap = span(data, pos, pos + bitmap_size)?;
     pos += bitmap_size;
 
     // v2 only: the overflow bitmap sits between the null bitmap and the fixed
     // region. One bit per var column (declaration order); a set bit means that
     // column's var-data slot holds an overflow stub, not the inline value.
-    let ovf_bitmap = &data[pos..pos + ovf_bitmap_size];
+    let ovf_bitmap = span(data, pos, pos + ovf_bitmap_size)?;
     pos += ovf_bitmap_size;
 
     // We'll build the result in two passes: fixed first, then merge in variable
@@ -1050,36 +1107,11 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
                        // values[i] is already Empty
         } else {
             values[i] = match col.type_id {
-                TypeId::Int => {
-                    let v = i64::from_le_bytes(
-                        data[pos..pos + 8]
-                            .try_into()
-                            .expect("invariant: 8-byte slice"),
-                    );
-                    Value::Int(v)
-                }
-                TypeId::Float => {
-                    let v = f64::from_le_bytes(
-                        data[pos..pos + 8]
-                            .try_into()
-                            .expect("invariant: 8-byte slice"),
-                    );
-                    Value::Float(v)
-                }
-                TypeId::Bool => Value::Bool(data[pos] != 0),
-                TypeId::DateTime => {
-                    let v = i64::from_le_bytes(
-                        data[pos..pos + 8]
-                            .try_into()
-                            .expect("invariant: 8-byte slice"),
-                    );
-                    Value::DateTime(v)
-                }
-                TypeId::Uuid => {
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(&data[pos..pos + 16]);
-                    Value::Uuid(v)
-                }
+                TypeId::Int => Value::Int(i64::from_le_bytes(*field(data, pos)?)),
+                TypeId::Float => Value::Float(f64::from_le_bytes(*field(data, pos)?)),
+                TypeId::Bool => Value::Bool(byte_at(data, pos)? != 0),
+                TypeId::DateTime => Value::DateTime(i64::from_le_bytes(*field(data, pos)?)),
+                TypeId::Uuid => Value::Uuid(*field::<16>(data, pos)?),
                 _ => unreachable!(),
             };
             pos += sz;
@@ -1100,12 +1132,7 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
 
     let mut var_offsets = Vec::with_capacity(n_offsets);
     for _ in 0..n_offsets {
-        let off = u16::from_le_bytes(
-            data[pos..pos + 2]
-                .try_into()
-                .expect("invariant: 2-byte slice"),
-        );
-        var_offsets.push(off as usize);
+        var_offsets.push(offset_at(data, pos)?);
         pos += 2;
     }
 
@@ -1123,9 +1150,11 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
         if is_v2 && (ovf_bitmap[vi >> 3] >> (vi & 7)) & 1 == 1 {
             continue;
         }
-        let start = var_data_start + var_offsets[vi];
-        let end = var_data_start + var_offsets[vi + 1];
-        let bytes = &data[start..end];
+        let bytes = span(
+            data,
+            var_data_start + var_offsets[vi],
+            var_data_start + var_offsets[vi + 1],
+        )?;
         values[col_idx] = match schema.columns[col_idx].type_id {
             // Safety fix: use lossy UTF-8 decoding (see `decode_column`
             // for the full rationale). Normal data is always valid UTF-8;
@@ -1137,7 +1166,7 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
         };
     }
 
-    values
+    Ok(values)
 }
 
 #[cold]
@@ -1147,52 +1176,47 @@ fn decode_utf8_lossy(bytes: &[u8]) -> String {
 }
 
 #[inline]
-fn decode_inline_col(plan: InlineColPlan, body: &[u8], var_data_start: usize) -> Value {
-    match plan {
-        InlineColPlan::Int(pos) => Value::Int(i64::from_le_bytes(
-            body[pos..pos + 8]
-                .try_into()
-                .expect("invariant: 8-byte slice"),
-        )),
-        InlineColPlan::Float(pos) => Value::Float(f64::from_le_bytes(
-            body[pos..pos + 8]
-                .try_into()
-                .expect("invariant: 8-byte slice"),
-        )),
-        InlineColPlan::Bool(pos) => Value::Bool(body[pos] != 0),
-        InlineColPlan::DateTime(pos) => Value::DateTime(i64::from_le_bytes(
-            body[pos..pos + 8]
-                .try_into()
-                .expect("invariant: 8-byte slice"),
-        )),
-        InlineColPlan::Uuid(pos) => {
-            let mut v = [0u8; 16];
-            v.copy_from_slice(&body[pos..pos + 16]);
-            Value::Uuid(v)
-        }
+fn decode_inline_col(
+    plan: InlineColPlan,
+    body: &[u8],
+    var_data_start: usize,
+) -> Result<Value, RowLayoutMismatch> {
+    // Each read is checked against the row's own length, the same compare
+    // plain indexing made, so a row that does not fit its layout fails here
+    // instead of panicking (see `RowLayoutMismatch`).
+    Ok(match plan {
+        InlineColPlan::Int(pos) => Value::Int(i64::from_le_bytes(*field(body, pos)?)),
+        InlineColPlan::Float(pos) => Value::Float(f64::from_le_bytes(*field(body, pos)?)),
+        InlineColPlan::Bool(pos) => Value::Bool(byte_at(body, pos)? != 0),
+        InlineColPlan::DateTime(pos) => Value::DateTime(i64::from_le_bytes(*field(body, pos)?)),
+        InlineColPlan::Uuid(pos) => Value::Uuid(*field::<16>(body, pos)?),
         InlineColPlan::Str(off_pos) => {
-            let offs = &body[off_pos..off_pos + 4];
-            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-            let bytes = &body[var_data_start + var_offset..var_data_start + var_next];
+            let bytes = inline_var_bytes(body, off_pos, var_data_start)?;
             match std::str::from_utf8(bytes) {
                 Ok(s) => Value::Str(s.to_owned()),
                 Err(_) => Value::Str(decode_utf8_lossy(bytes)),
             }
         }
         InlineColPlan::Bytes(off_pos) => {
-            let offs = &body[off_pos..off_pos + 4];
-            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-            Value::Bytes(body[var_data_start + var_offset..var_data_start + var_next].to_vec())
+            Value::Bytes(inline_var_bytes(body, off_pos, var_data_start)?.to_vec())
         }
         InlineColPlan::Json(off_pos) => {
-            let offs = &body[off_pos..off_pos + 4];
-            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-            Value::Json(body[var_data_start + var_offset..var_data_start + var_next].into())
+            Value::Json(inline_var_bytes(body, off_pos, var_data_start)?.into())
         }
-    }
+    })
+}
+
+/// The bytes of the inline var column whose offset pair starts at `off_pos`.
+#[inline(always)]
+fn inline_var_bytes(
+    body: &[u8],
+    off_pos: usize,
+    var_data_start: usize,
+) -> Result<&[u8], RowLayoutMismatch> {
+    let offs = field::<4>(body, off_pos)?;
+    let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+    let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+    span(body, var_data_start + var_offset, var_data_start + var_next)
 }
 
 /// Decode an inline v0/v1 row body (already past the optional `PROW` prefix)
@@ -1202,28 +1226,34 @@ fn decode_inline_col(plan: InlineColPlan, body: &[u8], var_data_start: usize) ->
 /// Unlike selective decoding, full-row decoding requires the entire metadata
 /// span even when every field is null (including the terminal offset when
 /// there are no variable columns). Preserve `decode_row`'s bounds behavior.
+/// A body shorter than that span is refused up front, before any column.
 #[inline]
-pub(crate) fn decode_inline_body_with_layout(layout: &RowLayout, body: &[u8]) -> Row {
+pub(crate) fn decode_inline_body_with_layout(
+    layout: &RowLayout,
+    body: &[u8],
+) -> Result<Row, RowLayoutMismatch> {
     let bitmap_start = 2;
     let fixed_start = bitmap_start + layout.bitmap_size;
     let var_data_start = layout.inline_var_data_start;
-    let _metadata = &body[..var_data_start];
-    let null_bitmap = &body[bitmap_start..fixed_start];
+    if body.len() < var_data_start {
+        return Err(RowLayoutMismatch);
+    }
+    let null_bitmap = span(body, bitmap_start, fixed_start)?;
     let mut values = Vec::with_capacity(layout.inline_decode_plan.len());
     if null_bitmap.iter().all(|&b| b == 0) {
         for &plan in &layout.inline_decode_plan {
-            values.push(decode_inline_col(plan, body, var_data_start));
+            values.push(decode_inline_col(plan, body, var_data_start)?);
         }
     } else {
         for (col_idx, &plan) in layout.inline_decode_plan.iter().enumerate() {
             if (null_bitmap[col_idx >> 3] >> (col_idx & 7)) & 1 == 1 {
                 values.push(Value::Empty);
             } else {
-                values.push(decode_inline_col(plan, body, var_data_start));
+                values.push(decode_inline_col(plan, body, var_data_start)?);
             }
         }
     }
-    values
+    Ok(values)
 }
 
 /// Decode an inline v0/v1 row with the table's immutable cached layout in a
@@ -1236,7 +1266,7 @@ pub(crate) fn decode_inline_row_with_layout(
     _schema: &Schema,
     layout: &RowLayout,
     data: &[u8],
-) -> Row {
+) -> Result<Row, RowLayoutMismatch> {
     decode_inline_body_with_layout(layout, row_body(data))
 }
 
@@ -1377,34 +1407,40 @@ pub fn encode_row_v2_into(
     out[4..6].copy_from_slice(&ROW_FORMAT_VERSION_V2.to_le_bytes());
 }
 
-/// Read the raw [`OverflowStub`] for a spilled column from a v2 row, or `None`
-/// if the row is not v2, the column is fixed / not spilled, or the stub is
-/// malformed. This is the raw accessor the executor's overflow-aware decode
-/// and index/sweep maintenance use without reassembling the value.
+/// Read the raw [`OverflowStub`] for a spilled column from a v2 row. `Ok(None)`
+/// when the row is not v2 or the column is fixed or stored inline. This is the
+/// raw accessor the executor's overflow-aware decode and index/sweep
+/// maintenance use without reassembling the value.
+///
+/// A column the overflow bitmap marks as spilled whose stub lies outside the
+/// row, or does not parse, is [`RowLayoutMismatch`]: reporting it as inline
+/// would let sweep free the chain the row still points at.
 pub fn raw_stub(
     schema: &Schema,
     layout: &RowLayout,
     data: &[u8],
     col_idx: usize,
-) -> Option<OverflowStub> {
+) -> Result<Option<OverflowStub>, RowLayoutMismatch> {
     if !row_is_v2(data) || col_idx >= schema.columns.len() {
-        return None;
+        return Ok(None);
     }
-    let vi = layout.var_index[col_idx]?;
+    let Some(vi) = layout.var_index[col_idx] else {
+        return Ok(None);
+    };
     let body = &data[ROW_PREFIX_SIZE..];
     let ovf_start = 2 + layout.bitmap_size;
-    let ovf_bitmap = &body[ovf_start..ovf_start + layout.overflow_bitmap_size()];
-    if (ovf_bitmap[vi >> 3] >> (vi & 7)) & 1 == 0 {
-        return None; // this var column is stored inline
+    if (byte_at(body, ovf_start + (vi >> 3))? >> (vi & 7)) & 1 == 0 {
+        return Ok(None); // this var column is stored inline
     }
     let fixed_start = ovf_start + layout.overflow_bitmap_size();
     let offsets_start = fixed_start + layout.fixed_region_size;
-    let off_pos = offsets_start + vi * 2;
-    let var_offset =
-        u16::from_le_bytes(body[off_pos..off_pos + 2].try_into().expect("2-byte")) as usize;
+    let var_offset = offset_at(body, offsets_start + vi * 2)?;
+    let var_next = offset_at(body, offsets_start + (vi + 1) * 2)?;
     let var_data_start = offsets_start + (layout.n_var + 1) * 2;
     let start = var_data_start + var_offset;
-    OverflowStub::from_bytes(&body[start..start + OVERFLOW_STUB_SIZE])
+    OverflowStub::from_bytes(span(body, start, var_data_start + var_next)?)
+        .map(Some)
+        .ok_or(RowLayoutMismatch)
 }
 
 /// Visit every out-of-line column in a v2 row as `(col_idx, stub)`. Used by
@@ -1414,15 +1450,16 @@ pub fn for_each_stub<F: FnMut(usize, OverflowStub)>(
     layout: &RowLayout,
     data: &[u8],
     mut f: F,
-) {
+) -> Result<(), RowLayoutMismatch> {
     if !row_is_v2(data) {
-        return;
+        return Ok(());
     }
     for (col_idx, _col) in schema.columns.iter().enumerate() {
-        if let Some(stub) = raw_stub(schema, layout, data, col_idx) {
+        if let Some(stub) = raw_stub(schema, layout, data, col_idx)? {
             f(col_idx, stub);
         }
     }
+    Ok(())
 }
 
 /// Decode a v2 row into logical `Value`s, reassembling each spilled column by
@@ -1439,7 +1476,7 @@ where
     F: FnMut(&OverflowStub) -> io::Result<Vec<u8>>,
 {
     if !row_is_v2(data) {
-        return Ok(decode_row(schema, data));
+        return Ok(decode_row(schema, data)?);
     }
     let body = &data[ROW_PREFIX_SIZE..];
     let n_cols = schema.columns.len();
@@ -1447,9 +1484,9 @@ where
     let ovf_bitmap_size = layout.overflow_bitmap_size();
 
     let null_start = 2;
-    let null_bitmap = &body[null_start..null_start + null_bitmap_size];
+    let null_bitmap = span(body, null_start, null_start + null_bitmap_size)?;
     let ovf_start = null_start + null_bitmap_size;
-    let ovf_bitmap = &body[ovf_start..ovf_start + ovf_bitmap_size];
+    let ovf_bitmap = span(body, ovf_start, ovf_start + ovf_bitmap_size)?;
     let fixed_start = ovf_start + ovf_bitmap_size;
     let offsets_start = fixed_start + layout.fixed_region_size;
     let var_data_start = offsets_start + (layout.n_var + 1) * 2;
@@ -1463,21 +1500,11 @@ where
             }
             let pos = fixed_start + off;
             values[i] = match col.type_id {
-                TypeId::Int => Value::Int(i64::from_le_bytes(
-                    body[pos..pos + 8].try_into().expect("8-byte"),
-                )),
-                TypeId::Float => Value::Float(f64::from_le_bytes(
-                    body[pos..pos + 8].try_into().expect("8-byte"),
-                )),
-                TypeId::Bool => Value::Bool(body[pos] != 0),
-                TypeId::DateTime => Value::DateTime(i64::from_le_bytes(
-                    body[pos..pos + 8].try_into().expect("8-byte"),
-                )),
-                TypeId::Uuid => {
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(&body[pos..pos + 16]);
-                    Value::Uuid(v)
-                }
+                TypeId::Int => Value::Int(i64::from_le_bytes(*field(body, pos)?)),
+                TypeId::Float => Value::Float(f64::from_le_bytes(*field(body, pos)?)),
+                TypeId::Bool => Value::Bool(byte_at(body, pos)? != 0),
+                TypeId::DateTime => Value::DateTime(i64::from_le_bytes(*field(body, pos)?)),
+                TypeId::Uuid => Value::Uuid(*field::<16>(body, pos)?),
                 _ => unreachable!(),
             };
         } else {
@@ -1486,26 +1513,20 @@ where
             if is_null {
                 continue;
             }
-            let off_pos = offsets_start + vi * 2;
-            let next_off_pos = offsets_start + (vi + 1) * 2;
-            let var_offset =
-                u16::from_le_bytes(body[off_pos..off_pos + 2].try_into().expect("2-byte")) as usize;
-            let var_next = u16::from_le_bytes(
-                body[next_off_pos..next_off_pos + 2]
-                    .try_into()
-                    .expect("2-byte"),
-            ) as usize;
+            let var_offset = offset_at(body, offsets_start + vi * 2)?;
+            let var_next = offset_at(body, offsets_start + (vi + 1) * 2)?;
             let start = var_data_start + var_offset;
             let end = var_data_start + var_next;
+            let slot = span(body, start, end)?;
 
             let is_spilled = (ovf_bitmap[vi >> 3] >> (vi & 7)) & 1 == 1;
             let bytes: Vec<u8> = if is_spilled {
-                let stub = OverflowStub::from_bytes(&body[start..end]).ok_or_else(|| {
+                let stub = OverflowStub::from_bytes(slot).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "malformed overflow stub")
                 })?;
                 fetch(&stub)?
             } else {
-                body[start..end].to_vec()
+                slot.to_vec()
             };
             values[i] = match col.type_id {
                 TypeId::Str => Value::Str(String::from_utf8_lossy(&bytes).into_owned()),
@@ -1663,13 +1684,16 @@ mod cached_decode_tests {
         }
     }
 
+    /// Both decoders agree on every input, and neither panics: a row that
+    /// does not fit the layout is `Err(RowLayoutMismatch)` from both
+    /// (ENG-9355; before, both panicked, which aborted a release build).
     fn parity(schema: &Schema, layout: &RowLayout, bytes: &[u8]) {
         let old = catch_unwind(|| decode_row(schema, bytes));
         let cached = catch_unwind(|| decode_inline_row_with_layout(schema, layout, bytes));
-        assert_eq!(old.is_ok(), cached.is_ok(), "panic parity: {bytes:?}");
-        if let (Ok(old), Ok(cached)) = (old, cached) {
-            assert_eq!(old, cached, "value parity: {bytes:?}");
-        }
+        let (Ok(old), Ok(cached)) = (old, cached) else {
+            panic!("a row decoder panicked on {bytes:?}");
+        };
+        assert_eq!(old, cached, "outcome parity: {bytes:?}");
     }
 
     #[test]
@@ -1708,7 +1732,7 @@ mod cached_decode_tests {
                     parity(&schema, &layout, &bytes[..end]);
                 }
                 // Invalid UTF-8, offset corruption and altered bitmap bytes
-                // must retain the old decoder's success-versus-panic outcome.
+                // must give both decoders the same success-versus-error outcome.
                 for index in 0..bytes.len() {
                     for byte in [0, 255] {
                         let mut malformed = bytes.to_vec();
@@ -1781,7 +1805,7 @@ mod tests {
             Value::Bool(true),
         ];
         let encoded = encode_row(&schema, &row);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded.len(), 4);
         assert_eq!(decoded[0], Value::Str("Alice".into()));
         assert_eq!(decoded[1], Value::Str("alice@example.com".into()));
@@ -1799,7 +1823,7 @@ mod tests {
             Value::Bool(false),
         ];
         let encoded = encode_row(&schema, &row);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[2], Value::Empty);
         assert_eq!(decoded[3], Value::Bool(false));
         assert_eq!(decoded[0], Value::Str("Bob".into()));
@@ -1826,7 +1850,7 @@ mod tests {
         };
         let row = vec![Value::Empty, Value::Empty];
         let encoded = encode_row(&schema, &row);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Empty);
         assert_eq!(decoded[1], Value::Empty);
     }
@@ -1896,7 +1920,7 @@ mod tests {
                 },
             ];
             let encoded = encode_row(&schema, &row);
-            let decoded = decode_row(&schema, &encoded);
+            let decoded = decode_row(&schema, &encoded).unwrap();
             assert_eq!(decoded, row, "roundtrip failed for i={i}");
         }
     }
@@ -1915,7 +1939,7 @@ mod tests {
         // name: "Alice" (5) → "Bobby" (5) — same size, trivial overwrite.
         let new_len = patch_var_column_in_place(&mut encoded, &layout, 0, Some(b"Bobby")).unwrap();
         encoded.truncate(new_len as usize);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Str("Bobby".into()));
         assert_eq!(decoded[1], Value::Str("alice@example.com".into()));
         assert_eq!(decoded[2], Value::Int(30));
@@ -1936,7 +1960,7 @@ mod tests {
         // Patch `name` from 9 bytes → 3 bytes; trailing var data must shift back.
         let new_len = patch_var_column_in_place(&mut encoded, &layout, 0, Some(b"Eve")).unwrap();
         encoded.truncate(new_len as usize);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Str("Eve".into()));
         assert_eq!(decoded[1], Value::Str("alice@example.com".into()));
         assert_eq!(decoded[2], Value::Int(42));
@@ -1986,7 +2010,7 @@ mod tests {
         let layout = RowLayout::new(&schema);
         let new_len = patch_var_column_in_place(&mut encoded, &layout, 1, Some(b"senior")).unwrap();
         encoded.truncate(new_len as usize);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Str("user_42".into()));
         assert_eq!(decoded[1], Value::Str("senior".into()));
         assert_eq!(decoded[2], Value::Str("user_42@example.com".into()));
@@ -2021,7 +2045,7 @@ mod tests {
         // Set `name` to null.
         let new_len = patch_var_column_in_place(&mut encoded, &layout, 0, None).unwrap();
         encoded.truncate(new_len as usize);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Empty);
         assert_eq!(decoded[1], Value::Str("alice@example.com".into()));
     }
@@ -2074,8 +2098,8 @@ mod tests {
         let enc_str = encode_row(&schema, &row_str);
         let enc_empty = encode_row(&schema, &row_empty);
 
-        let dec_str = decode_row(&schema, &enc_str);
-        let dec_empty = decode_row(&schema, &enc_empty);
+        let dec_str = decode_row(&schema, &enc_str).unwrap();
+        let dec_empty = decode_row(&schema, &enc_empty).unwrap();
 
         assert_eq!(dec_str[0], Value::Str("".into()));
         assert_eq!(dec_empty[0], Value::Empty);
@@ -2119,7 +2143,7 @@ mod tests {
         let result = try_encode_row(&schema, &row);
         assert!(result.is_ok());
         let encoded = result.unwrap();
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         assert_eq!(decoded[0], Value::Str("Alice".into()));
     }
 
@@ -2146,7 +2170,7 @@ mod tests {
             encoded[var_data_start + 1] = 0xFE;
         }
         // Should not panic — lossy decoding replaces invalid bytes.
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         // The value should be a Str (not crash), contents may have
         // replacement characters.
         matches!(decoded[0], Value::Str(_));
@@ -2251,17 +2275,35 @@ mod tests {
         assert!(v2.len() < 200, "v2 row should be small, got {}", v2.len());
 
         // raw_stub reads back the pointer without reassembling.
-        let read = raw_stub(&schema, &layout, &v2, 1).unwrap();
+        let read = raw_stub(&schema, &layout, &v2, 1).unwrap().unwrap();
         assert_eq!(read, stub);
         assert!(
-            raw_stub(&schema, &layout, &v2, 0).is_none(),
+            raw_stub(&schema, &layout, &v2, 0).unwrap().is_none(),
             "name is inline"
         );
 
         // for_each_stub visits exactly the spilled column.
         let mut seen = Vec::new();
-        for_each_stub(&schema, &layout, &v2, |ci, s| seen.push((ci, s)));
+        for_each_stub(&schema, &layout, &v2, |ci, s| seen.push((ci, s))).unwrap();
         assert_eq!(seen, vec![(1usize, stub)]);
+
+        // The raw accessor must honor both offsets, even when there are
+        // enough bytes beyond the declared slot to parse a plausible stub.
+        let offsets = ROW_PREFIX_SIZE
+            + 2
+            + layout.bitmap_size
+            + layout.overflow_bitmap_size()
+            + layout.fixed_region_size;
+        let end = offsets + (email_vi + 1) * 2;
+        for len in [0, 5 + OVERFLOW_STUB_SIZE - 1, 5 + OVERFLOW_STUB_SIZE + 1] {
+            let mut damaged = v2.clone();
+            damaged.push(0);
+            damaged[end..end + 2].copy_from_slice(&(len as u16).to_le_bytes());
+            assert!(for_each_stub(&schema, &layout, &damaged, |_, _| {
+                panic!("malformed slot must not supply a chain to reclaim")
+            })
+            .is_err());
+        }
 
         // decode_row_v2 reassembles the value via the fetch closure.
         let big_bytes = big.clone().into_bytes();
@@ -2277,7 +2319,7 @@ mod tests {
         // rehydrate produces a v1 row that decodes identically.
         let v1 = rehydrate_v2_to_v1(&schema, &layout, &v2, |_| Ok(big_bytes.clone())).unwrap();
         assert_eq!(row_format_version(&v1).unwrap(), 1);
-        let decoded_v1 = decode_row(&schema, &v1);
+        let decoded_v1 = decode_row(&schema, &v1).unwrap();
         assert_eq!(decoded_v1, values);
     }
 

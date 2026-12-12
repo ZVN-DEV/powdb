@@ -3,7 +3,9 @@
 use crate::ast::*;
 use crate::executor::eval::int_f64_cmp;
 use powdb_storage::pj1::{pj1_get, PathSeg as Pj1Seg};
-use powdb_storage::row::{decode_column, row_is_v2, RowLayout, ROW_MAGIC, ROW_PREFIX_SIZE};
+use powdb_storage::row::{
+    decode_column, row_is_v2, RowLayout, RowLayoutMismatch, ROW_MAGIC, ROW_PREFIX_SIZE,
+};
 use powdb_storage::types::*;
 use std::cmp::Ordering;
 
@@ -353,7 +355,12 @@ impl CompiledLeaf {
                 bitmap_bit,
                 want_null,
             } => {
-                let is_null = (data[2 + bitmap_byte] >> bitmap_bit) & 1 == 1;
+                // A row too short to hold its null bitmap matches neither
+                // form, like every other leaf (it used to index out of bounds).
+                let Some(&byte) = data.get(2 + bitmap_byte) else {
+                    return false;
+                };
+                let is_null = (byte >> bitmap_bit) & 1 == 1;
                 if *want_null {
                     is_null
                 } else {
@@ -687,10 +694,15 @@ fn compile_standard_predicate(
     let fb_columns = columns.to_vec();
     let fb_schema = schema.clone();
     let fb_layout = RowLayout::new(schema);
+    // A row that does not fit the layout matches nothing, the same answer
+    // every compiled leaf gives a row too short for its field.
     let fallback = move |data: &[u8]| -> bool {
-        let row: Vec<Value> = (0..fb_schema.columns.len())
+        let Ok(row) = (0..fb_schema.columns.len())
             .map(|ci| decode_column(&fb_schema, &fb_layout, data, ci))
-            .collect();
+            .collect::<Result<Vec<Value>, _>>()
+        else {
+            return false;
+        };
         super::eval::eval_predicate(&fb_expr, &row, &fb_columns)
     };
 
@@ -842,9 +854,12 @@ fn compile_membership_predicate(
     let fb_layout = RowLayout::new(schema);
     Some(Box::new(move |data| {
         if row_is_v2(data) {
-            let row: Vec<Value> = (0..fb_schema.columns.len())
+            let Ok(row) = (0..fb_schema.columns.len())
                 .map(|ci| decode_column(&fb_schema, &fb_layout, data, ci))
-                .collect();
+                .collect::<Result<Vec<Value>, _>>()
+            else {
+                return false;
+            };
             return super::eval::eval_predicate(&fb_expr, &row, &fb_columns);
         }
         leaves.iter().all(|leaf| match leaf {
@@ -1263,13 +1278,13 @@ pub(super) fn decode_selective(
     layout: &RowLayout,
     data: &[u8],
     col_indices: &[usize],
-) -> Vec<Value> {
+) -> Result<Vec<Value>, RowLayoutMismatch> {
     let n_cols = schema.columns.len();
     let mut values = vec![Value::Empty; n_cols];
     for &ci in col_indices {
-        values[ci] = decode_column(schema, layout, data, ci);
+        values[ci] = decode_column(schema, layout, data, ci)?;
     }
-    values
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -1699,7 +1714,7 @@ mod tests {
             compile_predicate(expr, &columns, &fast, &schema).expect("JSON predicate must compile");
         for &(id, data) in rows {
             let encoded = json_row(&schema, id, data);
-            let decoded = decode_row(&schema, &encoded);
+            let decoded = decode_row(&schema, &encoded).unwrap();
             let want = super::super::eval::eval_predicate(expr, &decoded, &columns);
             let got = compiled(&encoded);
             assert_eq!(

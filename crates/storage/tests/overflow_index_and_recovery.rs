@@ -366,6 +366,7 @@ fn e3_unreassemblable_chain_fails_the_index_rebuild() {
         let tbl = cat.get_table("t").unwrap();
         let raw = tbl.heap.get(rid).unwrap().expect("row on disk");
         let stub = powdb_storage::row::raw_stub(tbl.schema(), tbl.row_layout(), &raw, 1)
+            .unwrap()
             .expect("v spilled into a chain");
         stub.first_page
     };

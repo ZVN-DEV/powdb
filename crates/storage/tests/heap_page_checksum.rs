@@ -229,7 +229,7 @@ fn test_clean_page_reads_back_after_flush() {
         .expect("clean page must read")
         .expect("clean page row must read back");
     assert_eq!(
-        powdb_storage::row::decode_row(&schema, &data)[0],
+        powdb_storage::row::decode_row(&schema, &data).unwrap()[0],
         Value::Str("hello".into())
     );
     drop(heap);
@@ -276,7 +276,7 @@ fn test_legacy_unstamped_page_opens() {
     let heap = HeapFile::open(&path).unwrap();
     match heap.get(rid).expect("legacy page must read") {
         Some(data) => assert_eq!(
-            powdb_storage::row::decode_row(&schema, &data)[0],
+            powdb_storage::row::decode_row(&schema, &data).unwrap()[0],
             Value::Str("legacy".into())
         ),
         None => panic!("legacy page row should read back"),

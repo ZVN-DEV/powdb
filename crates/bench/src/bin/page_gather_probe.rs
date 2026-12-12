@@ -131,7 +131,7 @@ fn gather_packets(
                             // This fixture projects only its non-spilled int
                             // id. General overflow projection is not an API
                             // promise of this experimental path.
-                            Some(decode_column(table.schema(), &layout, row, 0))
+                            Some(decode_column(table.schema(), &layout, row, 0)?)
                         }
                         None => None,
                     };

@@ -567,7 +567,7 @@ fn test_crash_recovery_delete_by_filter() {
         let layout = powdb_storage::row::RowLayout::new(&schema);
         let count = cat
             .scan_delete_matching_logged("users", |data| {
-                match powdb_storage::row::decode_column(&schema, &layout, data, 2) {
+                match powdb_storage::row::decode_column(&schema, &layout, data, 2).unwrap() {
                     Value::Int(v) => v > 50,
                     _ => false,
                 }
@@ -1001,7 +1001,7 @@ fn batch_delete_with_mixed_indexes_and_crash_recovery() {
         let deleted = cat
             .scan_delete_matching_logged("Post", |bytes| {
                 matches!(
-                    powdb_storage::row::decode_column(&schema, &layout, bytes, 3),
+                    powdb_storage::row::decode_column(&schema, &layout, bytes, 3).unwrap(),
                     Value::Int(s) if s >= 6
                 )
             })
