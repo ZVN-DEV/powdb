@@ -6,7 +6,18 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue)](https://github.com/ZVN-DEV/powdb/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/ZVN-DEV/powdb/blob/main/LICENSE)
 
-**PowDB is a pure-Rust embedded database for applications that want shaped, typed data directly from the engine: one row per parent with children nested inside, named relationship traversal, JSON-path indexes, and Rust/Node embedding without a server.**
+**PowDB is an embedded database written in Rust.** Use it directly from Rust or Node, or connect over TCP. Its native language, PowQL, reads in execution order.
+
+Which two successful requests took the longest?
+
+```powql
+Request filter .status = 200 order .ms desc limit 2 { .path, .ms }
+```
+
+[Step through the five rows](https://zvn-dev.github.io/powdb/#walkthrough) or
+[run the example locally](docs/getting-started.md#run-the-request-query).
+The slowest request, `/upload`, failed with HTTP 503. Filtering before the
+limit leaves `/reports` (175 ms) and `/search` (86 ms).
 
 - **Data shape** -- PowQL can return correlated children as native nested values instead of a flat join fan-out the app has to regroup.
 - **Typed results** -- Rust, the TypeScript client, and the Node addon can receive exact integers, booleans, bytes, datetimes, UUIDs, and PJ1 JSON without routing everything through strings.
