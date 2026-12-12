@@ -78,6 +78,29 @@ fn validate_column_name(name: &str) -> io::Result<()> {
     validate_identifier("column", name)
 }
 
+/// Refuse a schema that cannot store any row: its encoding with every value
+/// missing already exceeds a page. `alter_table_add_column` checks this
+/// before it logs anything; without the check the backfill rewrite failed on
+/// the first row after the record was already in the WAL. The PowQL executor
+/// runs the same check with its own wording before it reaches the catalog.
+fn refuse_schema_with_no_room_for_a_row(schema: &Schema) -> io::Result<()> {
+    let empty_row = vec![Value::Empty; schema.columns.len()];
+    let size = crate::row::try_encode_row(schema, &empty_row)?.len();
+    if size <= crate::page::MAX_ROW_DATA_SIZE {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "cannot store any row of '{}': its {} columns need {size} bytes even with every \
+             value missing, and a row must fit {} bytes",
+            schema.table_name,
+            schema.columns.len(),
+            crate::page::MAX_ROW_DATA_SIZE
+        ),
+    ))
+}
+
 /// On-disk catalog file: lists every table's schema so we can reopen them
 /// after a restart. Format is a small custom binary blob (no serde dep).
 ///
@@ -4260,15 +4283,40 @@ impl Catalog {
         self.ensure_no_active_transaction_for_ddl("alter table add column")?;
         self.invalidate_structure();
         let data_dir = self.data_dir.clone();
-        {
-            let tbl = self.by_name_mut(table)?;
+        // Every refusal comes before the DdlAddColumn record is logged. A
+        // logged record is applied by the next replay (a crash, or the reopen
+        // a statement rollback does) whether or not this call went on to
+        // succeed, so refusing after the append left a "refused" column that
+        // the next rollback added anyway, rewriting the heap under rows
+        // written in the old layout (ENG-9348).
+        validate_column_name(&col.name)?;
+        // Peek at the heap to learn whether there are any existing rows at
+        // all. An empty table is always safe to alter: no rewrite needed,
+        // required columns are fine, etc.
+        let has_rows = {
+            let tbl = self.by_name(table)?;
             if tbl.schema.columns.iter().any(|c| c.name == col.name) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("column '{}' already exists in table '{table}'", col.name),
                 ));
             }
+            let mut widened = tbl.schema.clone();
+            widened.columns.push(col.clone());
+            refuse_schema_with_no_room_for_a_row(&widened)?;
+            tbl.heap.has_rows()?
+        };
+        if has_rows && col.required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot add required column '{}' to non-empty table '{table}': \
+                     no default value to backfill existing rows with",
+                    col.name
+                ),
+            ));
         }
+
         let barrier_lsn = if !self.wal.is_off() {
             let payload = encode_ddl_alter_add_column(table, &col);
             self.wal.append(0, WalRecordType::DdlAddColumn, &payload)?;
@@ -4280,22 +4328,6 @@ impl Catalog {
         let tbl = self.by_name_mut(table)?;
 
         let old_schema = tbl.schema.clone();
-
-        // Peek at the heap to learn whether there are any existing
-        // rows at all. An empty table is always safe to alter — no
-        // rewrite needed, required columns are fine, etc.
-        let has_rows = tbl.heap.has_rows()?;
-
-        if has_rows && col.required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cannot add required column '{}' to non-empty table '{table}': \
-                     no default value to backfill existing rows with",
-                    col.name
-                ),
-            ));
-        }
 
         // Commit the new column into the schema and refresh the
         // cached layout so the rewrite below encodes with the new
@@ -4382,10 +4414,10 @@ impl Catalog {
                 ),
             ));
         }
-        let removed_expression_index_ids = self
-            .by_name_mut(table)?
-            .remove_expression_indexes_for_root(col_name);
-        let had_plain_index = self.by_name_mut(table)?.remove_index_for_column(col_name);
+        // Every refusal is above this line, and nothing in memory changes
+        // until the record is logged: a failed append must leave the table
+        // exactly as it was, indexes included (ENG-9348).
+        let has_rows = self.by_name(table)?.heap.has_rows()?;
         let barrier_lsn = if !self.wal.is_off() {
             let payload = encode_ddl_alter_drop_column(table, col_name);
             self.wal.append(0, WalRecordType::DdlDropColumn, &payload)?;
@@ -4394,6 +4426,10 @@ impl Catalog {
         } else {
             0
         };
+        let removed_expression_index_ids = self
+            .by_name_mut(table)?
+            .remove_expression_indexes_for_root(col_name);
+        let had_plain_index = self.by_name_mut(table)?.remove_index_for_column(col_name);
         let tbl = self.by_name_mut(table)?;
         let idx = tbl
             .schema
@@ -4409,7 +4445,6 @@ impl Catalog {
 
         // Snapshot for decoding old rows.
         let old_schema = tbl.schema.clone();
-        let has_rows = tbl.heap.has_rows()?;
 
         // Commit the schema change.
         tbl.schema.columns.remove(idx);

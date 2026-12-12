@@ -2400,6 +2400,11 @@ alter User add status: str                 # "column" keyword is optional
 > `cannot add required column '…' to non-empty table '…': no default value to
 > backfill existing rows with`. Add the column nullable, populate it, then tighten
 > the constraint if needed.
+>
+> A refused ALTER changes nothing, on disk or in the log: every check runs before
+> the statement is written to the WAL, so a later crash or `rollback` cannot
+> apply it. Before this was fixed, the refused column was already in the log and
+> the next crash or failed statement added it anyway.
 
 #### Drop Column
 
