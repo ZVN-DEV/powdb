@@ -8,6 +8,7 @@ use powdb_query::result::QueryResult;
 use powdb_storage::types::Value;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -106,6 +107,70 @@ pub(super) async fn write_msg_with_budget<W: AsyncWrite + Unpin>(
     write_msg_with_buf_and_budget(writer, msg, &mut scratch, budget).await
 }
 
+/// Clamp far-future durations to avoid `Instant` overflow in tests that pass
+/// huge timeouts.
+const MAX_REUSABLE_SLEEP_HORIZON: Duration = Duration::from_secs(365 * 86_400);
+
+#[inline]
+pub(super) fn deadline_from_now(budget: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(budget)
+        .unwrap_or_else(|| now + MAX_REUSABLE_SLEEP_HORIZON)
+}
+
+/// Connection-owned [`tokio::time::Sleep`] reused across frames so active
+/// connections do not lock Tokio's global timer wheel on every read or wait.
+///
+/// The sleep stays armed at `armed_at`. For a deadline `D`:
+/// - If `D < armed_at` (or the sleep previously fired), `arm_for(D)` resets it
+///   to `D`.
+/// - If `D >= armed_at`, the timer wheel entry is left untouched. If it fires
+///   before `D`, `check_expired_or_rearm(D)` resets it to `D` and returns
+///   `false` so the caller keeps waiting; it returns `true` only once `now >= D`.
+pub(super) struct ReusableSleep {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    armed_at: tokio::time::Instant,
+    fired: bool,
+}
+
+impl ReusableSleep {
+    pub(super) fn new(initial_budget: Duration) -> Self {
+        let armed_at = deadline_from_now(initial_budget);
+        Self {
+            sleep: Box::pin(tokio::time::sleep_until(armed_at)),
+            armed_at,
+            fired: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn arm_for(&mut self, deadline: tokio::time::Instant) {
+        if self.fired || deadline < self.armed_at {
+            self.sleep.as_mut().reset(deadline);
+            self.armed_at = deadline;
+            self.fired = false;
+        }
+    }
+
+    #[inline]
+    pub(super) fn poll_future(&mut self) -> &mut Pin<Box<tokio::time::Sleep>> {
+        &mut self.sleep
+    }
+
+    #[inline]
+    pub(super) fn check_expired_or_rearm(&mut self, deadline: tokio::time::Instant) -> bool {
+        if tokio::time::Instant::now() >= deadline {
+            self.fired = true;
+            true
+        } else {
+            self.sleep.as_mut().reset(deadline);
+            self.armed_at = deadline;
+            self.fired = false;
+            false
+        }
+    }
+}
+
 /// Encode `msg` into `write_buf` and flush it to `writer` within `budget`,
 /// reusing `write_buf`'s allocation across replies on the same connection.
 pub(super) async fn write_msg_with_buf_and_budget<W: AsyncWrite + Unpin>(
@@ -115,14 +180,53 @@ pub(super) async fn write_msg_with_buf_and_budget<W: AsyncWrite + Unpin>(
     budget: Duration,
 ) -> bool {
     msg.encode_into(write_buf);
-    let ok = timeout_lazy(budget, async {
-        if writer.write_all(write_buf).await.is_err() {
-            return false;
+    let ok = if writer.buffer().is_empty() {
+        let mut written = 0usize;
+        let fast =
+            std::future::poll_fn(
+                |cx| match Pin::new(writer.get_mut()).poll_write(cx, write_buf) {
+                    Poll::Ready(Ok(n)) if n == write_buf.len() => {
+                        written = n;
+                        match Pin::new(writer.get_mut()).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => Poll::Ready(Ok(true)),
+                            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                            Poll::Pending => Poll::Ready(Ok(false)),
+                        }
+                    }
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(())),
+                    Poll::Ready(Ok(n)) => {
+                        written = n;
+                        Poll::Ready(Ok(false))
+                    }
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+                    Poll::Pending => Poll::Ready(Ok(false)),
+                },
+            )
+            .await;
+        match fast {
+            Ok(true) => true,
+            Err(()) => false,
+            Ok(false) => timeout_lazy(budget, async {
+                if written < write_buf.len()
+                    && writer.write_all(&write_buf[written..]).await.is_err()
+                {
+                    return false;
+                }
+                writer.flush().await.is_ok()
+            })
+            .await
+            .unwrap_or(false),
         }
-        writer.flush().await.is_ok()
-    })
-    .await
-    .unwrap_or(false);
+    } else {
+        timeout_lazy(budget, async {
+            if writer.write_all(write_buf).await.is_err() {
+                return false;
+            }
+            writer.flush().await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    };
     if write_buf.capacity() > MAX_RETAINED_WRITE_BUF {
         write_buf.clear();
         write_buf.shrink_to(MAX_RETAINED_WRITE_BUF);
@@ -544,7 +648,10 @@ pub(super) fn query_result_to_message(
                     for row in rows {
                         let mut str_row = Vec::with_capacity(row.len());
                         for value in row {
-                            let display = value_to_display(&value);
+                            let display = match value {
+                                Value::Str(s) => s,
+                                other => value_to_display(&other),
+                            };
                             charge_response_bytes(&mut encoded_bytes, 4 + display.len())?;
                             str_row.push(display);
                         }
