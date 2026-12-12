@@ -216,9 +216,24 @@ impl DiskManager {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("heap page id exhausted"))?;
         let offset = id as u64 * PAGE_SIZE as u64;
-        write_all_at(&self.file, image, offset)?;
+        self.write_extension(image, offset, write_all_at)?;
         self.num_pages = next;
         Ok(id)
+    }
+
+    /// num_pages advances only on success. A short write is invisible to
+    /// statement rollback, so restore the old end here, including on retry.
+    fn write_extension(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        write: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Err(error) = write(&self.file, bytes, offset) {
+            self.file.set_len(offset)?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Only identical-purpose blank data pages can reuse a reservation.
@@ -259,22 +274,14 @@ impl DiskManager {
             images.extend_from_slice(blank.as_bytes());
         }
         if let Err(error) = write(&self.file, &images, offset) {
-            // A short write may have left a partial page. Undo the extension
-            // before returning an error or retrying the one page actually
-            // needed. Running out of speculative space must not reject it.
+            // A failed truncate must propagate, never trigger a space retry.
             self.file.set_len(offset)?;
             match error.kind() {
                 io::ErrorKind::StorageFull
                 | io::ErrorKind::QuotaExceeded
                 | io::ErrorKind::FileTooLarge => {
                     self.insert_extent_end = None;
-                    if let Err(retry) = write(&self.file, &images[..PAGE_SIZE], offset) {
-                        // This page has not advanced num_pages, so statement
-                        // rollback cannot see a partial retry either.
-                        self.file.set_len(offset)?;
-                        return Err(retry);
-                    }
-                    return Ok(());
+                    return self.write_extension(&images[..PAGE_SIZE], offset, write);
                 }
                 _ => return Err(error),
             }
@@ -821,6 +828,14 @@ mod tests {
             let expected = if kind == ErrorKind::StorageFull && !fail_retry {
                 result.unwrap();
                 assert!(disk.insert_extent_end.is_none());
+                // After falling back to ordinary growth, even a later
+                // partial single-page write must leave a whole-page file.
+                let next = u64::from(start + 1) * PAGE_SIZE as u64;
+                disk.write_extension(&[0; PAGE_SIZE], next, |file, bytes, offset| {
+                    write_all_at(file, &bytes[..17], offset)?;
+                    Err(io::Error::from(ErrorKind::StorageFull))
+                })
+                .unwrap_err();
                 start + 1
             } else {
                 assert_eq!(result.unwrap_err().kind(), kind);
