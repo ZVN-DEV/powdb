@@ -549,6 +549,75 @@ fn v030_a_reused_name_does_not_prove_the_catalog_has_the_right_layout() {
 }
 
 #[test]
+fn a_later_matching_alter_cannot_hide_a_stale_readded_column() {
+    for tail_pair in [false, true] {
+        for flushed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cat = create_t(dir.path());
+            cat.alter_table_add_column("T", required_x()).unwrap();
+            let y = col("y", TypeId::Int, true, 4);
+            if !tail_pair {
+                cat.alter_table_add_column("T", y.clone()).unwrap();
+            }
+            cat.checkpoint().unwrap();
+            let catalog = dir.path().join(CATALOG_FILE);
+            let stale = fs::read(&catalog).unwrap();
+            if !tail_pair {
+                cat.alter_table_drop_column("T", "y").unwrap();
+            }
+            cat.alter_table_drop_column("T", "x").unwrap();
+            accept_without_catalog_save_like_v030(&mut cat, col("x", TypeId::Float, true, 3));
+            let mut row = t_row(1);
+            row.push(Value::Float(3.5));
+            if !tail_pair {
+                accept_without_catalog_save_like_v030(&mut cat, y);
+                row.push(Value::Int(42));
+            }
+            cat.insert("T", &row).unwrap();
+            cat.commit_autocommit().unwrap();
+            let position = row.len() as u16;
+            log_refused_column(&mut cat, col("other", TypeId::Int, true, position));
+            if tail_pair {
+                cat.alter_table_add_column("T", col("z", TypeId::Int, false, position))
+                    .unwrap();
+                cat.alter_table_drop_column("T", "z").unwrap();
+            }
+            if flushed {
+                cat.flush_checkpoint_state().unwrap();
+            }
+            fs::write(&catalog, stale).unwrap();
+            std::mem::forget(cat);
+            let wal = dir.path().join(WAL_FILE);
+            let original = fs::read(&wal).unwrap();
+            let result =
+                Catalog::open_with_wal_archive(dir.path(), |_, _| panic!("must not archive"));
+            assert!(result.is_err());
+            assert_eq!(fs::read(&wal).unwrap(), original);
+        }
+    }
+}
+
+#[test]
+fn later_drop_can_shift_surviving_adds_without_changing_their_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    cat.alter_table_add_column("T", required_x()).unwrap();
+    cat.alter_table_add_column("T", col("y", TypeId::Int, true, 4))
+        .unwrap();
+    let mut row = t_row(1);
+    row.extend([Value::Int(42), Value::Int(81)]);
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    cat.alter_table_drop_column("T", "n").unwrap();
+    row.remove(2);
+    std::mem::forget(cat);
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_eq!(column_names(&cat), ["id", "note", "x", "y"]);
+    assert_eq!(sorted_rows(&cat).unwrap(), [row]);
+}
+
+#[test]
 fn v030_prior_refusal_does_not_invalidate_a_completed_add_drop_pair() {
     for readd in [false, true] {
         let dir = tempfile::tempdir().unwrap();
