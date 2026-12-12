@@ -21,9 +21,15 @@ fn schema_t() -> Schema {
 }
 
 fn tmp_root() -> std::path::PathBuf {
+    // The tests in this file run in parallel. The clock alone is not unique
+    // enough: macOS reports `SystemTime` in microseconds, so two tests could
+    // pick the same directory. The counter makes every call distinct.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "powdb_inc_drop_recreate_{}_{}",
+        "powdb_inc_drop_recreate_{}_{}_{}",
         std::process::id(),
+        n,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
