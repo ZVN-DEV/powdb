@@ -38,9 +38,9 @@ use self::auth::{
 };
 use self::classify::error_response;
 use self::query::{
-    execute_wire_query, execute_wire_query_sql, execute_wire_query_with_params, log_received_query,
-    log_received_query_with_params, settle_durability_ticket, DeferredQueryMetric, QueryContext,
-    MAX_QUERY_LENGTH,
+    execute_wire_query_fast, execute_wire_query_sql, execute_wire_query_with_params_fast,
+    log_received_query, log_received_query_with_params, settle_durability_ticket,
+    DeferredQueryMetric, QueryContext, MAX_QUERY_LENGTH,
 };
 use self::sync::{
     dispatch_sync_ack_decision, dispatch_sync_pull_decision, dispatch_sync_status_decision,
@@ -51,10 +51,10 @@ use self::transaction::{
     sync_tx_deadline, ReapContext, ReapNotice,
 };
 use self::wire::{
-    flush_before_close, is_success_response, native_value_body_len, read_message_cancel_safe,
-    timeout_lazy, write_msg, write_msg_buf_within, write_msg_within, ConnectionTermination,
-    FrameReadError, FrameStream, InFlightReadAhead, WireResultMode, MAX_WIRE_PAYLOAD_SIZE,
-    WRITE_TIMEOUT,
+    deadline_from_now, flush_before_close, is_success_response, native_value_body_len,
+    read_message_cancel_safe, timeout_lazy, write_msg, write_msg_buf_within, write_msg_within,
+    ConnectionTermination, FrameReadError, FrameStream, InFlightReadAhead, ReusableSleep,
+    WireResultMode, MAX_WIRE_PAYLOAD_SIZE, WRITE_TIMEOUT,
 };
 
 /// Whether the server has been told to shut down.
@@ -66,6 +66,23 @@ fn shutdown_requested(shutdown_rx: &watch::Receiver<bool>) -> bool {
     match shutdown_rx.has_changed() {
         Ok(false) => false,
         Ok(true) | Err(_) => *shutdown_rx.borrow(),
+    }
+}
+
+/// Persistent future that resolves once the server's shutdown watch becomes
+/// `true`. Pinned once per connection so waiting for the next frame never
+/// acquires `watch::Shared`'s internal mutex per request.
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -144,6 +161,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, writer) = tokio::io::split(stream);
+    handle_connection_split(reader, writer, opts).await;
+}
+
+/// Serve one client connection over already-split read and write halves,
+/// avoiding `tokio::io::split`'s `BiLock` mutex for streams that natively
+/// support lock-free splitting (`TcpStream`, `UnixStream`).
+pub async fn handle_connection_split<R, W>(reader: R, writer: W, opts: ConnOpts<'_>)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(reader);
     let mut writer = BufWriter::new(writer);
     serve_connection(&mut reader, &mut writer, opts).await;
@@ -425,6 +453,12 @@ async fn serve_connection<R, W>(
     let max_tx_lifetime = tx_gate.max_tx_lifetime();
     let mut tx_deadline: Option<Instant> = None;
 
+    // Connection-owned timers and shutdown waiter reused across frames so
+    // active traffic avoids per-request Tokio timer-wheel and watch mutexes.
+    let mut idle_sleep = ReusableSleep::new(idle_timeout);
+    let mut wait_sleep = ReusableSleep::new(tx_wait_timeout.min(query_timeout));
+    let mut shutdown_fut = Box::pin(wait_for_shutdown(shutdown_rx.clone()));
+
     // Main query loop with idle timeout and shutdown awareness.
     'conn: loop {
         // Reap an over-long transaction BEFORE serving the next frame. The
@@ -482,33 +516,67 @@ async fn serve_connection<R, W>(
                 }
                 None => idle_timeout,
             };
-            tokio::select! {
-                biased;
-                // Read next message with lazy idle timeout: completes on first
-                // poll without timer-wheel overhead when bytes are already ready.
-                result = timeout_lazy(
-                    read_wait,
+            if read_wait.is_zero() {
+                match timeout_lazy(
+                    Duration::ZERO,
                     read_message_cancel_safe(
                         reader,
                         &mut wire_read_buffer,
                         MAX_WIRE_PAYLOAD_SIZE + 6,
                     ),
-                ) => {
-                    match result {
-                        Ok(Ok(Some(frame))) => frame.message,
-                        Ok(Ok(None)) => break,
-                        Ok(Err(e)) => {
-                            report_frame_read_error(&peer, &e);
-                            if let FrameReadError::Refused { reply, .. } = e {
-                                // The frame was refused on its own content, so
-                                // the client has to be told which cap it hit.
-                                // The stream is desynchronized past this point;
-                                // the connection closes after the reply.
-                                write_msg_within(writer, &reply, tx_deadline).await;
-                            }
-                            break;
+                )
+                .await
+                {
+                    Ok(Ok(Some(frame))) => frame.message,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => {
+                        report_frame_read_error(&peer, &e);
+                        if let FrameReadError::Refused { reply, .. } = e {
+                            write_msg_within(writer, &reply, tx_deadline).await;
                         }
-                        Err(_) => {
+                        break;
+                    }
+                    Err(_) => {
+                        if tx_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            continue;
+                        }
+                        info!(peer = %peer, "idle timeout, closing connection");
+                        let err = error_response("idle timeout", ErrorClass::Timeout);
+                        write_msg_within(writer, &err, tx_deadline).await;
+                        break;
+                    }
+                }
+            } else {
+                let frame_deadline = deadline_from_now(read_wait);
+                idle_sleep.arm_for(frame_deadline);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = read_message_cancel_safe(
+                            reader,
+                            &mut wire_read_buffer,
+                            MAX_WIRE_PAYLOAD_SIZE + 6,
+                        ) => {
+                            match result {
+                                Ok(Some(frame)) => break frame.message,
+                                Ok(None) => break 'conn,
+                                Err(e) => {
+                                    report_frame_read_error(&peer, &e);
+                                    if let FrameReadError::Refused { reply, .. } = e {
+                                        // The frame was refused on its own content, so
+                                        // the client has to be told which cap it hit.
+                                        // The stream is desynchronized past this point;
+                                        // the connection closes after the reply.
+                                        write_msg_within(writer, &reply, tx_deadline).await;
+                                    }
+                                    break 'conn;
+                                }
+                            }
+                        }
+                        _ = idle_sleep.poll_future() => {
+                            if !idle_sleep.check_expired_or_rearm(frame_deadline) {
+                                continue;
+                            }
                             // The wait above may have been shortened by an
                             // open transaction's deadline rather than being
                             // the idle timeout. Go round: the check at the top
@@ -516,24 +584,20 @@ async fn serve_connection<R, W>(
                             // reaped from exactly ONE place no matter which
                             // budget woke us.
                             if tx_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                                continue;
+                                continue 'conn;
                             }
                             info!(peer = %peer, "idle timeout, closing connection");
                             let err = error_response("idle timeout", ErrorClass::Timeout);
                             write_msg_within(writer, &err, tx_deadline).await;
-                            break;
+                            break 'conn;
+                        }
+                        _ = &mut shutdown_fut => {
+                            info!(peer = %peer, "server shutting down, closing connection");
+                            let err = error_response("server shutting down", ErrorClass::Internal);
+                            write_msg_within(writer, &err, tx_deadline).await;
+                            break 'conn;
                         }
                     }
-                }
-                // If server is shutting down, notify client and close.
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        info!(peer = %peer, "server shutting down, closing connection");
-                        let err = error_response("server shutting down", ErrorClass::Internal);
-                        write_msg_within(writer, &err, tx_deadline).await;
-                        break;
-                    }
-                    continue;
                 }
             }
         };
@@ -639,23 +703,22 @@ async fn serve_connection<R, W>(
                             )
                         } else {
                             log_received_query(&peer, &query, "received query");
-                            execute_wire_query(
-                                QueryContext {
-                                    engine: engine.clone(),
-                                    engine_read_only,
-                                    tx_gate: tx_gate.clone(),
-                                    tx_permit: &mut tx_permit,
-                                    principal: principal.clone(),
-                                    result_mode: WireResultMode::LegacyText,
-                                    query_timeout,
-                                    tx_wait_timeout,
-                                    metrics: &metrics,
-                                    stream: FrameStream {
-                                        reader: &mut *reader,
-                                        buffered: &mut wire_read_buffer,
-                                        pending: &mut pending_messages,
-                                    },
+                            execute_wire_query_fast(
+                                &engine,
+                                engine_read_only,
+                                &tx_gate,
+                                &mut tx_permit,
+                                &principal,
+                                WireResultMode::LegacyText,
+                                query_timeout,
+                                tx_wait_timeout,
+                                &metrics,
+                                FrameStream {
+                                    reader: &mut *reader,
+                                    buffered: &mut wire_read_buffer,
+                                    pending: &mut pending_messages,
                                 },
+                                &mut wait_sleep,
                                 query,
                             )
                             .await
@@ -720,23 +783,22 @@ async fn serve_connection<R, W>(
                                 params.len(),
                                 "received parameterized query",
                             );
-                            execute_wire_query_with_params(
-                                QueryContext {
-                                    engine: engine.clone(),
-                                    engine_read_only,
-                                    tx_gate: tx_gate.clone(),
-                                    tx_permit: &mut tx_permit,
-                                    principal: principal.clone(),
-                                    result_mode: WireResultMode::LegacyText,
-                                    query_timeout,
-                                    tx_wait_timeout,
-                                    metrics: &metrics,
-                                    stream: FrameStream {
-                                        reader: &mut *reader,
-                                        buffered: &mut wire_read_buffer,
-                                        pending: &mut pending_messages,
-                                    },
+                            execute_wire_query_with_params_fast(
+                                &engine,
+                                engine_read_only,
+                                &tx_gate,
+                                &mut tx_permit,
+                                &principal,
+                                WireResultMode::LegacyText,
+                                query_timeout,
+                                tx_wait_timeout,
+                                &metrics,
+                                FrameStream {
+                                    reader: &mut *reader,
+                                    buffered: &mut wire_read_buffer,
+                                    pending: &mut pending_messages,
                                 },
+                                &mut wait_sleep,
                                 query,
                                 params,
                             )
@@ -759,23 +821,22 @@ async fn serve_connection<R, W>(
                             )
                         } else {
                             log_received_query(&peer, &query, "received native query");
-                            execute_wire_query(
-                                QueryContext {
-                                    engine: engine.clone(),
-                                    engine_read_only,
-                                    tx_gate: tx_gate.clone(),
-                                    tx_permit: &mut tx_permit,
-                                    principal: principal.clone(),
-                                    result_mode: WireResultMode::Native,
-                                    query_timeout,
-                                    tx_wait_timeout,
-                                    metrics: &metrics,
-                                    stream: FrameStream {
-                                        reader: &mut *reader,
-                                        buffered: &mut wire_read_buffer,
-                                        pending: &mut pending_messages,
-                                    },
+                            execute_wire_query_fast(
+                                &engine,
+                                engine_read_only,
+                                &tx_gate,
+                                &mut tx_permit,
+                                &principal,
+                                WireResultMode::Native,
+                                query_timeout,
+                                tx_wait_timeout,
+                                &metrics,
+                                FrameStream {
+                                    reader: &mut *reader,
+                                    buffered: &mut wire_read_buffer,
+                                    pending: &mut pending_messages,
                                 },
+                                &mut wait_sleep,
                                 query,
                             )
                             .await
@@ -840,23 +901,22 @@ async fn serve_connection<R, W>(
                                 params.len(),
                                 "received native parameterized query",
                             );
-                            execute_wire_query_with_params(
-                                QueryContext {
-                                    engine: engine.clone(),
-                                    engine_read_only,
-                                    tx_gate: tx_gate.clone(),
-                                    tx_permit: &mut tx_permit,
-                                    principal: principal.clone(),
-                                    result_mode: WireResultMode::Native,
-                                    query_timeout,
-                                    tx_wait_timeout,
-                                    metrics: &metrics,
-                                    stream: FrameStream {
-                                        reader: &mut *reader,
-                                        buffered: &mut wire_read_buffer,
-                                        pending: &mut pending_messages,
-                                    },
+                            execute_wire_query_with_params_fast(
+                                &engine,
+                                engine_read_only,
+                                &tx_gate,
+                                &mut tx_permit,
+                                &principal,
+                                WireResultMode::Native,
+                                query_timeout,
+                                tx_wait_timeout,
+                                &metrics,
+                                FrameStream {
+                                    reader: &mut *reader,
+                                    buffered: &mut wire_read_buffer,
+                                    pending: &mut pending_messages,
                                 },
+                                &mut wait_sleep,
                                 query,
                                 params,
                             )
@@ -895,6 +955,10 @@ async fn serve_connection<R, W>(
                     || (pending_messages.is_empty()
                         && !complete_frame_buffered(&wire_read_buffer)
                         && !complete_frame_buffered(reader.buffer()))
+                    // Stop admitting work inside a busy pipeline, too. Break
+                    // only this batch so its WAL ticket and replies settle
+                    // before the outer loop sends the shutdown notice.
+                    || shutdown_requested(shutdown_rx)
                 {
                     break;
                 }

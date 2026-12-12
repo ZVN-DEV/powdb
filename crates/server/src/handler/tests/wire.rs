@@ -648,3 +648,100 @@ async fn inline_unique_point_lookup_returns_rows_and_honors_zero_timeout() {
     );
     drop(dir);
 }
+
+#[tokio::test]
+async fn shutdown_drains_the_current_query_but_does_not_start_a_buffered_write() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_dir, engine) = one_row_engine();
+    let gate = new_tx_gate_with_permits(1);
+    let held = gate.try_acquire_many_owned(1).unwrap();
+    let (shutdown, mut rx) = watch::channel(false);
+    let (mut client, server) = tokio::io::duplex(4096);
+    let budget = Duration::from_secs(5);
+    let connection = handle_connection(
+        server,
+        ConnOpts {
+            engine: engine.clone(),
+            tx_gate: gate,
+            shutdown_rx: &mut rx,
+            users: Arc::new(UserDirectory::empty()),
+            expected_password: None,
+            idle_timeout: budget,
+            query_timeout: budget,
+            tx_wait_timeout: budget,
+            preauth_deadline: budget,
+            db_name: None,
+            rate_limiter: None,
+            peer_addr: None,
+            metrics: Arc::new(Metrics::new()),
+        },
+    );
+    tokio::pin!(connection);
+    for message in [
+        Message::Connect {
+            db_name: "testdb".into(),
+            username: None,
+            password: None,
+        },
+        Message::Query {
+            query: "count(User)".into(),
+        },
+        Message::Query {
+            query: "insert User { id := 2 }".into(),
+        },
+    ] {
+        client.write_all(&message.encode()).await.unwrap();
+    }
+    // Run the handler until it blocks on the gate. Both queries are already
+    // buffered, so no timing assumption or network scheduling is involved.
+    tokio::select! {
+        biased;
+        _ = &mut connection => panic!("connection closed before shutdown"),
+        reply = Message::read_from(&mut client) => {
+            assert!(matches!(reply.unwrap(), Some(Message::ConnectOk { .. })));
+        }
+    }
+    shutdown.send(true).unwrap();
+    drop(held);
+    tokio::time::timeout(budget, connection).await.unwrap();
+    assert!(matches!(Message::read_from(&mut client).await.unwrap(),
+        Some(Message::ResultScalar { value }) if value == "1"));
+    let next = Message::read_from(&mut client).await.unwrap();
+    assert!(
+        matches!(&next, Some(Message::ErrorWithClass { message, .. } | Message::Error { message })
+        if message.contains("server shutting down")),
+        "unexpected reply: {next:?}"
+    );
+    assert_eq!(
+        engine
+            .read()
+            .unwrap()
+            .catalog()
+            .scan("User")
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn reusable_sleep_honors_shorter_longer_and_reused_deadlines() {
+    use crate::handler::wire::ReusableSleep;
+    let mut timer = ReusableSleep::new(Duration::ZERO);
+    let initial = timer.poll_future().deadline();
+    let later = initial + Duration::from_secs(3600);
+    timer.arm_for(later);
+    assert_eq!(timer.poll_future().deadline(), initial);
+    timer.poll_future().await;
+    assert!(!timer.check_expired_or_rearm(later));
+    assert_eq!(timer.poll_future().deadline(), later);
+
+    // Shrink to an already elapsed deadline, then reuse the fired timer.
+    timer.arm_for(initial);
+    assert_eq!(timer.poll_future().deadline(), initial);
+    timer.poll_future().await;
+    assert!(timer.check_expired_or_rearm(initial));
+    timer.arm_for(later);
+    assert_eq!(timer.poll_future().deadline(), later);
+}
