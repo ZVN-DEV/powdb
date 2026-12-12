@@ -684,6 +684,7 @@ fn recover_required_add_prefix(
     let mut anchor = None;
     let mut cancelled = false;
     let mut unmatched = false;
+    let mut next_add_position = None;
     let mut seen = rustc_hash::FxHashSet::default();
     let earlier = prefix
         .iter()
@@ -705,6 +706,13 @@ fn recover_required_add_prefix(
             _ => continue,
         };
         let reflected = names.contains(&name) == add.is_some();
+        // Walk backwards across DDL only. A refused required ADD consumes
+        // no ordinal; a subsequent ADD at that same position proves that
+        // the first did not change the layout. A DROP breaks this evidence.
+        let refused = add.as_ref().is_some_and(|col| {
+            col.required && next_add_position == Some(col.position) && stamp != Some(rec.lsn)
+        });
+        next_add_position = add.as_ref().map(|col| col.position);
         if let Some(anchor) = &anchor {
             // A matching catalog can predate both ADD x and DROP x.
             // If another column's final change is missing too, even a
@@ -712,13 +720,30 @@ fn recover_required_add_prefix(
             // DROP x). Ignore paired changes such as ADD/DROP/re-ADD.
             if anchor == &name {
                 cancelled |= !reflected;
-            } else if seen.insert(name) {
+            } else if !refused && seen.insert(name) {
                 unmatched |= !reflected;
             }
             if cancelled && unmatched {
                 return Err(invalid("a repeated column name masks another layout change").into());
             }
         } else if reflected {
+            if let Some(col) = &add {
+                // Matching name and encoded length are insufficient: a
+                // drop/re-add can move the column or change int to float.
+                if !tbl
+                    .schema
+                    .columns
+                    .get(usize::from(col.position))
+                    .is_some_and(|stored| {
+                        stored.name == col.name
+                            && stored.type_id == col.type_id
+                            && stored.required == col.required
+                            && stored.position == col.position
+                    })
+                {
+                    return Err(invalid("reused column disagrees with catalog definition").into());
+                }
+            }
             // A stale catalog can also match an unfinished DROP or a
             // refused re-ADD. Its heap must cover the apparent change.
             if stamp.is_some_and(|lsn| lsn < rec.lsn) {
