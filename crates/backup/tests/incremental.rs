@@ -183,6 +183,75 @@ fn restore_chain_reproduces_full_state() {
     }
 }
 
+/// An increment copies the heap pages whose LSN is newer than its base.
+/// Bulk deletes and in-place updates used to change pages without raising
+/// their LSN, so an increment taken after them left those pages out and a
+/// chain restore brought back the base's version: deleted rows returned and
+/// updated rows reverted.
+#[test]
+fn restore_chain_keeps_bulk_deletes_and_in_place_updates() {
+    let src = tmp("src_bulk");
+    let mut cat = Catalog::create(&src).unwrap();
+    cat.create_table(schema_t()).unwrap();
+    let rids: Vec<_> = (0..2000)
+        .map(|i| cat.insert("T", &vec![Value::Int(i)]).unwrap())
+        .collect();
+    cat.sync_wal().unwrap();
+
+    let base_dir = tmp("base_bulk");
+    let base = powdb_backup::full_backup(&mut cat, &base_dir).unwrap();
+
+    assert_eq!(cat.delete_many("T", &rids[0..50]).unwrap(), 50);
+    assert!(cat
+        .update_row_bytes_logged("T", rids[1500], |bytes| {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01;
+        })
+        .unwrap());
+    cat.sync_wal().unwrap();
+    let ids = |cat: &Catalog| {
+        let mut ids: Vec<i64> = cat
+            .scan("T")
+            .unwrap()
+            .map(|item| match &item.unwrap().1[0] {
+                Value::Int(n) => *n,
+                other => panic!("unexpected value {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let live = ids(&cat);
+    assert_eq!(live.len(), 1950);
+
+    let inc_dir = tmp("inc_bulk");
+    powdb_backup::incremental_backup(&mut cat, &base, &inc_dir).unwrap();
+    drop(cat);
+
+    let restored = tmp("restored_bulk");
+    powdb_backup::restore_chain(&base_dir, &[&inc_dir], &restored).unwrap();
+    let cat2 = Catalog::open(&restored).unwrap();
+    let restored_ids = ids(&cat2);
+    let back: Vec<i64> = restored_ids
+        .iter()
+        .filter(|id| live.binary_search(id).is_err())
+        .copied()
+        .collect();
+    let missing: Vec<i64> = live
+        .iter()
+        .filter(|id| restored_ids.binary_search(id).is_err())
+        .copied()
+        .collect();
+    assert!(
+        back.is_empty() && missing.is_empty(),
+        "the chain restore must match the source: {} rows came back (first {:?}), {} are missing (first {:?})",
+        back.len(),
+        back.iter().take(5).collect::<Vec<_>>(),
+        missing.len(),
+        missing.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn restore_chain_rejects_broken_chain() {
     let src = tmp("src");

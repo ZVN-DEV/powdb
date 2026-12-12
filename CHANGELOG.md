@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A committed row could be missing after a crash, or after a later rollback
+  in the same database (ENG-9339). An insert that did not fit on a page could
+  compact that page without logging it. A later update then fit in place on
+  the live page, but not on the page recovery rebuilt from the write-ahead
+  log, so recovery moved the row to a new slot, where it could collide with
+  another row and be dropped. Recovery now writes every row back to the exact
+  slot the log names, compacting the page first when it needs room, and an
+  insert no longer compacts a page the row will not fit on anyway. Bulk
+  deletes, bulk updates and in-place updates now mark every page they change
+  with their place in the log, as inserts already did, so recovery never
+  redoes an older version of a row onto a page that already holds newer
+  ones. Pages written by earlier releases can still be in that state:
+  recovery skips an older version that a later logged change replaces, and
+  applies a row's last version once the rest of the log has run. When the
+  heap and the log disagree in a way recovery cannot settle, opening the
+  database (or the rollback) now fails with an error naming the table, page
+  and slot instead of silently losing a row. Recovery and rollback also no
+  longer apply the logged changes of a dropped table to a new table created
+  under the same name before the next checkpoint. Those changes describe a
+  heap the drop discards, and replaying them onto the new one could stop the
+  database from opening.
+- A database whose recovery failed could open on the next attempt without the
+  rest of its write-ahead log. The failed open, or the failed replay of a
+  rollback, still ran the checkpoint a clean close runs: it wrote the partly
+  recovered tables to disk and emptied the log. The next open then succeeded,
+  and every committed change after the point of failure was gone. The log is
+  now left as it was, so every later open fails the same way until the cause
+  is fixed. Recovery also keeps a dropped table's files until the catalog
+  without that table is on disk, so a recovery that stops part way can be
+  retried.
+- After a table was dropped and created again under the same name, a crash
+  or a rollback before the next checkpoint brought the new table back without
+  its indexes, so a unique index stopped refusing duplicates. Index creation
+  writes no log record, and recovery rebuilt the new table from its logged
+  create alone. Recovery now keeps the table the catalog already describes,
+  with every index it lists, and replays only the new table's rows onto it.
+  That relies on every logged schema change having finished its catalog
+  write. A `type`, `drop`, `alter ... add column` or `alter ... drop column`
+  whose catalog write fails after it was logged now reports that its outcome
+  is unknown, and the database handle refuses every later statement until the
+  database is reopened, which finishes the statement from the log. Before, the
+  handle kept accepting writes to a table the catalog file did not describe,
+  and a later checkpoint or recovery could leave that table's rows unreadable.
+  Recovery also handles an `alter` whose rewritten rows reached disk before
+  its catalog write did, which a crash between the two left behind.
+- Adding a column, dropping it and adding it again before the next checkpoint
+  no longer makes a crash or a rollback recover that table with the wrong
+  rows. Recovery rewrote the rows for the drop and the second add a second
+  time, moving them under the changes logged after the last add.
+- A row that was updated and later removed by a bulk delete could come back
+  after a crash or a rollback, when its page had reached disk before the log
+  was checkpointed (ENG-9339).
+- A bulk `delete` or `update` whose write-ahead log write failed is no longer
+  reported as a success. The statement now fails. Before, the error was
+  discarded, so the change could be acknowledged with no log record behind
+  it.
+- A server killed while it was checkpointing could refuse to start again,
+  reporting that the write-ahead log was not a PowDB log (ENG-9340). The log
+  header was written in three pieces, so a crash could leave only part of it
+  on disk. The header is now written in one piece, and a log that holds only
+  the start of a header opens as an empty log, which is what the checkpoint
+  had left it as.
+
+- `powdb-server` graceful shutdown no longer waits out the full
+  `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
+  The connection loop now checks the shutdown signal before every frame, so
+  the connection is told `server shutting down` and closed at the next frame
+  boundary.
+
 ### Performance
 
 - Reduced WAL and bulk-write overhead at default durability (`WalSyncMode::Full`) without changing the on-disk, WAL, or wire formats:
@@ -114,14 +185,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The writer's acknowledgement still waits for the fsync. A write read that
   way has already reached the OS, so only an OS crash or power loss in that
   window can lose it, never a process crash.
-
-### Fixed
-
-- `powdb-server` graceful shutdown no longer waits out the full
-  `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
-  The connection loop now checks the shutdown signal before every frame, so
-  the connection is told `server shutting down` and closed at the next frame
-  boundary.
 
 ### Added
 

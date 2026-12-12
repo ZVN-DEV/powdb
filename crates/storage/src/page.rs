@@ -114,6 +114,25 @@ pub enum UpdateFit {
     Missing,
 }
 
+/// What [`Page::place_at_slot`] did with a row it was asked to put at one
+/// exact slot index. WAL replay is the only caller that places rows this way,
+/// and it has to be able to tell "already there" apart from "something else is
+/// there": treating the second as the first silently dropped a committed row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotPlacement {
+    /// The row now occupies the slot.
+    Placed,
+    /// The slot already held exactly these bytes. Nothing changed.
+    AlreadyPresent,
+    /// The slot already exists and holds different bytes, or is deleted.
+    /// Nothing changed. For replay this means the page does not match the log.
+    Conflict,
+    /// The slot is free, but the row (plus any gap-bridging slot entries) does
+    /// not fit the page's contiguous free space. Nothing changed. Compacting
+    /// the page may make room.
+    NoRoom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PageType {
@@ -399,26 +418,52 @@ impl Page {
     /// the logged RowId after a partial-flush crash and orphan later
     /// Update/Delete records).
     ///
-    /// - `slot < slot_count`: the slot already exists (it was part of a
-    ///   persisted prefix). Idempotent no-op — returns `true`.
+    /// Returns `true` only when the slot ends up holding exactly `row_data`:
+    /// either it was placed, or the slot already held those same bytes. It
+    /// returns `false` both when the row does not fit and when the slot
+    /// already exists with different bytes or is deleted. Use
+    /// `place_at_slot` to tell those apart.
+    ///
+    /// An existing slot used to answer `true` whatever it held. WAL replay
+    /// then reported a committed row as placed when a different row was
+    /// sitting in its slot, and the row was lost (ENG-9339).
+    pub fn insert_at_slot(&mut self, slot: u16, row_data: &[u8]) -> bool {
+        matches!(
+            self.place_at_slot(slot, row_data),
+            SlotPlacement::Placed | SlotPlacement::AlreadyPresent
+        )
+    }
+
+    /// Place `row_data` at exactly slot index `slot`, and say what happened.
+    ///
+    /// - `slot < slot_count`: the slot already exists. If it holds exactly
+    ///   `row_data` this is an idempotent no-op ([`SlotPlacement::AlreadyPresent`]).
+    ///   Any other content, a tombstone included, is
+    ///   [`SlotPlacement::Conflict`] and nothing changes: the page does not
+    ///   match the record that is being replayed onto it.
     /// - `slot == slot_count`: append, identical to `insert`.
     /// - `slot > slot_count`: bridge the gap with tombstone (deleted) slot
     ///   entries so the directory indices line up, then append the row. Gaps
     ///   are not expected under prefix-persistence but are handled so a
     ///   surprising log can never silently shift RowIds.
     ///
-    /// Returns `false` if the row plus any required slot entries don't fit.
-    pub fn insert_at_slot(&mut self, slot: u16, row_data: &[u8]) -> bool {
+    /// [`SlotPlacement::NoRoom`] if the row plus any required slot entries
+    /// do not fit the contiguous free space.
+    pub(crate) fn place_at_slot(&mut self, slot: u16, row_data: &[u8]) -> SlotPlacement {
         let sc = self.slot_count();
         if slot < sc {
-            return true; // already present (persisted prefix) — idempotent
+            return if self.get(slot) == Some(row_data) {
+                SlotPlacement::AlreadyPresent
+            } else {
+                SlotPlacement::Conflict
+            };
         }
         // Slot entries needed: one tombstone per gap slot in [sc, slot), plus
         // the row's own entry at `slot`.
         let new_entries = (slot - sc) as usize + 1;
         let needed = row_data.len() + SLOT_ENTRY_SIZE * new_entries;
         if needed > self.free_space() {
-            return false;
+            return SlotPlacement::NoRoom;
         }
         // Bridge the gap with tombstones (offset 0, length = DELETED_MARKER).
         while self.slot_count() < slot {
@@ -435,7 +480,7 @@ impl Page {
         self.write_slot_entry(idx, offset, row_data.len() as u16);
         self.set_free_start(end as u16);
         self.set_slot_count(idx + 1);
-        true
+        SlotPlacement::Placed
     }
 
     /// Read data at slot index. Returns None if slot is deleted or out of range.
@@ -1108,6 +1153,53 @@ mod tests {
             Page::from_bytes_verified(&bytes).expect("legacy page must read without verification");
         assert_eq!(reopened.page_id(), 9);
         assert_eq!(reopened.get(0).unwrap(), b"legacy row");
+    }
+
+    /// ENG-9339: WAL replay places rows through `place_at_slot`, and a slot
+    /// that already existed used to count as placed whatever it held. A
+    /// committed row whose slot another row had taken was reported as
+    /// replayed and silently dropped.
+    #[test]
+    fn place_at_slot_refuses_a_slot_holding_different_bytes_or_a_tombstone() {
+        let mut page = Page::new(1, PageType::Data);
+        let kept = page.insert(b"committed row").expect("fits");
+        let gone = page.insert(b"deleted row").expect("fits");
+        page.delete(gone);
+
+        assert_eq!(
+            page.place_at_slot(kept, b"committed row"),
+            SlotPlacement::AlreadyPresent,
+            "the same bytes in the same slot is an idempotent redo"
+        );
+        assert_eq!(
+            page.place_at_slot(kept, b"another row!!"),
+            SlotPlacement::Conflict,
+            "different bytes in the slot must not count as placed"
+        );
+        assert_eq!(
+            page.place_at_slot(gone, b"deleted row"),
+            SlotPlacement::Conflict,
+            "a tombstone must not count as placed"
+        );
+        assert_eq!(
+            page.get(kept),
+            Some(&b"committed row"[..]),
+            "nothing changed"
+        );
+        assert_eq!(page.get(gone), None, "nothing changed");
+        assert!(!page.insert_at_slot(kept, b"another row!!"));
+        assert!(!page.insert_at_slot(gone, b"deleted row"));
+        assert!(page.insert_at_slot(kept, b"committed row"));
+
+        let next = page.slot_count();
+        assert_eq!(page.place_at_slot(next, b"new row"), SlotPlacement::Placed);
+        assert_eq!(page.get(next), Some(&b"new row"[..]));
+        let too_big = vec![7u8; page.free_space()];
+        assert_eq!(
+            page.place_at_slot(next + 1, &too_big),
+            SlotPlacement::NoRoom,
+            "the slot entry does not fit beside a row that fills the free space"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::btree::{BTree, BoundedRangeEstimate, IndexStats};
 use crate::error::StorageError;
-use crate::heap::{DirtyPageBudget, HeapFile};
+use crate::heap::{DirtyPageBudget, HeapFile, RedoOutcome};
 use crate::page::{UpdateFit, OVERFLOW_CHAIN_END, OVERFLOW_PAYLOAD_CAP};
 use crate::row::{encode_row_v2_into, plan_spill, OverflowStub, MAX_VALUE_SIZE};
 use crate::stored_json_path::{StoredJsonPathSegmentV1, StoredJsonPathV1};
@@ -253,6 +253,281 @@ fn check_replay_page(
         )));
     }
     Ok(())
+}
+
+/// Name the table in a heap replay refusal. The heap knows the page and slot
+/// that did not match the log, not which table it belongs to. Any other error
+/// (an I/O failure, a corrupt page) passes through unchanged so its kind
+/// survives.
+fn with_replay_table(table: &str, error: io::Error) -> io::Error {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StorageError>())
+    {
+        Some(StorageError::WalReplay(message)) => {
+            StorageError::WalReplay(format!("table '{table}': {message}")).into()
+        }
+        _ => error,
+    }
+}
+
+/// A replay refusal for a row record: the page does not match the log.
+fn replay_refusal(table: &str, rid: RowId, why: &str) -> io::Error {
+    StorageError::WalReplay(format!(
+        "table '{table}': replay: page {} slot {}: {why}; the heap does not match the write-ahead log",
+        rid.page_id, rid.slot_index
+    ))
+    .into()
+}
+
+/// Where the last committed write of one row sits in the replayed log.
+#[derive(Debug, Clone, Copy)]
+struct LastWrites {
+    /// Index of the last committed Update or Delete record naming the row.
+    write: usize,
+    /// Index of the last committed Delete record naming the row.
+    delete: Option<usize>,
+}
+
+/// Where the last committed writes of each row sit in a replayed log.
+///
+/// A RowId names a row only within one instance and one layout of its table.
+/// DROP TABLE followed by CREATE TABLE of the same name starts a new heap
+/// whose slots reuse the old instance's RowIds, and an ALTER rewrite can move
+/// rows to other slots. So rows are keyed by the table's *segment*: the
+/// stretch of the log between two DDL records that name the table. A write in
+/// one segment never explains a record in another.
+struct LaterWrites {
+    /// Segment of each Insert, Update and Delete record; `u32::MAX` for any
+    /// other record.
+    segment: Vec<u32>,
+    last: FxHashMap<(u32, RowId), LastWrites>,
+}
+
+impl LaterWrites {
+    /// The last committed writes of the row that record `index` names.
+    fn of(&self, index: usize, rid: RowId) -> Option<LastWrites> {
+        self.last.get(&(self.segment[index], rid)).copied()
+    }
+}
+
+/// For each row a committed Update or Delete record names, where its last
+/// such records sit in `records`.
+///
+/// A page can reach disk holding changes newer than its LSN: every writer
+/// stamps now, but data directories written before this fix have such pages,
+/// and so does a page replay itself held back (see `HeldPage`). Redoing an
+/// older record onto that page can find its row deleted, its slot holding a
+/// later version, or no room for an older and larger version. Each is
+/// expected exactly when a later committed write of the same row is still to
+/// come: that write sets the row's final state, so the older record has
+/// nothing left to contribute. Without one, the page does not match the log.
+fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrites {
+    // Segment ids, dense from 0. Table names borrow from the records, so
+    // building this allocates per table and per DDL record, not per row.
+    let mut generation: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut segments: FxHashMap<(&str, u32), u32> = FxHashMap::default();
+    let mut segment = vec![u32::MAX; records.len()];
+    let mut last: FxHashMap<(u32, RowId), LastWrites> = FxHashMap::default();
+    for (index, rec) in records.iter().enumerate() {
+        let is_delete = match rec.record_type {
+            WalRecordType::DdlCreateTable
+            | WalRecordType::DdlDropTable
+            | WalRecordType::DdlAddColumn
+            | WalRecordType::DdlDropColumn => {
+                if let Some(name) = wal_record_table_name(rec) {
+                    *generation.entry(name).or_insert(0) += 1;
+                }
+                continue;
+            }
+            WalRecordType::Insert => false,
+            WalRecordType::Update => false,
+            WalRecordType::Delete => true,
+            _ => continue,
+        };
+        let Some((name, rid, _)) = decode_wal_payload_ref(&rec.data) else {
+            continue;
+        };
+        let key = (name, generation.get(name).copied().unwrap_or(0));
+        let next_id = segments.len() as u32;
+        let id = *segments.entry(key).or_insert(next_id);
+        segment[index] = id;
+        if rec.record_type == WalRecordType::Insert || !committed[index] {
+            continue;
+        }
+        let entry = last.entry((id, rid)).or_insert(LastWrites {
+            write: index,
+            delete: None,
+        });
+        entry.write = index;
+        if is_delete {
+            entry.delete = Some(index);
+        }
+    }
+    LaterWrites { segment, last }
+}
+
+/// Which records of a replayed log replay passes over: records of a table
+/// instance that does not survive to the end of the log, and DDL records the
+/// catalog file and the heap already reflect. `None` when no record
+/// qualifies, which is every log without DDL.
+///
+/// DDL does not checkpoint, so one log can hold the row records of a table,
+/// `DdlDropTable`, `DdlCreateTable` of the same name and the row records of
+/// the new instance. Both instances use the same heap file name and the same
+/// RowIds, so replaying the first instance's records onto the second's heap
+/// finds slots and pages it never had.
+///
+/// - A row, overflow or ALTER record for a table that a later `DdlDropTable`
+///   in the log removes is moot: the drop discards that heap whatever it
+///   holds. This holds for recovery and for an applied stream alike.
+///
+/// The other two rules hold on recovery only (`catalog_is_current`). Both
+/// rest on one precondition: every DDL statement whose record is followed by
+/// another DDL record in the log finished, heap flush and catalog write
+/// included. A DDL statement logs its record first, then changes the heap and
+/// rewrites `catalog.bin`. When a step after the record fails, the statement
+/// poisons the handle ([`Catalog::abandon_after_logged_ddl`]) and a poisoned
+/// handle refuses DDL, so nothing more is logged before the next open settles
+/// the statement from the log. A crash ends the log the same way. One
+/// statement predates this and breaks it: `alter_table_add_column` logs a
+/// required column before it refuses one for a table that has rows, and
+/// leaves the handle usable. That record changed nothing. The ALTER rule below
+/// skips it when a later ALTER of the table follows; as the table's last
+/// ALTER, the replay arm still applies it.
+///
+/// - When the catalog names a table whose last create or drop record in the
+///   log is a create, it already describes that last instance, and its heap
+///   file is that instance's heap. The catalog also lists every index
+///   created on the instance, which no log record carries. Its create and
+///   drop records are moot as well, and its rows replay onto its own heap
+///   like any other table's. Replaying them instead deleted that heap and its
+///   index files and rebuilt the table from the create record alone, without
+///   its indexes.
+/// - An ALTER record that a later ALTER record of the same table follows is
+///   moot: its statement finished, so its heap rewrite and barrier stamp are
+///   on disk and the catalog reflects it. The replay arms decide "already
+///   applied" by whether the catalog has the column, which describes the
+///   catalog's last schema, not the schema at this record. After `add x`,
+///   `drop x`, `add x` in one log the catalog has `x` at the drop, so replay
+///   rewrote a heap that was already in its final layout, twice, and the row
+///   records after the last add then named RowIds those rewrites had moved.
+///   The table's last ALTER keeps the column check: the catalog holds either
+///   the schema before it or the schema after it, and the column tells the
+///   two apart. When it holds the schema before it, the heap may already be
+///   rewritten; `alter_rewrite_reached_disk` tells.
+fn moot_table_records(
+    records: &[WalRecord],
+    catalog_is_current: bool,
+    catalog_tables: &FxHashMap<String, usize>,
+) -> Option<Vec<bool>> {
+    let mut last_drop: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut last_create: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut last_alter: FxHashMap<&str, usize> = FxHashMap::default();
+    for (index, rec) in records.iter().enumerate() {
+        let lasts = match rec.record_type {
+            WalRecordType::DdlDropTable => &mut last_drop,
+            WalRecordType::DdlCreateTable if catalog_is_current => &mut last_create,
+            WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn if catalog_is_current => {
+                &mut last_alter
+            }
+            _ => continue,
+        };
+        if let Some(name) = wal_record_table_name(rec) {
+            lasts.insert(name, index);
+        }
+    }
+    // The tables the catalog already holds as their last created instance.
+    last_create.retain(|name, created| {
+        catalog_tables.contains_key(*name)
+            && last_drop.get(name).is_none_or(|dropped| dropped < created)
+    });
+    if last_drop.is_empty() && last_create.is_empty() && last_alter.is_empty() {
+        return None;
+    }
+    let mut moot = vec![false; records.len()];
+    for (index, rec) in records.iter().enumerate() {
+        let Some(name) = wal_record_table_name(rec) else {
+            continue;
+        };
+        let dropped_later = last_drop.get(name).is_some_and(|&dropped| dropped > index);
+        moot[index] = match rec.record_type {
+            WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable => {
+                last_create.contains_key(name)
+            }
+            WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn => {
+                dropped_later || last_alter.get(name).is_some_and(|&last| last > index)
+            }
+            _ => dropped_later,
+        };
+    }
+    Some(moot)
+}
+
+/// Whether an ALTER record that the catalog does not reflect yet already
+/// rewrote the heap on disk.
+///
+/// The live statement rewrites every row, stamps every page with the
+/// record's LSN, flushes the heap and only then rewrites `catalog.bin`. A
+/// page reaches that LSN only through that stamp: records after it in the
+/// log carry higher LSNs, and a statement that fails after its record poisons
+/// the handle, so no such record follows an ALTER the catalog does not
+/// reflect. So every page at the barrier means the flush finished and only
+/// the catalog write is missing: it failed, or a crash came between the two.
+/// The rows are then already in the new layout, and the replay arm decodes
+/// them with it instead of rewriting them a second time.
+///
+/// One statement breaks that premise: an ALTER that refuses a required column
+/// for a table with rows logs its record first and leaves the handle usable,
+/// so rows written after it carry later LSNs while the heap keeps the old
+/// layout. Only an ALTER barrier stamps the heap superblock (page 0), so that
+/// page stays below the refused record's LSN and this answers no. A change to
+/// the pages the barrier stamp and `all_pages_at_min_lsn` cover has to keep
+/// that true, or that ALTER has to refuse before it logs.
+fn alter_rewrite_reached_disk(heap: &HeapFile, lsn: u64) -> bool {
+    lsn > 0 && heap.all_pages_at_min_lsn(lsn)
+}
+
+/// A data page replay may not stamp past `cap` yet, because an Update record
+/// at `cap + 1` is still waiting to be applied (see `DeferredUpdate`). If the
+/// page reached disk carrying a later LSN and the process died, the next
+/// recovery would skip that record and lose the update.
+#[derive(Debug, Clone, Copy)]
+struct HeldPage {
+    cap: u64,
+    /// The highest LSN replay applied to the page, stamped once released.
+    seen: u64,
+}
+
+/// An Update record that is the last committed write of its row but did not
+/// fit when replay reached it. That happens on a page that reached disk
+/// holding newer, larger versions of other rows than the ones the record was
+/// logged next to. Every later record of the page brings those rows back to
+/// their logged versions, and the page held the final versions of all its
+/// rows at runtime, so the update fits once the rest of the log is applied.
+#[derive(Debug)]
+struct DeferredUpdate {
+    table: String,
+    rid: RowId,
+    bytes: Vec<u8>,
+}
+
+/// Stamp a page replay just applied a record to, unless it is held.
+fn stamp_replayed_page(
+    heap: &mut HeapFile,
+    held: &mut FxHashMap<String, FxHashMap<u32, HeldPage>>,
+    table: &str,
+    page_id: u32,
+    lsn: u64,
+) -> io::Result<()> {
+    if let Some(page) = held
+        .get_mut(table)
+        .and_then(|pages| pages.get_mut(&page_id))
+    {
+        page.seen = page.seen.max(lsn);
+        return heap.set_page_lsn(page_id, lsn.min(page.cap));
+    }
+    heap.set_page_lsn(page_id, lsn)
 }
 
 type WalArchiveCallback<'a> = &'a mut dyn FnMut(&Path, &[WalRecord]) -> io::Result<()>;
@@ -701,7 +976,16 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
-        cat.replay_wal(archive)?;
+        if let Err(error) = cat.replay_wal(archive) {
+            // A refused or failed replay must leave the directory exactly as
+            // recoverable as it found it. Dropping `cat` normally would run
+            // `Drop`'s checkpoint: flush the half-replayed heap and truncate
+            // the log, so the next open would succeed without every record
+            // after the one that failed. Pages replay already wrote carry the
+            // LSNs it stamped, the same state a crash during recovery leaves.
+            cat.abandon_untrusted_state();
+            return Err(error);
+        }
         // Restore WAL LSN monotonicity across the restart. Heap pages carry
         // LSNs stamped by replay (catalog.rs set_page_lsn) and by DDL
         // rewrites (stamp_all_pages_min_lsn), but `Wal::open` reset the
@@ -867,7 +1151,7 @@ impl Catalog {
         if archive.is_none() {
             self.ensure_plain_wal_truncate_allowed(&records)?;
         }
-        self.replay_records(&records)?;
+        self.replay_records(&records, true)?;
         if let Some(archive) = archive.as_mut() {
             archive(&self.data_dir, &records)?;
         }
@@ -886,7 +1170,7 @@ impl Catalog {
     pub fn apply_wal_records(&mut self, records: &[WalRecord]) -> io::Result<()> {
         self.ensure_no_active_transaction_for_checkpoint()?;
         self.ensure_no_pending_wal_records()?;
-        self.replay_records(records)
+        self.replay_records(records, false)
     }
 
     /// Sync callers use this before deciding an apply is a no-op. A replica with
@@ -900,7 +1184,68 @@ impl Catalog {
         Ok(())
     }
 
-    fn replay_records(&mut self, records: &[WalRecord]) -> io::Result<()> {
+    /// Apply the Update records replay deferred (see `DeferredUpdate`), in
+    /// log order, then stamp the pages it held. `table` limits this to one
+    /// table, ahead of a DDL record that rewrites it. Returns how many were
+    /// applied. An update that still does not fit means the page does not
+    /// match the log.
+    fn settle_deferred_updates(
+        &mut self,
+        deferred: &mut Vec<DeferredUpdate>,
+        held: &mut FxHashMap<String, FxHashMap<u32, HeldPage>>,
+        table: Option<&str>,
+    ) -> io::Result<usize> {
+        let mut applied = 0usize;
+        let mut kept = Vec::new();
+        for update in deferred.drain(..) {
+            if table.is_some_and(|name| name != update.table) {
+                kept.push(update);
+                continue;
+            }
+            let Some(slot) = self.name_to_slot.get(&update.table).copied() else {
+                continue;
+            };
+            let outcome = self.tables[slot]
+                .heap
+                .redo_update(update.rid, &update.bytes)
+                .map_err(|error| with_replay_table(&update.table, error))?;
+            if outcome != RedoOutcome::Applied {
+                return Err(replay_refusal(
+                    &update.table,
+                    update.rid,
+                    "the last update of the row does not fit even after the rest of the log",
+                ));
+            }
+            applied += 1;
+        }
+        *deferred = kept;
+        let names: Vec<String> = match table {
+            Some(name) => vec![name.to_string()],
+            None => held.keys().cloned().collect(),
+        };
+        for name in names {
+            let Some(pages) = held.remove(&name) else {
+                continue;
+            };
+            let Some(slot) = self.name_to_slot.get(&name).copied() else {
+                continue;
+            };
+            for (page_id, page) in pages {
+                self.tables[slot].heap.set_page_lsn(page_id, page.seen)?;
+            }
+        }
+        Ok(applied)
+    }
+
+    /// `catalog_is_current` is true on recovery of this directory's own log,
+    /// whose catalog file every DDL statement rewrote after logging itself,
+    /// and false for records applied from elsewhere. See
+    /// `moot_table_records`.
+    fn replay_records(
+        &mut self,
+        records: &[WalRecord],
+        catalog_is_current: bool,
+    ) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -1013,7 +1358,28 @@ impl Catalog {
                 first_dropped = Some((index, why));
             }
         };
+        // Built on first use only: where the last committed writes of each
+        // row sit in this log. See `committed_row_writes`.
+        let mut later_writes: Option<LaterWrites> = None;
+        let mut superseded = 0usize;
+        let mut deferred: Vec<DeferredUpdate> = Vec::new();
+        let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
+        let moot = moot_table_records(records, catalog_is_current, &self.name_to_slot);
+        let mut skipped_moot = 0usize;
+        // Files of tables a drop record removed. See the DdlDropTable arm.
+        let mut unlink_after_persist: Vec<PathBuf> = Vec::new();
         for (index, rec) in records.iter().enumerate() {
+            if moot.as_ref().is_some_and(|moot| moot[index]) {
+                saw_ddl |= matches!(
+                    rec.record_type,
+                    WalRecordType::DdlCreateTable
+                        | WalRecordType::DdlDropTable
+                        | WalRecordType::DdlAddColumn
+                        | WalRecordType::DdlDropColumn
+                );
+                skipped_moot += 1;
+                continue;
+            }
             if has_boundaries
                 && !committed_row_records[index]
                 && matches!(
@@ -1052,9 +1418,58 @@ impl Catalog {
                             // targeted. A plain re-`insert` would self-assign
                             // a fresh slot whose position can diverge from the
                             // original after a partial-flush crash.
-                            tbl.heap.insert_at(rid, &row_bytes)?;
-                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
-                            replayed_inserts += 1;
+                            //
+                            // Every Insert stamps its page as soon as the row
+                            // lands, so a page that already holds this slot
+                            // normally carries this LSN and was skipped above.
+                            // The exception is a page replay held below this
+                            // LSN and that reached disk anyway: the slot is
+                            // there, and a later write of the row (which
+                            // replay will redo) explains whatever it holds.
+                            // Anything else is a heap that does not match the
+                            // log.
+                            let why = match tbl
+                                .heap
+                                .redo_insert(rid, &row_bytes)
+                                .map_err(|error| with_replay_table(&table_name, error))?
+                            {
+                                RedoOutcome::Applied => {
+                                    stamp_replayed_page(
+                                        &mut tbl.heap,
+                                        &mut held,
+                                        &table_name,
+                                        rid.page_id,
+                                        rec.lsn,
+                                    )?;
+                                    replayed_inserts += 1;
+                                    continue;
+                                }
+                                RedoOutcome::NoRoom => {
+                                    "the row does not fit on the page even after compaction"
+                                }
+                                outcome => {
+                                    let writes = later_writes.get_or_insert_with(|| {
+                                        committed_row_writes(records, &committed_row_records)
+                                    });
+                                    let later = writes.of(index, rid);
+                                    let explained = if outcome == RedoOutcome::Deleted {
+                                        later.and_then(|w| w.delete).is_some_and(|at| at > index)
+                                    } else {
+                                        later.is_some_and(|w| w.write > index)
+                                    };
+                                    if explained {
+                                        superseded += 1;
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    if outcome == RedoOutcome::Deleted {
+                                        "the slot is already deleted"
+                                    } else {
+                                        "the slot already holds a different row"
+                                    }
+                                }
+                            };
+                            return Err(replay_refusal(&table_name, rid, why));
                         } else {
                             note_dropped(index, "insert for a table this catalog does not have");
                         }
@@ -1076,23 +1491,73 @@ impl Catalog {
                                 skipped += 1;
                                 continue;
                             }
-                            let new_rid = tbl.heap.update(rid, &row_bytes)?;
-                            // Stamp the source page too, not just the landing
-                            // page. A record written before v0.23 could be a
-                            // relocating update, whose redo is delete+insert
-                            // into a self-assigned slot, replay cannot place
-                            // it where the crashed session did, because the
-                            // record carries only the old RowId. Stamping the
-                            // source page is what stops a *second* recovery
-                            // from relocating it again to a third position.
-                            // Relocating updates written from here on are
-                            // logged as a Delete plus an Insert, both of which
-                            // redo position-stably (see `update_logged`).
-                            if new_rid != rid {
-                                tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
+                            // An Update record is an update that kept its
+                            // RowId at runtime (a relocating one is logged as
+                            // a Delete plus an Insert), so it is redone in
+                            // place or not at all. Relocating it here put the
+                            // row in a slot a later Insert record needed, and
+                            // that committed row was lost (ENG-9339).
+                            let outcome = tbl
+                                .heap
+                                .redo_update(rid, &row_bytes)
+                                .map_err(|error| with_replay_table(&table_name, error))?;
+                            if outcome == RedoOutcome::Applied {
+                                stamp_replayed_page(
+                                    &mut tbl.heap,
+                                    &mut held,
+                                    &table_name,
+                                    rid.page_id,
+                                    rec.lsn,
+                                )?;
+                                replayed_updates += 1;
+                                continue;
                             }
-                            tbl.heap.set_page_lsn(new_rid.page_id, rec.lsn)?;
-                            replayed_updates += 1;
+                            // The row is deleted, or this older version does
+                            // not fit: the page reached disk holding changes
+                            // newer than this record (see
+                            // `committed_row_writes`).
+                            let writes = later_writes.get_or_insert_with(|| {
+                                committed_row_writes(records, &committed_row_records)
+                            });
+                            let later = writes.of(index, rid);
+                            if outcome == RedoOutcome::Deleted {
+                                if !later.and_then(|w| w.delete).is_some_and(|at| at > index) {
+                                    return Err(replay_refusal(
+                                        &table_name,
+                                        rid,
+                                        "an update names a deleted row and no later delete in the log explains it",
+                                    ));
+                                }
+                                superseded += 1;
+                                skipped += 1;
+                                continue;
+                            }
+                            if later.is_some_and(|w| w.write > index) {
+                                superseded += 1;
+                                skipped += 1;
+                                continue;
+                            }
+                            // The row's final version. It fits once the rest
+                            // of the log has brought the page's other rows to
+                            // their logged versions: apply it then, and keep
+                            // the page's LSN below it until it is applied.
+                            let page = held
+                                .entry(table_name.clone())
+                                .or_default()
+                                .entry(rid.page_id)
+                                .or_insert(HeldPage {
+                                    cap: u64::MAX,
+                                    seen: 0,
+                                });
+                            if rec.lsn > 0 {
+                                page.cap = page.cap.min(rec.lsn - 1);
+                                page.seen = page.seen.max(rec.lsn);
+                            }
+                            deferred.push(DeferredUpdate {
+                                table: table_name,
+                                rid,
+                                bytes: row_bytes,
+                            });
                         } else {
                             note_dropped(index, "update for a table this catalog does not have");
                         }
@@ -1114,8 +1579,20 @@ impl Catalog {
                                 skipped += 1;
                                 continue;
                             }
-                            let _ = tbl.heap.delete(rid);
-                            tbl.heap.set_page_lsn(rid.page_id, rec.lsn)?;
+                            // Redoing a delete of an already-deleted slot is
+                            // a no-op; a failure is not. This used to discard
+                            // every error, which left a committed delete
+                            // undone with nothing said.
+                            tbl.heap
+                                .redo_delete(rid)
+                                .map_err(|error| with_replay_table(&table_name, error))?;
+                            stamp_replayed_page(
+                                &mut tbl.heap,
+                                &mut held,
+                                &table_name,
+                                rid.page_id,
+                                rec.lsn,
+                            )?;
                             replayed_deletes += 1;
                         } else {
                             note_dropped(index, "delete for a table this catalog does not have");
@@ -1200,6 +1677,11 @@ impl Catalog {
                             table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
                             table.set_defaults(defaults);
                             table.set_auto_cols(auto_cols);
+                            // The heap file is this table's now, whatever an
+                            // earlier drop record in this log was going to
+                            // unlink.
+                            let heap_path = self.data_dir.join(format!("{table_name}.heap"));
+                            unlink_after_persist.retain(|path| *path != heap_path);
                             let slot = self.tables.len();
                             self.tables.push(table);
                             self.name_to_slot.insert(table_name, slot);
@@ -1211,23 +1693,28 @@ impl Catalog {
                 WalRecordType::DdlDropTable => {
                     saw_ddl = true;
                     if let Some((table_name, _)) = decode_ddl_table_name(&rec.data) {
+                        // Nothing held for this table matters once it is gone.
+                        deferred.retain(|update| update.table != table_name);
+                        held.remove(&table_name);
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
-                            let heap_path = self.data_dir.join(format!("{table_name}.heap"));
-                            if heap_path.exists() {
-                                let _ = fs::remove_file(&heap_path);
-                            }
+                            // The files go only once the catalog without
+                            // this table is on disk, as in `drop_table`.
+                            // Unlinked now, a replay that fails or is killed
+                            // later in the log leaves a catalog naming a heap
+                            // that no longer exists, and every later open
+                            // fails before it reaches the log.
+                            unlink_after_persist
+                                .push(self.data_dir.join(format!("{table_name}.heap")));
                             for col_name in self.tables[slot].indexed_column_names() {
-                                let idx_path =
-                                    self.data_dir.join(format!("{table_name}_{col_name}.idx"));
-                                if idx_path.exists() {
-                                    let _ = fs::remove_file(&idx_path);
-                                }
+                                unlink_after_persist.push(
+                                    self.data_dir.join(format!("{table_name}_{col_name}.idx")),
+                                );
                             }
                             for index_id in self.tables[slot].expression_index_ids() {
-                                let idx_path = self
-                                    .data_dir
-                                    .join(expression_index_file_name(&table_name, index_id));
-                                let _ = fs::remove_file(idx_path);
+                                unlink_after_persist.push(
+                                    self.data_dir
+                                        .join(expression_index_file_name(&table_name, index_id)),
+                                );
                             }
                             self.name_to_slot.remove(&table_name);
                             let last = self.tables.len() - 1;
@@ -1243,13 +1730,24 @@ impl Catalog {
                 WalRecordType::DdlAddColumn => {
                     saw_ddl = true;
                     if let Some((table_name, col)) = decode_ddl_alter_add_column(&rec.data) {
+                        // The rewrite below re-encodes every row and stamps
+                        // every page: anything held for the table goes first.
+                        replayed_updates += self.settle_deferred_updates(
+                            &mut deferred,
+                            &mut held,
+                            Some(&table_name),
+                        )?;
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             let tbl = &mut self.tables[slot];
                             if !tbl.schema.columns.iter().any(|c| c.name == col.name) {
-                                let old_schema = tbl.schema.clone();
+                                let mut old_schema = tbl.schema.clone();
                                 let has_rows = tbl.heap.has_rows()?;
+                                let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                 tbl.schema.columns.push(col);
                                 tbl.refresh_layout();
+                                if rewritten {
+                                    old_schema = tbl.schema.clone();
+                                }
                                 if has_rows {
                                     let fill = vec![Value::Empty; tbl.schema.columns.len()];
                                     let data_dir = self.data_dir.clone();
@@ -1280,19 +1778,29 @@ impl Catalog {
                 WalRecordType::DdlDropColumn => {
                     saw_ddl = true;
                     if let Some((table_name, col_name)) = decode_ddl_alter_drop_column(&rec.data) {
+                        // As for an added column.
+                        replayed_updates += self.settle_deferred_updates(
+                            &mut deferred,
+                            &mut held,
+                            Some(&table_name),
+                        )?;
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             {
                                 let tbl = &mut self.tables[slot];
                                 if let Some(idx) =
                                     tbl.schema.columns.iter().position(|c| c.name == col_name)
                                 {
-                                    let old_schema = tbl.schema.clone();
+                                    let mut old_schema = tbl.schema.clone();
                                     let has_rows = tbl.heap.has_rows()?;
+                                    let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                     tbl.schema.columns.remove(idx);
                                     for (i, c) in tbl.schema.columns.iter_mut().enumerate() {
                                         c.position = i as u16;
                                     }
                                     tbl.refresh_layout();
+                                    if rewritten {
+                                        old_schema = tbl.schema.clone();
+                                    }
                                     if has_rows {
                                         let fill = vec![Value::Empty; tbl.schema.columns.len()];
                                         let data_dir = self.data_dir.clone();
@@ -1330,6 +1838,8 @@ impl Catalog {
                 }
             }
         }
+        let deferred_updates = deferred.len();
+        replayed_updates += self.settle_deferred_updates(&mut deferred, &mut held, None)?;
         if let Some((index, why)) = first_dropped {
             warn!(
                 dropped,
@@ -1343,12 +1853,20 @@ impl Catalog {
             updates = replayed_updates,
             deletes = replayed_deletes,
             skipped = skipped,
+            superseded = superseded,
+            deferred_updates = deferred_updates,
             skipped_uncommitted = skipped_uncommitted,
+            skipped_moot = skipped_moot,
             dropped = dropped,
             "WAL record apply complete (commit-boundary + LSN idempotent)"
         );
         if saw_ddl {
             self.persist()?;
+        }
+        for path in unlink_after_persist {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
         }
         // Persist the replayed changes to disk before truncating the WAL,
         // otherwise a crash between here and the next checkpoint would lose
@@ -1481,7 +1999,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Refuse DDL while an explicit transaction is active.
+    /// Refuse DDL while an explicit transaction is active, and on a poisoned
+    /// handle.
     ///
     /// DDL is not transactional here: `drop_table` unlinks the heap and
     /// rewrites the catalog immediately, and `alter_table_*` rewrites every
@@ -1490,7 +2009,17 @@ impl Catalog {
     /// to report success at every step and leave the table permanently gone.
     /// Refusing the statement is the correct fix; making DDL transactional is
     /// a separate, deliberately deferred decision.
+    ///
+    /// A poisoned handle may hold a DDL statement whose outcome only the next
+    /// open settles. Replay relies on no DDL record following it in the log
+    /// (see `moot_table_records`), so no DDL runs here until then.
     fn ensure_no_active_transaction_for_ddl(&self, verb: &'static str) -> io::Result<()> {
+        if self.is_sync_poisoned() {
+            return Err(io::Error::other(format!(
+                "cannot run {verb}: this database handle is unusable after an earlier storage \
+                 failure; reopen the database first"
+            )));
+        }
         if self.active_tx_id.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2162,6 +2691,77 @@ impl Catalog {
         self.pending_wal_sync_mode = None;
     }
 
+    /// Poison this handle after a DDL statement failed once its record was
+    /// handed to the log, and say so in the returned error.
+    ///
+    /// The statement's outcome is uncertain, like a commit whose fsync
+    /// failed: the record may replay on the next open while `catalog.bin`
+    /// and the heap files still describe the table as it was, or as the
+    /// statement left it halfway. A write that landed after it would go to a
+    /// table instance the catalog file does not describe, and recovery would
+    /// bind it to whichever instance the catalog names. So the handle stops
+    /// here, and the next open settles the statement from the log.
+    fn abandon_after_logged_ddl(
+        &mut self,
+        verb: &'static str,
+        table: &str,
+        error: io::Error,
+    ) -> io::Error {
+        tracing::error!(
+            %error,
+            table,
+            statement = verb,
+            "DDL failed after its log record was written; its outcome is uncertain until the \
+             database is reopened, so this handle refuses further statements"
+        );
+        self.abandon_untrusted_state();
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{verb} on '{table}' failed after it was written to the log, so its outcome is \
+                 uncertain ({error}). This database handle refuses further statements; reopen \
+                 the database to settle the statement from the log"
+            ),
+        )
+    }
+
+    /// [`Self::abandon_after_logged_ddl`] when the statement logged a record
+    /// (`logged`); the error unchanged when the WAL is off and there is no
+    /// record to settle it from.
+    fn fail_ddl(
+        &mut self,
+        logged: bool,
+        verb: &'static str,
+        table: &str,
+        error: io::Error,
+    ) -> io::Error {
+        if logged {
+            self.abandon_after_logged_ddl(verb, table, error)
+        } else {
+            error
+        }
+    }
+
+    /// Append and flush a DDL record, returning its LSN. A failure poisons
+    /// the handle: an append or flush that fails may still have put the
+    /// record in the file.
+    fn log_ddl(
+        &mut self,
+        record_type: WalRecordType,
+        payload: &[u8],
+        verb: &'static str,
+        table: &str,
+    ) -> io::Result<u64> {
+        let logged = self
+            .wal
+            .append(0, record_type, payload)
+            .and_then(|()| self.wal.flush());
+        match logged {
+            Ok(()) => Ok(self.wal.last_appended_lsn()),
+            Err(error) => Err(self.abandon_after_logged_ddl(verb, table, error)),
+        }
+    }
+
     /// Whether this handle has been poisoned after an uncertain sync/rollback
     /// boundary and must no longer be used.
     pub fn is_sync_poisoned(&self) -> bool {
@@ -2227,20 +2827,25 @@ impl Catalog {
                 format!("table '{name}' already exists"),
             ));
         }
-        if !self.wal.is_off() {
+        const VERB: &str = "create table";
+        let logged = !self.wal.is_off();
+        if logged {
             let payload = encode_ddl_create_table(&schema, &defaults, &auto_cols);
-            self.wal
-                .append(0, WalRecordType::DdlCreateTable, &payload)?;
-            self.wal.flush()?;
+            self.log_ddl(WalRecordType::DdlCreateTable, &payload, VERB, &name)?;
         }
-        let mut table = Table::create(schema, &self.data_dir)?;
+        let mut table = match Table::create(schema, &self.data_dir) {
+            Ok(table) => table,
+            Err(error) => return Err(self.fail_ddl(logged, VERB, &name, error)),
+        };
         table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
         table.set_defaults(defaults);
         table.set_auto_cols(auto_cols);
         let slot = self.tables.len();
         self.tables.push(table);
-        self.name_to_slot.insert(name, slot);
-        self.persist()?;
+        self.name_to_slot.insert(name.clone(), slot);
+        if let Err(error) = self.persist() {
+            return Err(self.fail_ddl(logged, VERB, &name, error));
+        }
         Ok(())
     }
 
@@ -2733,6 +3338,15 @@ impl Catalog {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
         let count = self.tables[slot].delete_many(rids)?;
+        // Stamp every page this touched with the batch's last LSN, like
+        // every other writer. These pages used to reach disk holding deletes
+        // newer than their LSN, and replay then redid older records onto
+        // them (ENG-9339).
+        let mut pages: Vec<u32> = rids.iter().map(|rid| rid.page_id).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let lsn = self.wal.last_appended_lsn();
+        self.tables[slot].heap.stamp_written_pages(&pages, lsn)?;
         self.free_overflow_chain(slot, old_pages);
         Ok(count)
     }
@@ -2807,7 +3421,13 @@ impl Catalog {
         let Catalog { tables, wal, .. } = self;
         let tbl = &mut tables[slot];
         let mut wal_err: Option<io::Error> = None;
+        // The pages this changes, to stamp once the scan is done (the
+        // scan holds the heap, so the hook cannot).
+        let mut touched: Vec<u32> = Vec::new();
         let count = tbl.scan_delete_matching_with_hook(pred, |rid, _row_bytes| {
+            if touched.last() != Some(&rid.page_id) {
+                touched.push(rid.page_id);
+            }
             if wal_err.is_none() {
                 if let Err(e) = wal.append_row_record(
                     tx_id,
@@ -2824,6 +3444,9 @@ impl Catalog {
         if let Some(e) = wal_err {
             return Err(e);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&touched, wal.last_appended_lsn())?;
         if autocommit && count > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -2863,7 +3486,13 @@ impl Catalog {
         let Catalog { tables, wal, .. } = self;
         let tbl = &mut tables[slot];
         let mut wal_err: Option<io::Error> = None;
+        // The pages this changes, to stamp once the scan is done (the
+        // scan holds the heap, so the hook cannot).
+        let mut touched: Vec<u32> = Vec::new();
         let result = tbl.scan_patch_matching_with_hook(pred, try_mutate, |rid, row_bytes| {
+            if touched.last() != Some(&rid.page_id) {
+                touched.push(rid.page_id);
+            }
             if wal_err.is_none() {
                 if let Err(e) = wal.append_row_record(
                     tx_id,
@@ -2880,6 +3509,9 @@ impl Catalog {
         if let Some(e) = wal_err {
             return Err(e);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&touched, wal.last_appended_lsn())?;
         if autocommit && result.0 > 0 {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -3125,6 +3757,9 @@ impl Catalog {
         if found.is_none() || !logged {
             return Ok(false);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&[rid.page_id], wal.last_appended_lsn())?;
         if autocommit {
             pending_autocommit_tx_ids.push(tx_id);
         }
@@ -3213,6 +3848,9 @@ impl Catalog {
         if found.is_none() || !logged {
             return Ok(false);
         }
+        // Stamp like every other writer: see `delete_many`.
+        tbl.heap
+            .stamp_written_pages(&[rid.page_id], wal.last_appended_lsn())?;
         if autocommit {
             pending_autocommit_tx_ids.push(tx_id);
         }
@@ -4181,10 +4819,11 @@ impl Catalog {
                 ),
             ));
         }
-        if !self.wal.is_off() {
+        const VERB: &str = "drop table";
+        let logged = !self.wal.is_off();
+        if logged {
             let payload = encode_ddl_drop_table(name);
-            self.wal.append(0, WalRecordType::DdlDropTable, &payload)?;
-            self.wal.flush()?;
+            self.log_ddl(WalRecordType::DdlDropTable, &payload, VERB, name)?;
         }
         // Remove the data file.
         let table = &self.tables[slot];
@@ -4222,7 +4861,9 @@ impl Catalog {
         // that would have finished the drop never even read. Unlinking after
         // the catalog is durable inverts the failure into a harmless orphan
         // file, which the next `drop_table` of the same name overwrites.
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            return Err(self.fail_ddl(logged, VERB, name, error));
+        }
         if heap_path.exists() {
             fs::remove_file(&heap_path)?;
         }
@@ -4269,11 +4910,11 @@ impl Catalog {
                 ));
             }
         }
-        let barrier_lsn = if !self.wal.is_off() {
+        const VERB: &str = "alter table add column";
+        let logged = !self.wal.is_off();
+        let barrier_lsn = if logged {
             let payload = encode_ddl_alter_add_column(table, &col);
-            self.wal.append(0, WalRecordType::DdlAddColumn, &payload)?;
-            self.wal.flush()?;
-            self.wal.last_appended_lsn()
+            self.log_ddl(WalRecordType::DdlAddColumn, &payload, VERB, table)?
         } else {
             0
         };
@@ -4284,7 +4925,10 @@ impl Catalog {
         // Peek at the heap to learn whether there are any existing
         // rows at all. An empty table is always safe to alter — no
         // rewrite needed, required columns are fine, etc.
-        let has_rows = tbl.heap.has_rows()?;
+        let has_rows = match tbl.heap.has_rows() {
+            Ok(has_rows) => has_rows,
+            Err(error) => return Err(self.fail_ddl(logged, VERB, table, error)),
+        };
 
         if has_rows && col.required {
             return Err(io::Error::new(
@@ -4303,13 +4947,15 @@ impl Catalog {
         tbl.schema.columns.push(col);
         tbl.refresh_layout();
 
+        // From here on a failure leaves the logged statement half applied.
+        let mut applied = Ok(());
         if has_rows {
             // Build the "fill" template: all Empty, matching the new
             // schema width. `rewrite_rows_for_schema_change` will
             // overwrite old-column slots from each live row and leave
             // the new slot as Empty.
             let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-            tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir)?;
+            applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
         }
         // P0 fix (v0.4.3): stamp every heap page with the DDL record's
         // LSN so any pre-DDL Insert/Update/Delete WAL record gets
@@ -4319,11 +4965,14 @@ impl Catalog {
         // producing a mixed-version heap that panics on the next
         // projection. Regression: see `restart_after_alter_add_column_then_index`.
         if barrier_lsn > 0 {
-            tbl.heap.stamp_all_pages_min_lsn(barrier_lsn)?;
-            tbl.heap.flush()?;
+            applied = applied
+                .and_then(|()| tbl.heap.stamp_all_pages_min_lsn(barrier_lsn))
+                .and_then(|()| tbl.heap.flush());
         }
 
-        self.persist()?;
+        if let Err(error) = applied.and_then(|()| self.persist()) {
+            return Err(self.fail_ddl(logged, VERB, table, error));
+        }
         Ok(())
     }
 
@@ -4386,11 +5035,11 @@ impl Catalog {
             .by_name_mut(table)?
             .remove_expression_indexes_for_root(col_name);
         let had_plain_index = self.by_name_mut(table)?.remove_index_for_column(col_name);
-        let barrier_lsn = if !self.wal.is_off() {
+        const VERB: &str = "alter table drop column";
+        let logged = !self.wal.is_off();
+        let barrier_lsn = if logged {
             let payload = encode_ddl_alter_drop_column(table, col_name);
-            self.wal.append(0, WalRecordType::DdlDropColumn, &payload)?;
-            self.wal.flush()?;
-            self.wal.last_appended_lsn()
+            self.log_ddl(WalRecordType::DdlDropColumn, &payload, VERB, table)?
         } else {
             0
         };
@@ -4409,7 +5058,10 @@ impl Catalog {
 
         // Snapshot for decoding old rows.
         let old_schema = tbl.schema.clone();
-        let has_rows = tbl.heap.has_rows()?;
+        let has_rows = match tbl.heap.has_rows() {
+            Ok(has_rows) => has_rows,
+            Err(error) => return Err(self.fail_ddl(logged, VERB, table, error)),
+        };
 
         // Commit the schema change.
         tbl.schema.columns.remove(idx);
@@ -4418,6 +5070,8 @@ impl Catalog {
         }
         tbl.refresh_layout();
 
+        // From here on a failure leaves the logged statement half applied.
+        let mut applied = Ok(());
         if has_rows {
             // Build a filler matching the new (smaller) shape. The
             // rewrite path overwrites each new-column slot from the
@@ -4425,15 +5079,18 @@ impl Catalog {
             // matters for brand-new columns — drop has none, so
             // `Empty` is a safe placeholder that never gets read.
             let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-            tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir)?;
+            applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
         }
         // P0 fix: see matching comment in alter_table_add_column.
         if barrier_lsn > 0 {
-            tbl.heap.stamp_all_pages_min_lsn(barrier_lsn)?;
-            tbl.heap.flush()?;
+            applied = applied
+                .and_then(|()| tbl.heap.stamp_all_pages_min_lsn(barrier_lsn))
+                .and_then(|()| tbl.heap.flush());
         }
 
-        self.persist()?;
+        if let Err(error) = applied.and_then(|()| self.persist()) {
+            return Err(self.fail_ddl(logged, VERB, table, error));
+        }
         for index_id in removed_expression_index_ids {
             let idx_path = self
                 .data_dir

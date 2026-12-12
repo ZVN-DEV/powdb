@@ -1,8 +1,8 @@
 use crate::disk::{read_pages_verified, DiskManager};
 use crate::error::StorageError;
 use crate::page::{
-    iter_page_slots, verify_page_layout_bytes, Page, PageType, UpdateFit, MAX_ROW_DATA_SIZE,
-    PAGE_SIZE, SLOT_ENTRY_SIZE,
+    iter_page_slots, verify_page_layout_bytes, Page, PageType, SlotPlacement, UpdateFit,
+    MAX_ROW_DATA_SIZE, PAGE_SIZE, SLOT_ENTRY_SIZE,
 };
 use crate::row::{row_is_v2, validate_row_format};
 use crate::types::RowId;
@@ -123,6 +123,32 @@ fn write_page_flushing(disk: &mut DiskManager, page_id: u32, data: &[u8]) -> io:
         )));
     }
     disk.write_page(page_id, data)
+}
+
+/// The error WAL replay returns when a heap page does not match the record
+/// being redone onto it. Replay refuses instead of guessing: every guess it
+/// used to make (report an occupied slot as already placed, relocate a row
+/// into a slot of its own choosing) lost or duplicated committed rows.
+fn replay_mismatch(rid: RowId, why: &str) -> io::Error {
+    StorageError::WalReplay(format!(
+        "replay: page {} slot {}: {why}; the heap does not match the write-ahead log",
+        rid.page_id, rid.slot_index
+    ))
+    .into()
+}
+
+/// What a WAL replay primitive found at the RowId a record names
+/// ([`HeapFile::redo_insert`], [`HeapFile::redo_update`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedoOutcome {
+    /// The slot now holds the logged bytes.
+    Applied,
+    /// The slot already holds a different row. Insert only.
+    Occupied,
+    /// The slot exists and is deleted.
+    Deleted,
+    /// The bytes do not fit at that slot even after compaction. Nothing moved.
+    NoRoom,
 }
 
 /// Default ceiling on unflushed heap pages held in memory: 256 MiB, charged
@@ -1537,15 +1563,41 @@ impl HeapFile {
             self.remember_page_before_statement_write(page_id)?;
             // The summary counts space that deleted rows left behind, which
             // only exists as a contiguous run once the page is compacted.
+            //
+            // Compact only when the row is then certain to land here. A
+            // compaction is a layout change the WAL never records: when the
+            // row lands on this page, its Insert record is what makes replay
+            // compact the same page (`insert_at`). When it does not, nothing
+            // in the log mentions this page, so the live page and the page
+            // replay rebuilds disagree about where the free space is. A later
+            // growing update then fit in place live and was logged as an
+            // in-place Update, replay found no room for it, relocated the row
+            // into a slot a later Insert record needed, and that committed
+            // row was lost (ENG-9339). Compaction reclaims exactly
+            // `dead_space` bytes, so `free_space + dead_space` is what the
+            // page will offer afterwards.
             let compacted = {
                 let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
-                if hot.page.free_space() < needed && hot.page.dead_space() > 0 {
+                let free = hot.page.free_space();
+                if free >= needed {
+                    Some(true)
+                } else if free + hot.page.dead_space() < needed {
+                    None
+                } else {
                     let ran = hot.page.compact();
                     hot.dirty |= ran;
-                    ran
-                } else {
-                    true
+                    Some(ran)
                 }
+            };
+            let Some(compacted) = compacted else {
+                // Even fully compacted, this page cannot take the row. Leave
+                // it untouched and file it below `needed` (see the overstated
+                // case further down for why the cap is what ends the loop).
+                let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
+                let free =
+                    (hot.page.free_space() + hot.page.dead_space()).min(needed.saturating_sub(1));
+                self.note_free_bytes(page_id, free);
+                continue;
             };
             if !compacted {
                 // A live slot points outside the page, so its directory is
@@ -1627,9 +1679,33 @@ impl HeapFile {
     /// later records — one of the v0.4.x data-loss bugs.
     ///
     /// Grows the file with valid empty pages (never zero pages) up to the
-    /// target page, then delegates to [`Page::insert_at_slot`]. Idempotent:
-    /// re-placing an already-present slot is a no-op.
+    /// target page, then delegates to `Page::place_at_slot`. Idempotent:
+    /// re-placing a slot that already holds exactly `row_data` is a no-op.
+    ///
+    /// Fails closed when the slot already exists with different bytes or is
+    /// deleted, when the target is an overflow page, and when the row does
+    /// not fit even after compaction. Each of those means the page does not
+    /// match the log, and reporting success there is how a committed row used
+    /// to vanish during replay (ENG-9339).
     pub fn insert_at(&mut self, rid: RowId, row_data: &[u8]) -> io::Result<()> {
+        match self.redo_insert(rid, row_data)? {
+            RedoOutcome::Applied => Ok(()),
+            RedoOutcome::Occupied => Err(replay_mismatch(
+                rid,
+                "the slot already holds a different row",
+            )),
+            RedoOutcome::Deleted => Err(replay_mismatch(rid, "the slot is already deleted")),
+            RedoOutcome::NoRoom => Err(replay_mismatch(
+                rid,
+                "the row does not fit on the page even after compaction",
+            )),
+        }
+    }
+
+    /// [`Self::insert_at`] without the verdict: says what the slot held
+    /// instead of failing, so WAL replay can check the rest of the log before
+    /// it decides. A slot that already holds `row_data` counts as applied.
+    pub(crate) fn redo_insert(&mut self, rid: RowId, row_data: &[u8]) -> io::Result<RedoOutcome> {
         // Grow the file so the target page exists. Initialise each new page
         // as a proper empty page so a later read sees a valid layout.
         if rid.page_id >= self.disk.num_pages() {
@@ -1653,7 +1729,18 @@ impl HeapFile {
         if hot.page.is_blank() {
             hot.page = Page::new(rid.page_id, PageType::Data);
         }
-        if !hot.page.insert_at_slot(rid.slot_index, row_data) {
+        if hot.page.is_overflow() {
+            return Err(replay_mismatch(rid, "the target is an overflow page"));
+        }
+        let placement = hot.page.place_at_slot(rid.slot_index, row_data);
+        if placement == SlotPlacement::Conflict {
+            return Ok(if hot.page.get(rid.slot_index).is_some() {
+                RedoOutcome::Occupied
+            } else {
+                RedoOutcome::Deleted
+            });
+        }
+        if placement == SlotPlacement::NoRoom {
             // `Page::insert_at_slot` refuses on free space alone, however much
             // reclaimable space the page holds. [`HeapFile::insert`] compacts
             // in exactly this position, so a row can have been placed at
@@ -1675,17 +1762,96 @@ impl HeapFile {
             if hot.page.dead_space() > 0 && hot.page.compact() {
                 // The page was rewritten whether or not the row now fits.
                 hot.dirty = true;
-                placed = hot.page.insert_at_slot(rid.slot_index, row_data);
+                placed = hot.page.place_at_slot(rid.slot_index, row_data) == SlotPlacement::Placed;
             }
             if !placed {
-                return Err(io::Error::other(format!(
-                    "replay: row does not fit at {rid:?} (page {} slot {})",
-                    rid.page_id, rid.slot_index
-                )));
+                return Ok(RedoOutcome::NoRoom);
             }
         }
         hot.dirty = true;
-        Ok(())
+        Ok(RedoOutcome::Applied)
+    }
+
+    /// Redo one logged in-place `Update` record at its exact RowId. WAL replay
+    /// only.
+    ///
+    /// The log writes an Update record only for an update that kept its RowId
+    /// at runtime: a relocating update is logged as a Delete plus an Insert
+    /// (see `Catalog::update_logged`). So the redo has to keep the RowId too.
+    /// [`Self::update`] cannot be used for it. When the new bytes do not fit
+    /// the page's contiguous free space, `update` moves the row with delete +
+    /// insert into a slot it picks itself, and a later Insert record in the
+    /// same log may name that slot. That is how replay used to drop a
+    /// committed row (ENG-9339).
+    ///
+    /// The page replay rebuilds can keep its free space in a different place
+    /// than the page the record was logged against, because compaction is
+    /// never logged. Compacting first reclaims every byte the live page could
+    /// have used. If the row still does not fit, this returns
+    /// [`RedoOutcome::NoRoom`] and changes nothing but the layout: it never
+    /// moves the row.
+    ///
+    /// Returns [`RedoOutcome::Deleted`], changing nothing, when the slot
+    /// exists but is deleted. Both are expected on a page that reached disk
+    /// carrying changes logged after this record, and the caller decides from
+    /// the rest of the log whether that is what happened. A slot that was
+    /// never written, a missing page or an overflow page is an error.
+    pub(crate) fn redo_update(&mut self, rid: RowId, row_data: &[u8]) -> io::Result<RedoOutcome> {
+        Self::check_row_size(row_data)?;
+        if rid.page_id >= self.disk.num_pages() {
+            return Err(replay_mismatch(rid, "the page does not exist"));
+        }
+        self.ensure_hot(rid.page_id)?;
+        self.remember_page_before_statement_write(rid.page_id)?;
+        let hot = self.hot_page.as_mut().expect("ensure_hot guarantees Some");
+        if hot.page.is_overflow() {
+            return Err(replay_mismatch(rid, "the target is an overflow page"));
+        }
+        if rid.slot_index >= hot.page.slot_count() {
+            return Err(replay_mismatch(rid, "the updated slot was never written"));
+        }
+        let Some(old_len) = hot.page.get(rid.slot_index).map(<[u8]>::len) else {
+            return Ok(RedoOutcome::Deleted);
+        };
+        if hot.page.update_fit(rid.slot_index, row_data.len()) == UpdateFit::Relocates
+            && hot.page.dead_space() > 0
+            && hot.page.compact()
+        {
+            hot.dirty = true;
+        }
+        if !hot.page.update(rid.slot_index, row_data) {
+            return Ok(RedoOutcome::NoRoom);
+        }
+        hot.dirty = true;
+        // Same accounting as `update`: compaction moves bytes, it does not
+        // change the page's reclaimable total, and the update moves it by the
+        // difference between the two lengths.
+        self.adjust_free_bytes(rid.page_id, old_len as i32 - row_data.len() as i32);
+        Ok(RedoOutcome::Applied)
+    }
+
+    /// Redo one logged `Delete` record at its exact RowId. WAL replay only.
+    ///
+    /// A slot that is already deleted is a no-op: that is the state a page is
+    /// in when it reached disk after the delete. A slot that was never
+    /// written, a missing page or an overflow page is an error, where replay
+    /// used to ignore every failure of the delete it was redoing.
+    pub(crate) fn redo_delete(&mut self, rid: RowId) -> io::Result<()> {
+        if rid.page_id >= self.disk.num_pages() {
+            return Err(replay_mismatch(rid, "the page does not exist"));
+        }
+        self.ensure_hot(rid.page_id)?;
+        let hot = self.hot_page.as_ref().expect("ensure_hot guarantees Some");
+        if hot.page.is_overflow() {
+            return Err(replay_mismatch(rid, "the target is an overflow page"));
+        }
+        if rid.slot_index >= hot.page.slot_count() {
+            return Err(replay_mismatch(rid, "the deleted slot was never written"));
+        }
+        if hot.page.get(rid.slot_index).is_none() {
+            return Ok(());
+        }
+        self.delete(rid)
     }
 
     /// Borrow a row's raw bytes for a single read without copying them into a
@@ -3192,6 +3358,40 @@ impl HeapFile {
         (0..self.disk.num_pages()).all(|page_id| self.page_lsn(page_id) >= barrier_lsn)
     }
 
+    /// Raise the LSN of pages a statement has just written to at least `lsn`.
+    /// Equivalent to [`Self::set_page_lsn`] on each page, but a page still in
+    /// memory is stamped where it sits: the bulk paths that call this touch
+    /// many pages, and `set_page_lsn` would swap each one through the hot
+    /// slot.
+    ///
+    /// Every writer has to stamp. A page that reaches disk holding a change
+    /// newer than its LSN makes replay redo older records onto newer rows,
+    /// and that intermediate state may not fit the page (ENG-9339).
+    pub(crate) fn stamp_written_pages(&mut self, pages: &[u32], lsn: u64) -> io::Result<()> {
+        if lsn == 0 {
+            return Ok(());
+        }
+        for &page_id in pages {
+            if let Some(hot) = self.hot_page.as_mut() {
+                if hot.page_id == page_id {
+                    if hot.page.lsn() < lsn {
+                        hot.page.set_lsn(lsn);
+                        hot.dirty = true;
+                    }
+                    continue;
+                }
+            }
+            if let Some(page) = self.dirty_buffer.get_mut(&page_id) {
+                if page.lsn() < lsn {
+                    page.set_lsn(lsn);
+                }
+                continue;
+            }
+            self.set_page_lsn(page_id, lsn)?;
+        }
+        Ok(())
+    }
+
     /// Set the LSN on a specific page. Loads the page into the hot
     /// slot if needed, stamps the LSN, and marks it dirty.
     pub fn set_page_lsn(&mut self, page_id: u32, lsn: u64) -> io::Result<()> {
@@ -4576,6 +4776,227 @@ mod tests {
             "and it must be off the free list entirely"
         );
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Fill data page 1 with ~200-byte rows and return the RowIds that landed
+    /// there. The row that spilled onto page 2 stays where it is.
+    fn fill_page_one(heap: &mut HeapFile, log: &mut Vec<(RowId, Option<Vec<u8>>)>) -> Vec<RowId> {
+        let schema = user_schema();
+        let mut on_page_one = Vec::new();
+        loop {
+            let i = on_page_one.len() as i64;
+            let row = encode_row(&schema, &[Value::Str("x".repeat(180)), Value::Int(i)]);
+            let rid = heap.insert(&row).unwrap();
+            log.push((rid, Some(row)));
+            if rid.page_id != 1 {
+                return on_page_one;
+            }
+            on_page_one.push(rid);
+        }
+    }
+
+    /// ENG-9339, at its source. `insert` used to compact any candidate page
+    /// with dead space, even when the row did not fit it afterwards and went
+    /// somewhere else. Nothing in the log records that compaction, so the page
+    /// replay rebuilds and the live page then disagreed about where the free
+    /// space was. A page that cannot take the row must be left exactly as it
+    /// was.
+    #[test]
+    fn insert_does_not_compact_a_page_the_row_cannot_use() {
+        let (mut heap, path) = temp_heap("no_useless_compaction");
+        let mut log = Vec::new();
+        let on_page_one = fill_page_one(&mut heap, &mut log);
+        for rid in on_page_one.iter().take(2) {
+            heap.delete(*rid).unwrap();
+        }
+        let big = encode_row(
+            &user_schema(),
+            &[Value::Str("b".repeat(1500)), Value::Int(-1)],
+        );
+        let needed = big.len() + SLOT_ENTRY_SIZE;
+        heap.ensure_hot(1).unwrap();
+        let page_before = {
+            let hot = heap.hot_page.as_ref().expect("ensure_hot guarantees Some");
+            assert!(
+                hot.page.dead_space() > 0,
+                "precondition: page 1 has dead space"
+            );
+            assert!(
+                hot.page.free_space() + hot.page.dead_space() < needed,
+                "precondition: the row cannot fit page 1 even compacted"
+            );
+            hot.page.as_bytes().to_vec()
+        };
+        // The summary can overstate a page (replay never updates it, for
+        // one), which is exactly when `insert` probes a page it cannot use.
+        // Page 2 leaves the list so page 1 is the only candidate.
+        heap.note_free_bytes(1, PAGE_SIZE - 64);
+        heap.note_free_bytes(2, 0);
+        heap.take_candidate_probes();
+
+        let placed = heap.insert(&big).unwrap();
+        assert_eq!(
+            heap.take_candidate_probes(),
+            1,
+            "precondition: insert probed page 1"
+        );
+        assert_eq!(placed.page_id, 3, "the row goes to a new page");
+        heap.ensure_hot(1).unwrap();
+        let hot = heap.hot_page.as_ref().expect("ensure_hot guarantees Some");
+        assert_eq!(
+            hot.page.as_bytes().to_vec(),
+            page_before,
+            "a page the row did not land on must not be compacted"
+        );
+        drop(heap);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// ENG-9339, at replay. A data directory written before the fix can hold
+    /// a log whose page was compacted live without a record, followed by an
+    /// in-place growing Update that fit only because of that compaction, and
+    /// an Insert into the next slot. Replay starts from the uncompacted page.
+    /// The old redo (`update`) relocated the row into the next slot, the
+    /// Insert then found its slot taken and was skipped as "already present",
+    /// and the committed row was gone. `redo_update` keeps the RowId.
+    #[test]
+    fn redo_update_keeps_the_row_id_when_live_compacted_the_page_without_a_record() {
+        enum Logged {
+            Insert(RowId, Vec<u8>),
+            Delete(RowId),
+            Update(RowId, Vec<u8>),
+        }
+        let (mut live, live_path) = temp_heap("redo_update_live");
+        let (mut replay, replay_path) = temp_heap("redo_update_replay");
+        let schema = user_schema();
+        let mut inserted = Vec::new();
+        let on_page_one = fill_page_one(&mut live, &mut inserted);
+        let mut log: Vec<Logged> = inserted
+            .into_iter()
+            .map(|(rid, row)| Logged::Insert(rid, row.expect("inserted rows carry bytes")))
+            .collect();
+        for rid in on_page_one.iter().take(3) {
+            live.delete(*rid).unwrap();
+            log.push(Logged::Delete(*rid));
+        }
+        // What the pre-fix `insert` did on a probe that then put its row
+        // elsewhere: compact page 1 and log nothing.
+        live.ensure_hot(1).unwrap();
+        {
+            let hot = live.hot_page.as_mut().expect("ensure_hot guarantees Some");
+            assert!(hot.page.compact());
+            hot.dirty = true;
+        }
+        let target = on_page_one[5];
+        let grown = encode_row(&schema, &[Value::Str("g".repeat(400)), Value::Int(5)]);
+        assert_eq!(
+            live.update_fit(target, grown.len()).unwrap(),
+            UpdateFit::InPlace,
+            "precondition: in place live, thanks to the compaction"
+        );
+        assert_eq!(live.update(target, &grown).unwrap(), target);
+        log.push(Logged::Update(target, grown.clone()));
+        let next_row = encode_row(&schema, &[Value::Str("n".repeat(10)), Value::Int(77)]);
+        let next = live.insert(&next_row).unwrap();
+        assert_eq!(
+            next.page_id, 1,
+            "precondition: the next row lands on page 1"
+        );
+        log.push(Logged::Insert(next, next_row.clone()));
+
+        for record in &log {
+            match record {
+                Logged::Insert(rid, row) => replay.insert_at(*rid, row).unwrap(),
+                Logged::Delete(rid) => replay.redo_delete(*rid).unwrap(),
+                Logged::Update(rid, row) => {
+                    assert_eq!(
+                        replay.update_fit(*rid, row.len()).unwrap(),
+                        UpdateFit::Relocates,
+                        "precondition: the replayed page was never compacted"
+                    );
+                    assert_eq!(replay.redo_update(*rid, row).unwrap(), RedoOutcome::Applied);
+                }
+            }
+        }
+        for record in &log {
+            if let Logged::Insert(rid, _) | Logged::Update(rid, _) = record {
+                assert_eq!(
+                    replay.get(*rid).unwrap(),
+                    live.get(*rid).unwrap(),
+                    "replayed row differs at {rid:?}"
+                );
+            }
+        }
+        assert_eq!(replay.get(target).unwrap(), Some(grown));
+        assert_eq!(replay.get(next).unwrap(), Some(next_row));
+        drop(live);
+        drop(replay);
+        std::fs::remove_file(&live_path).ok();
+        std::fs::remove_file(&replay_path).ok();
+    }
+
+    /// Replay never reports a row as placed, updated or deleted when the
+    /// page does not match the record. Each of these used to succeed quietly.
+    #[test]
+    fn replay_primitives_fail_closed_on_a_page_that_does_not_match_the_log() {
+        let (mut heap, path) = temp_heap("replay_fail_closed");
+        let schema = user_schema();
+        let row = |i: i64| encode_row(&schema, &[Value::Str("r".repeat(20)), Value::Int(i)]);
+        let kept = heap.insert(&row(1)).unwrap();
+        let gone = heap.insert(&row(2)).unwrap();
+        heap.delete(gone).unwrap();
+        // Fill most of the page so a large version of `kept` cannot fit.
+        let filler = encode_row(&schema, &[Value::Str("f".repeat(100)), Value::Int(0)]);
+        for _ in 0..20 {
+            let rid = heap.insert(&filler).unwrap();
+            assert_eq!(rid.page_id, kept.page_id, "precondition: one page");
+        }
+        let never = RowId {
+            page_id: kept.page_id,
+            slot_index: 40,
+        };
+        let message = |error: io::Error| error.to_string();
+
+        // insert_at: same bytes is an idempotent redo, anything else refuses.
+        heap.insert_at(kept, &row(1)).unwrap();
+        let taken = message(heap.insert_at(kept, &row(9)).unwrap_err());
+        assert!(taken.contains("already holds a different row"), "{taken}");
+        let deleted = message(heap.insert_at(gone, &row(2)).unwrap_err());
+        assert!(deleted.contains("already deleted"), "{deleted}");
+        assert_eq!(heap.get(kept).unwrap(), Some(row(1)), "nothing changed");
+        assert_eq!(heap.get(gone).unwrap(), None, "nothing changed");
+
+        // redo_update: a deleted row is reported, never resurrected; a row
+        // that does not fit is reported, never moved; a slot that was never
+        // written refuses.
+        assert_eq!(
+            heap.redo_update(gone, &row(2)).unwrap(),
+            RedoOutcome::Deleted
+        );
+        let huge = encode_row(&schema, &[Value::Str("h".repeat(3000)), Value::Int(1)]);
+        let before = heap.get(kept).unwrap();
+        assert_eq!(heap.redo_update(kept, &huge).unwrap(), RedoOutcome::NoRoom);
+        assert_eq!(heap.get(kept).unwrap(), before, "the row stays where it is");
+        assert_eq!(heap.get(gone).unwrap(), None);
+        let unwritten = message(heap.redo_update(never, &row(3)).unwrap_err());
+        assert!(unwritten.contains("never written"), "{unwritten}");
+        let no_page = RowId {
+            page_id: 500,
+            slot_index: 0,
+        };
+        let missing = message(heap.redo_update(no_page, &row(3)).unwrap_err());
+        assert!(missing.contains("does not exist"), "{missing}");
+
+        // redo_delete: an already-deleted slot is a no-op, a slot that was
+        // never written refuses.
+        heap.redo_delete(gone).unwrap();
+        let unwritten = message(heap.redo_delete(never).unwrap_err());
+        assert!(unwritten.contains("never written"), "{unwritten}");
+        heap.redo_delete(kept).unwrap();
+        assert_eq!(heap.get(kept).unwrap(), None);
+
+        drop(heap);
         std::fs::remove_file(&path).ok();
     }
 
