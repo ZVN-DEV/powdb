@@ -23,8 +23,8 @@
 //! the queue when `TxGate` is immediately free and pay zero batching delay.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,10 @@ use super::wire::{
 const MAX_WRITE_BATCH: usize = 64;
 
 /// Maximum number of point-DML statements executed inline on the async worker
-/// before falling back to the blocking pool.
-const MAX_INLINE_WRITE_BATCH: usize = 32;
+/// before falling back to the blocking pool. Matched to [`MAX_WRITE_BATCH`] so
+/// bursty waves after transient disk stalls do not spill onto `spawn_blocking`
+/// while holding `TxGate`.
+const MAX_INLINE_WRITE_BATCH: usize = MAX_WRITE_BATCH;
 
 const STATE_QUEUED: u8 = 0;
 const STATE_CLAIMED: u8 = 1;
@@ -275,6 +277,53 @@ struct BatcherState {
     worker_running: bool,
 }
 
+/// True when the current Tokio runtime has at least two worker threads so the
+/// write-batch worker can execute `fdatasync` directly on its own thread
+/// without starving other connections (which continue running on the remaining
+/// workers via work stealing) and without paying OS scheduler wakeup delays on
+/// a separate `powdb-wal-sync` thread.
+#[inline]
+fn can_block_worker_for_sync() -> bool {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    Handle::try_current().is_ok_and(|handle| {
+        handle.runtime_flavor() == RuntimeFlavor::MultiThread && handle.metrics().num_workers() >= 2
+    })
+}
+
+/// RAII guard marking a WAL `fdatasync` as in flight on this worker so no
+/// concurrent write wave can issue `write(2)` against `wal.log` while the
+/// kernel inode lock is held by `fdatasync(2)`. Clearing on drop guarantees
+/// `sync_in_flight` cannot stay wedged even if an unwind occurs.
+struct SyncInFlightGuard<'a> {
+    sync_in_flight: &'a AtomicBool,
+    sync_slot_free: &'a Notify,
+}
+
+impl<'a> SyncInFlightGuard<'a> {
+    #[inline]
+    fn enter(batcher: &'a WriteBatcher) -> Self {
+        batcher.sync_in_flight.store(true, Ordering::Release);
+        Self {
+            sync_in_flight: &batcher.sync_in_flight,
+            sync_slot_free: &batcher.sync_slot_free,
+        }
+    }
+}
+
+impl Drop for SyncInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.sync_in_flight.store(false, Ordering::Release);
+        self.sync_slot_free.notify_one();
+    }
+}
+
+struct LifoFlusherSlot {
+    notify: Arc<Notify>,
+    parked: Arc<AtomicBool>,
+}
+
+const LIFO_FLUSHER_COUNT: usize = 4;
+
 /// Shared per-`TxGate` coalescer for contended autocommit DML writes.
 pub(super) struct WriteBatcher {
     state: Mutex<BatcherState>,
@@ -285,10 +334,21 @@ pub(super) struct WriteBatcher {
     sync_slot_free: Arc<Notify>,
     gate_busy: AtomicBool,
     reader_wave_ready: Notify,
+    /// Small pool of inert parked tasks used to evict any real connection task
+    /// out of the current Tokio worker's unstealable LIFO slot into its
+    /// stealable local queue immediately before blocking in `fdatasync(2)`.
+    lifo_flushers: OnceLock<[LifoFlusherSlot; LIFO_FLUSHER_COUNT]>,
+    lifo_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    lifo_cursor: AtomicUsize,
 }
 
 impl Drop for WriteBatcher {
     fn drop(&mut self) {
+        if let Ok(mut handles) = self.lifo_handles.lock() {
+            for handle in handles.drain(..) {
+                handle.abort();
+            }
+        }
         if let Ok(mut slot) = self.sync_settler.lock() {
             if let Some(mut settler) = slot.take() {
                 drop(settler.tx.take());
@@ -314,7 +374,55 @@ impl WriteBatcher {
             sync_slot_free: Arc::new(Notify::new()),
             gate_busy: AtomicBool::new(false),
             reader_wave_ready: Notify::new(),
+            lifo_flushers: OnceLock::new(),
+            lifo_handles: Mutex::new(Vec::new()),
+            lifo_cursor: AtomicUsize::new(0),
         }
+    }
+
+    /// Evict whichever task currently occupies this Tokio worker's unstealable
+    /// LIFO slot into the worker's stealable local FIFO queue by waking a
+    /// guaranteed-parked inert flusher task on the current worker.
+    pub(super) fn flush_worker_lifo_slot(&self) {
+        let slots = self.lifo_flushers.get_or_init(|| {
+            let mut handles = self.lifo_handles.lock().unwrap_or_else(|e| e.into_inner());
+            std::array::from_fn(|_| {
+                let notify = Arc::new(Notify::new());
+                let parked = Arc::new(AtomicBool::new(false));
+                let n = Arc::clone(&notify);
+                let p = Arc::clone(&parked);
+                let h = tokio::spawn(async move {
+                    use std::future::Future;
+                    use std::task::Poll;
+                    loop {
+                        let fut = n.notified();
+                        tokio::pin!(fut);
+                        std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                            Poll::Ready(()) => {
+                                p.store(false, Ordering::Relaxed);
+                                Poll::Ready(())
+                            }
+                            Poll::Pending => {
+                                p.store(true, Ordering::Release);
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                });
+                handles.push(h);
+                LifoFlusherSlot { notify, parked }
+            })
+        });
+        let start = self.lifo_cursor.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..LIFO_FLUSHER_COUNT {
+            let slot = &slots[(start + offset) % LIFO_FLUSHER_COUNT];
+            if slot.parked.swap(false, Ordering::AcqRel) {
+                slot.notify.notify_one();
+                return;
+            }
+        }
+        slots[start % LIFO_FLUSHER_COUNT].notify.notify_one();
     }
 
     #[inline]
@@ -466,6 +574,25 @@ impl WriteBatcher {
             None => {
                 drop(permit);
                 (res, false, None)
+            }
+            Some(ticket) if can_block_worker_for_sync() => {
+                // Mark `sync_in_flight` BEFORE dropping `permit` so any
+                // arriving writer waits for `fdatasync` instead of colliding on
+                // the WAL inode lock. Evict any task woken by `drop(permit)`
+                // out of this worker's LIFO slot so sibling workers can steal
+                // it immediately while we run `fdatasync(2)` directly here.
+                let _sync_guard = SyncInFlightGuard::enter(self);
+                drop(permit);
+                self.flush_worker_lifo_slot();
+                let sync_failed = ticket.wait().is_err();
+                drop(_sync_guard);
+                let settled = if sync_failed && res.is_ok() {
+                    Err(QueryError::CommitOutcomeUnknown)
+                } else {
+                    res
+                };
+                let exceeded_timeout = Instant::now() >= query_deadline;
+                (settled, exceeded_timeout, None)
             }
             Some(ticket) => {
                 let (reply_tx, mut reply_rx) = oneshot::channel();
@@ -895,36 +1022,39 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
         }
 
         let gate_guard = GateBusyGuard::enter(&batcher);
-        let permit = {
-            let acquire_fut = tx_gate.clone().acquire_many_owned(tx_gate.permit_count());
-            tokio::pin!(acquire_fut);
-            loop {
-                let notified = batcher.abandon_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
+        let permit = match tx_gate.try_acquire_many_owned(tx_gate.permit_count()) {
+            Ok(p) => p,
+            Err(_) => {
+                let acquire_fut = tx_gate.clone().acquire_many_owned(tx_gate.permit_count());
+                tokio::pin!(acquire_fut);
+                loop {
+                    let notified = batcher.abandon_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
 
-                {
-                    let mut guard = batcher.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .queue
-                        .retain(|j| j.state.load(Ordering::Acquire) != STATE_ABANDONED);
-                    if guard.queue.is_empty() {
-                        guard.worker_running = false;
-                        batcher.active.store(false, Ordering::Release);
-                        return;
-                    }
-                }
-
-                tokio::select! {
-                    biased;
-                    res = &mut acquire_fut => match res {
-                        Ok(p) => break p,
-                        Err(_) => {
-                            batcher.fail_all_queued();
+                    {
+                        let mut guard = batcher.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .queue
+                            .retain(|j| j.state.load(Ordering::Acquire) != STATE_ABANDONED);
+                        if guard.queue.is_empty() {
+                            guard.worker_running = false;
+                            batcher.active.store(false, Ordering::Release);
                             return;
                         }
-                    },
-                    _ = &mut notified => continue,
+                    }
+
+                    tokio::select! {
+                        biased;
+                        res = &mut acquire_fut => match res {
+                            Ok(p) => break p,
+                            Err(_) => {
+                                batcher.fail_all_queued();
+                                return;
+                            }
+                        },
+                        _ = &mut notified => continue,
+                    }
                 }
             }
         };
@@ -996,9 +1126,46 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
                         out
                     });
                     drop(eng);
-                    batcher.submit_sync_batch(outcomes, ticket);
-                    drop(permit);
-                    drop(gate_guard);
+                    match ticket {
+                        None => {
+                            drop(permit);
+                            drop(gate_guard);
+                            for (reply_tx, res) in outcomes {
+                                let _ = reply_tx.send(BatchWriteOutcome::Settled(res));
+                            }
+                        }
+                        Some(ticket) if can_block_worker_for_sync() => {
+                            // Release `TxGate` and wake waiting readers BEFORE
+                            // `fdatasync(2)` so readers run in parallel on the
+                            // remaining Tokio workers. Evict the last woken
+                            // reader out of this worker's LIFO slot before
+                            // blocking so no reader stalls behind the sync.
+                            let _sync_guard = SyncInFlightGuard::enter(&batcher);
+                            drop(permit);
+                            drop(gate_guard);
+                            batcher.flush_worker_lifo_slot();
+
+                            let sync_failed = ticket.wait().is_err();
+                            for (reply_tx, res) in outcomes {
+                                let final_res = if sync_failed && res.is_ok() {
+                                    Err(QueryError::CommitOutcomeUnknown)
+                                } else {
+                                    res
+                                };
+                                let _ = reply_tx.send(BatchWriteOutcome::Settled(final_res));
+                            }
+                            // Evict the last woken writer out of this worker's
+                            // LIFO slot so sibling workers can flush its TCP
+                            // ack immediately if this loop enters another wave.
+                            batcher.flush_worker_lifo_slot();
+                            drop(_sync_guard);
+                        }
+                        Some(ticket) => {
+                            batcher.submit_sync_batch(outcomes, Some(ticket));
+                            drop(permit);
+                            drop(gate_guard);
+                        }
+                    }
                     continue;
                 }
                 Ok(eng) => drop(eng),

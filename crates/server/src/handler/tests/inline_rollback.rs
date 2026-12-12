@@ -160,3 +160,75 @@ fn offload_hook_keeps_other_tasks_running_on_a_single_worker() {
         "a task queued on the blocked worker never ran during the section"
     );
 }
+
+/// Before blocking a multi-threaded Tokio worker inside `fdatasync(2)`,
+/// `WriteBatcher::flush_worker_lifo_slot` must evict any task sitting in that
+/// worker's unstealable LIFO slot into the stealable local queue so a sibling
+/// worker picks it up immediately even during a 200ms disk stall.
+#[test]
+fn flush_worker_lifo_slot_evicts_woken_task_for_sibling_worker() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let batcher = Arc::new(super::write_batcher::WriteBatcher::new());
+        // Lazily spawn the flusher pool and let all flusher tasks park.
+        batcher.flush_worker_lifo_slot();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let victim_wake = Arc::new(Notify::new());
+        let victim_parked = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Instant>();
+
+        let vw = Arc::clone(&victim_wake);
+        let vp = Arc::clone(&victim_parked);
+        let victim_handle = tokio::spawn(async move {
+            use std::future::Future;
+            use std::task::Poll;
+            let fut = vw.notified();
+            tokio::pin!(fut);
+            std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(()),
+                Poll::Pending => {
+                    vp.store(true, Ordering::Release);
+                    Poll::Pending
+                }
+            })
+            .await;
+            let _ = done_tx.send(Instant::now());
+        });
+
+        while !victim_parked.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+
+        let b = Arc::clone(&batcher);
+        let vw2 = Arc::clone(&victim_wake);
+        let blocker_start = tokio::spawn(async move {
+            let t0 = Instant::now();
+            // Waking `victim` from this worker places it into this worker's
+            // unstealable LIFO slot.
+            vw2.notify_one();
+            // Evicting the LIFO slot moves `victim` into the stealable local
+            // queue so the sibling worker can run it while we sleep 200ms.
+            b.flush_worker_lifo_slot();
+            std::thread::sleep(Duration::from_millis(200));
+            t0
+        })
+        .await
+        .unwrap();
+
+        let victim_ran_at = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let lag = victim_ran_at.saturating_duration_since(blocker_start);
+        assert!(
+            lag < Duration::from_millis(100),
+            "victim task waited {lag:?} behind a 200ms blocking sync (LIFO slot was not evicted)"
+        );
+        victim_handle.await.unwrap();
+    });
+}
