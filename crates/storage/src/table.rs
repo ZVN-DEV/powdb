@@ -140,6 +140,24 @@ pub(crate) struct IndexedCol {
     pub btree: BTree,
 }
 
+impl IndexedCol {
+    /// Composite keys include a type byte. Match the heap decoder even when
+    /// the caller supplied epoch micros as an integer (including old defaults).
+    /// Keep the common case borrowed, especially for strings and byte slices.
+    pub(crate) fn composite_value<'a>(
+        &self,
+        schema: &Schema,
+        value: &'a Value,
+    ) -> std::borrow::Cow<'a, Value> {
+        if let Value::Int(micros) = value {
+            if !self.is_int && schema.columns[self.col_idx].type_id == TypeId::DateTime {
+                return std::borrow::Cow::Owned(Value::DateTime(*micros));
+            }
+        }
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 pub(crate) struct ExpressionIndexedPath {
     pub meta: ExpressionIndexMeta,
     pub root_col_idx: usize,
@@ -548,7 +566,37 @@ impl Table {
             }
         }
 
+        if read_only {
+            table.migrate_datetime_indexes(false)?;
+        }
         Ok(table)
+    }
+
+    /// ENG-9337: stale integer keys can point at reused slots. Rebuild from
+    /// live data only once the heap and catalog are known to agree.
+    pub(crate) fn migrate_datetime_indexes(&mut self, persist: bool) -> io::Result<()> {
+        for entry in &mut self.indexed_cols {
+            if entry.unique
+                || self.schema.columns[entry.col_idx].type_id != TypeId::DateTime
+                || !entry.btree.has_legacy_datetime_keys()
+            {
+                continue;
+            }
+            let mut fresh = BTree::create_non_unique(entry.btree.file_path())?;
+            for row in self.heap.scan() {
+                let (rid, bytes) = row?;
+                // Fixed-width timestamps never require overflow assembly.
+                let value = decode_column(&self.schema, &self.row_layout, &bytes, entry.col_idx)?;
+                if !value.is_empty() {
+                    fresh.insert_non_unique(value, rid);
+                }
+            }
+            if persist {
+                fresh.save()?;
+            }
+            entry.btree = fresh;
+        }
+        Ok(())
     }
 
     /// Mission 3: catalog uses this to snapshot the list of columns that
@@ -1342,10 +1390,11 @@ impl Table {
     /// the write-side hot paths iterate `indexed_cols` directly.
     #[inline]
     pub fn index(&self, col_name: &str) -> Option<&BTree> {
-        self.indexed_cols
-            .iter()
-            .find(|c| c.col_name == col_name)
-            .map(|c| &c.btree)
+        self.indexed_column(col_name).map(|c| &c.btree)
+    }
+
+    pub(crate) fn indexed_column(&self, name: &str) -> Option<&IndexedCol> {
+        self.indexed_cols.iter().find(|col| col.col_name == name)
     }
 
     /// Mutable counterpart to [`Self::index`].
@@ -1625,7 +1674,8 @@ impl Table {
             for (row, &rid) in rows.iter().zip(rids) {
                 let val = &row[entry.col_idx];
                 if !val.is_empty() {
-                    batch.push((BTree::make_composite_key(val, rid), rid));
+                    let key = entry.composite_value(&self.schema, val);
+                    batch.push((BTree::make_composite_key(&key, rid), rid));
                 }
             }
             entry.btree.insert_many_sorted(batch);
@@ -1653,7 +1703,8 @@ impl Table {
                 }
                 entry.btree.insert(val.clone(), rid);
             } else {
-                entry.btree.insert_non_unique_ref(val, rid);
+                let key = entry.composite_value(&self.schema, val);
+                entry.btree.insert_non_unique_ref(&key, rid);
             }
         }
     }
@@ -2702,8 +2753,9 @@ impl Table {
                     }
                     entry.btree.insert(val.clone(), new_rid);
                 } else {
-                    entry.btree.delete_non_unique(val, rid);
-                    entry.btree.insert_non_unique_ref(val, new_rid);
+                    let key = entry.composite_value(&self.schema, val);
+                    entry.btree.delete_non_unique(&key, rid);
+                    entry.btree.insert_non_unique_ref(&key, new_rid);
                 }
             }
         }
@@ -2754,8 +2806,9 @@ impl Table {
                     }
                 } else {
                     // Non-unique: delete old composite, insert new composite.
+                    let new_val = entry.composite_value(&self.schema, new_val);
                     if let Some(old_val) = old_val_opt {
-                        if old_val == new_val && new_rid == rid {
+                        if old_val == new_val.as_ref() && new_rid == rid {
                             continue;
                         }
                         if !old_val.is_empty() {
@@ -2763,7 +2816,7 @@ impl Table {
                         }
                     }
                     if !new_val.is_empty() {
-                        entry.btree.insert_non_unique_ref(new_val, new_rid);
+                        entry.btree.insert_non_unique_ref(&new_val, new_rid);
                     }
                 }
             }
@@ -3066,7 +3119,11 @@ impl Table {
             }
         } else {
             // Non-unique: return the first match (for backwards compat).
-            entry.btree.lookup_prefix(key).first().copied()
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
+                .first()
+                .copied()
         };
         let Some(rid) = rid else {
             return Ok(None);
@@ -3097,7 +3154,9 @@ impl Table {
                 None => Vec::new(),
             }
         } else {
-            entry.btree.lookup_prefix(key)
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
         }
     }
 
@@ -3144,7 +3203,9 @@ impl Table {
                 None => Vec::new(),
             }
         } else {
-            entry.btree.lookup_prefix(key)
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
         }
     }
 
@@ -3159,9 +3220,10 @@ impl Table {
             return false;
         }
         let stats = entry.btree.stats();
-        let est = entry
-            .btree
-            .estimate_prefix(key, crate::btree::DEFAULT_ESTIMATE_WALK_CAP);
+        let est = entry.btree.estimate_prefix(
+            &entry.composite_value(&self.schema, key),
+            crate::btree::DEFAULT_ESTIMATE_WALK_CAP,
+        );
         est.estimated_rows > stats.total_entries / 2
     }
 

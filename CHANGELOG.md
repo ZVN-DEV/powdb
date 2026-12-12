@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Non-unique timestamp indexes no longer retain old keys after updates and
+  deletes (ENG-9337). Affected indexes rebuild from live rows on open.
+  Integer microsecond predicates and single-key ordered pages can now use
+  a datetime index.
+- The server refuses non-UTF-8 configuration instead of silently dropping
+  settings such as a password, TLS certificate or read-only flag.
+
 - A table page that came back from disk as all zeros made its rows vanish
   without an error (ENG-9355). The open sweep read a page with no page type as
   one that was allocated but never written and rewrote it as an empty page,
@@ -139,6 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reduced WAL and bulk-write overhead at default durability (`WalSyncMode::Full`) without changing the on-disk, WAL, or wire formats:
   - Explicit transactions now flush and `fdatasync` once at `commit` rather than syncing `BEGIN` and each mid-transaction statement, while tracking pending WAL size incrementally instead of calling `fstat` per commit.
   - WAL record appends buffer through a 64 KiB `BufWriter`, stream CRC32 directly from record fields, and reuse encoding scratch buffers instead of allocating per row.
+  - Large logged inserts grow the heap in runs of up to 32 checksummed pages
+    per write. The engine trims unused pages at statement end and retries
+    with one page when there isn't space for the full reservation. WAL records
+    and the durability boundary are unchanged.
   - Bulk multi-row inserts, filter updates, and filter deletes batch non-unique secondary index maintenance (`delete_many_sorted` and `insert_many_sorted`), skip duplicate uniqueness preflights, reuse column-resolution and value buffers, skip unmatched heap pages during bulk scans, and avoid full row re-encoding on single-column variable-length updates.
   - Single-row literal `insert` statements now resolve directly through the plan cache on repeated shapes.
 - Improved concurrent TCP server throughput and mixed read/write latency:

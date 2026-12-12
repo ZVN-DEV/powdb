@@ -115,7 +115,7 @@ impl Access {
         // `id` is declared `required unique`, so every base-table state carries
         // a unique index on it; the view copy carries none.
         match self {
-            Access::Btree => matches!(column, "id" | "n" | "s"),
+            Access::Btree => matches!(column, "id" | "n" | "s" | "ts"),
             Access::Unique => matches!(column, "id" | "u"),
             Access::NoIndex | Access::ExprIndex => column == "id",
             Access::MatView => false,
@@ -391,14 +391,6 @@ enum Driver {
     Range(&'static str),
     /// `.doc->k = <literal>`: an expression index turns it into ExprIndexScan.
     JsonEq,
-    /// A predicate that must never reach an index however the catalog is
-    /// arranged. Today's only member: an integer literal against a `datetime`
-    /// column. Index keys carry a type tag, so an int literal cannot probe a
-    /// datetime index and the lowering pass deliberately rewrites the scan
-    /// (`lower_unindexed_scans`, and see the datetime section of docs/POWQL.md).
-    /// Asserting it here means a change to that rule surfaces as a test
-    /// failure rather than as a silent access-path shift.
-    AlwaysScan,
     /// Shapes with no single index-eligible driver (compound predicates,
     /// aggregates over the whole table, joins). Only the relation is asserted.
     Unconstrained,
@@ -451,17 +443,17 @@ const READ_CASES: &[Case] = &[
     },
     Case {
         powql: "{t} filter .ts = 3 { .id, .ts }",
-        driver: Driver::AlwaysScan,
+        driver: Driver::Eq("ts"),
         ordered: false,
     },
     Case {
         powql: "{t} filter .ts > 3 { .id, .ts }",
-        driver: Driver::AlwaysScan,
+        driver: Driver::Range("ts"),
         ordered: false,
     },
     Case {
         powql: "{t} filter .ts <= 7 { .id, .ts }",
-        driver: Driver::AlwaysScan,
+        driver: Driver::Range("ts"),
         ordered: false,
     },
     Case {
@@ -708,9 +700,7 @@ fn expected_leaf(access: Access, driver: Driver) -> Option<String> {
             Some(format!("RangeScan table={table} column={column}"))
         }
         Driver::JsonEq if access.indexes_doc_k() => Some(format!("ExprIndexScan table={table}")),
-        Driver::Eq(_) | Driver::Range(_) | Driver::JsonEq | Driver::AlwaysScan => {
-            Some(format!("SeqScan table={table}"))
-        }
+        Driver::Eq(_) | Driver::Range(_) | Driver::JsonEq => Some(format!("SeqScan table={table}")),
         Driver::Unconstrained => None,
     }
 }

@@ -4,9 +4,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Getting Started - PowDB</title>
-  <meta name="description" content="Install PowDB, create a table, insert data, query it, and run in server mode. Takes about 10 minutes.">
+  <meta name="description" content="Run a PowQL query on five sample requests, explore the interactive shell, and optionally connect to a server.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script defer src="little-friend.js"></script>
+  <script defer src="navigation.js"></script>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css">
 </head>
@@ -16,8 +17,8 @@
 <nav class="nav">
   <div class="nav-inner">
     <a href="index.html" class="nav-brand">Pow<span>DB</span></a>
-    <button class="nav-toggle" onclick="document.querySelector('.nav-links').classList.toggle('open')" aria-label="Toggle menu">&#9776;</button>
-    <div class="nav-links">
+    <button class="nav-toggle" aria-controls="navigation" aria-expanded="false" hidden>Menu</button>
+    <div class="nav-links" id="navigation">
       <a href="getting-started.html" class="active">Getting Started</a>
       <a href="powql.html">PowQL Reference</a>
       <a href="index.html#benchmarks">Benchmarks</a>
@@ -35,26 +36,54 @@
 <div class="container">
   <div class="content">
     <h1>Getting Started</h1>
-    <p class="lead">Install PowDB, create a table, insert data, query it, and run in server mode. Takes about 10 minutes.</p>
+    <p class="lead">Which two successful requests took the longest? Run the <a href="index.html#walkthrough">homepage walkthrough</a> in the embedded CLI, then try your own queries in the interactive shell.</p>
 
-    <!-- Step 1: Install -->
-    <h2><span class="step-number">1</span>Install</h2>
-    <p>The easiest way to install PowDB is from crates.io:</p>
-    <pre data-install="cargo"><code class="language-bash">cargo install powdb-cli
-cargo install powdb-server</code></pre>
-    <p><strong>Prerequisite:</strong> both installs need a C toolchain and <code>cmake</code> (TLS pulls in <code>aws-lc-sys</code>; there is no feature to opt out). If the install fails inside <code>aws-lc-sys</code>, install cmake first, or use a <a href="https://github.com/ZVN-DEV/powdb/releases/latest" target="_blank" rel="noopener">prebuilt binary</a>. Embedding the engine in Rust (<code>cargo add powdb</code>) needs no C toolchain.</p>
-
-    <p>Or build from source (requires Rust 1.93+; install from <a href="https://rustup.rs/" target="_blank" rel="noopener">rustup.rs</a> if needed):</p>
-    <pre data-install="source"><code class="language-bash">git clone https://github.com/ZVN-DEV/powdb.git
+    <h2 id="install"><span class="step-number">1</span>Install</h2>
+    <p>On macOS or Linux, install <a href="https://rustup.rs/">Rust 1.93+</a>, a C toolchain and CMake. No server needed.</p>
+    <pre data-install="cargo"><code class="language-bash">cargo install powdb-cli --locked
+powdb-cli --version</code></pre>
+    <p>If the TLS build fails in <code>aws-lc-sys</code>, check your compiler and CMake, or use a <a href="https://github.com/ZVN-DEV/powdb/releases/latest">prebuilt binary</a> for your platform.</p>
+    <details>
+      <summary>Build from source instead</summary>
+      <pre data-install="source"><code class="language-bash">git clone https://github.com/ZVN-DEV/powdb.git
 cd powdb
-cargo build --release</code></pre>
+cargo build --release --locked -p powdb-cli
+./target/release/powdb-cli --version</code></pre>
+      <p>From the checkout, substitute <code>./target/release/powdb-cli</code> for <code>powdb-cli</code> below.</p>
+    </details>
 
-    <p>Check that installation worked:</p>
-    <pre><code class="language-bash">powdb-cli --version</code></pre>
+    <h3 id="walkthrough">Run the request query</h3>
+    <p>Paste this whole block into a <strong>terminal</strong> in a fresh directory. It creates a database in <code>./powdb-demo</code>. The single quotes keep the script together; <code>--exec</code> uses semicolons to separate statements.</p>
+    <pre class="script"><code>powdb-cli --data-dir <span class="token">./powdb-demo</span> <span class="token">--exec</span> '
+type Request { path: str, status: int, ms: int };
+insert Request
+  { path := "/search",  status := 200, ms := 86 },
+  { path := "/health",  status := 200, ms := 12 },
+  { path := "/upload",  status := 503, ms := 240 },
+  { path := "/reports", status := 200, ms := 175 },
+  { path := "/login",   status := 200, ms := 48 };
+Request filter .status = 200 order .ms desc limit 2 { .path, .ms }'</code></pre>
+    <div class="output">type Request created
+5 rows affected
+ path     | ms
+----------+-----
+ /reports | 175
+ /search  | 86
+(2 rows)</div>
+    <p>Read the last statement from left to right. A dot names a field. Use <code>:=</code> to assign a value and <code>=</code> to compare values.</p>
+    <ol>
+      <li><code>Request</code> — Start with all five rows. Each records a path, HTTP status and duration in milliseconds.</li>
+      <li><code>filter .status = 200</code> — Keep the four successful requests. The slowest request overall, /upload (240 ms), failed with status 503.</li>
+      <li><code>order .ms desc</code> — Sort those four from slowest to fastest: 175, 86, 48 and 12 ms.</li>
+      <li><code>limit 2</code> — Keep the first two rows: /reports and /search.</li>
+      <li><code>{ .path, .ms }</code> — Project just these two fields. The status column is no longer needed.</li>
+    </ol>
+    <p>The database persists. To run the query again, skip the setup:</p>
+    <pre class="script"><code>powdb-cli --data-dir <span class="token">./powdb-demo</span> <span class="token">--exec</span> 'Request filter .status = 200 order .ms desc limit 2 { .path, .ms }'</code></pre>
+    <p>Try changing <code>limit 2</code> to <code>limit 3</code>. The third row should be <code>/login</code> at 48 ms. To repeat the entire setup, choose a new data directory.</p>
 
-    <!-- Step 2: Start the REPL -->
     <h2><span class="step-number">2</span>Start the REPL</h2>
-    <p>Launch the interactive PowQL shell:</p>
+    <p>The rest of the tutorial uses a separate database in <code>./powdb_data</code> and a new table, <code>User</code>. Enter one statement per line. Only an open brace, parenthesis or string keeps the prompt reading more lines.</p>
     <pre><code class="language-bash">powdb-cli
 # or from source:
 cargo run --release -p powdb-cli</code></pre>
@@ -208,6 +237,8 @@ powql> commit</code></pre>
     <p>To reach a database from another process, run PowDB as a server. It fits a single writer with many reads, and read-only snapshot serving (start it with <code>--readonly</code>) scales cleanly across N reader processes. It is not built for many concurrent clients sharing one read-write database; there is no MVCC, so a writer takes the whole admission gate. For that shape, use Postgres.</p>
 
     <h3>Start the server</h3>
+    <p>Exit the embedded shell with Ctrl-D to release the data directory. Install the server separately if you haven’t already:</p>
+    <pre data-install="cargo"><code class="language-bash">cargo install powdb-server --locked</code></pre>
     <pre><code class="language-bash">powdb-server --port 5433 --data-dir ./powdb_data</code></pre>
     <div class="output">powdb server listening addr=127.0.0.1:5433 data_dir=./powdb_data auth=false ...</div>
 

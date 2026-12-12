@@ -89,10 +89,7 @@ fn coerce_literal(name: &str, type_id: TypeId, literal: &Literal) -> Result<Expr
     // A timestamp literal is the raw micros integer, and `Value::Ord` already
     // names the Int/DateTime pair, so an int against a datetime column compares
     // correctly on the scan and compiles to an int leaf. Leaving it alone keeps
-    // that fast path; rewriting it to a real `DateTime` would also start
-    // probing the datetime B-tree, whose keys were written from the `Int` the
-    // insert path stores and therefore live in the Int lane. Only the spellings
-    // that are silently false today are rewritten or refused.
+    // that fast path. Lowering converts only actual index probes to DateTime.
     if type_id == TypeId::DateTime && matches!(literal, Literal::Int(_)) {
         return Ok(Expr::Literal(literal.clone()));
     }
@@ -128,17 +125,7 @@ fn coerce_operand(name: &str, type_id: TypeId, operand: &Expr) -> Option<Result<
         Expr::Cast(inner, _) if matches!(inner.as_ref(), Expr::Literal(_)) => {
             match crate::executor::eval::literal_to_value(operand) {
                 Err(message) => Some(Err(QueryError::Execution(message))),
-                Ok(value) if value.type_id() == type_id => {
-                    // A datetime index is keyed from the `Int` the insert path
-                    // stores, so folding to a `DateTime` here would start
-                    // probing a lane the keys are not in. Same carve-out as
-                    // `coerce_literal`.
-                    if type_id == TypeId::DateTime {
-                        None
-                    } else {
-                        Some(Ok(Expr::ValueLit(value)))
-                    }
-                }
+                Ok(value) if value.type_id() == type_id => Some(Ok(Expr::ValueLit(value))),
                 Ok(value) => Some(Err(QueryError::Execution(format!(
                     "type mismatch for column '{name}': expected {type_id:?}, got {:?}",
                     value.type_id()

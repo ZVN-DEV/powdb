@@ -142,13 +142,26 @@ fn refuse_setting(source: &str, value: &str, expected: &str) -> ! {
     std::process::exit(2);
 }
 
+/// An undecodable setting is not an unset setting: treating them alike can
+/// disable a password, TLS, or read-only mode. Never render the raw bytes.
+fn config_value(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("invalid value for {name}: expected valid UTF-8");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Read an environment variable through the same validator its flag uses.
 ///
 /// Unset or blank means "not configured" and keeps the default. Anything else
 /// must parse: a value that does not is a refusal to start, never a silent
 /// fallback.
 fn env_setting<T>(name: &str, parse: impl Fn(&str) -> Result<T, String>) -> Option<T> {
-    let raw = std::env::var(name).ok()?;
+    let raw = config_value(name)?;
     if raw.trim().is_empty() {
         return None;
     }
@@ -282,13 +295,11 @@ fn check_tls_requirement(
 fn parse_args() -> Args {
     // Defaults from env vars (preserve old behavior), then overridden by CLI flags.
     let mut port: u16 = env_setting("POWDB_PORT", parse_port).unwrap_or(5433);
-    let mut bind: String = std::env::var("POWDB_BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    let mut data_dir: String =
-        std::env::var("POWDB_DATA").unwrap_or_else(|_| "./powdb_data".into());
+    let mut bind = config_value("POWDB_BIND").unwrap_or_else(|| "127.0.0.1".into());
+    let mut data_dir: String = config_value("POWDB_DATA").unwrap_or_else(|| "./powdb_data".into());
     // Password is set exclusively via environment variable. Wrapped in
     // Zeroizing so the secret is wiped from memory on drop.
-    let password: Option<Zeroizing<String>> = std::env::var("POWDB_PASSWORD")
-        .ok()
+    let password: Option<Zeroizing<String>> = config_value("POWDB_PASSWORD")
         .filter(|s| !s.is_empty())
         .map(Zeroizing::new);
     let mut idle_timeout_secs: u64 =
@@ -306,25 +317,16 @@ fn parse_args() -> Args {
             .unwrap_or(DEFAULT_MAX_CONNECTIONS);
     let mut shutdown_timeout_secs: u64 = env_setting("POWDB_SHUTDOWN_TIMEOUT", parse_timeout_secs)
         .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT_SECS);
-    let mut db_name: Option<String> = std::env::var("POWDB_DB_NAME")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let mut tls_cert: Option<String> = std::env::var("POWDB_TLS_CERT")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let mut tls_key: Option<String> = std::env::var("POWDB_TLS_KEY")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let mut db_name: Option<String> = config_value("POWDB_DB_NAME").filter(|s| !s.is_empty());
+    let mut tls_cert: Option<String> = config_value("POWDB_TLS_CERT").filter(|s| !s.is_empty());
+    let mut tls_key: Option<String> = config_value("POWDB_TLS_KEY").filter(|s| !s.is_empty());
     // Optional Prometheus metrics endpoint (host:port). Off unless set.
-    let mut metrics_addr: Option<String> = std::env::var("POWDB_METRICS_ADDR")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let mut metrics_addr: Option<String> =
+        config_value("POWDB_METRICS_ADDR").filter(|s| !s.is_empty());
     // Optional Unix-domain-socket path. Off unless set.
-    let mut socket: Option<String> = std::env::var("POWDB_SOCKET").ok().filter(|s| !s.is_empty());
+    let mut socket: Option<String> = config_value("POWDB_SOCKET").filter(|s| !s.is_empty());
     // Optional bound-port report file. Off unless set.
-    let mut port_file: Option<String> = std::env::var("POWDB_PORT_FILE")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let mut port_file: Option<String> = config_value("POWDB_PORT_FILE").filter(|s| !s.is_empty());
     // Per-query memory budget; env-only (no CLI flag).
     let query_memory_limit = env_setting("POWDB_QUERY_MEMORY_LIMIT", parse_positive_count("bytes"))
         .unwrap_or(DEFAULT_QUERY_MEMORY_LIMIT);
@@ -1173,12 +1175,8 @@ async fn async_main() {
     };
     // Zero-CLI bootstrap: create an admin from POWDB_ADMIN_USER/PASSWORD when it
     // doesn't already exist, then persist it. The password is never logged.
-    let admin_user = std::env::var("POWDB_ADMIN_USER")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let admin_pass = std::env::var("POWDB_ADMIN_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let admin_user = config_value("POWDB_ADMIN_USER").filter(|s| !s.is_empty());
+    let admin_pass = config_value("POWDB_ADMIN_PASSWORD").filter(|s| !s.is_empty());
     if ensure_bootstrap_admin(&mut users, admin_user.clone(), admin_pass) {
         match users.save(std::path::Path::new(&args.data_dir)) {
             Ok(()) => {

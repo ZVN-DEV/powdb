@@ -1,4 +1,4 @@
-use crate::page::{Page, PAGE_SIZE};
+use crate::page::{Page, PageType, PAGE_SIZE};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::MaybeUninit;
@@ -95,7 +95,7 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
 /// Page count of a data file, refusing a length that is not a whole number of
 /// pages.
 ///
-/// Every writer extends a heap one whole page at a time, so a partial trailing
+/// Writers extend a heap by whole pages, so a partial trailing
 /// page is damage: a truncation, a torn extend, or a bad copy. The old
 /// `len / PAGE_SIZE` rounded it away, which turned `truncate -s 100` on a heap
 /// into a table that opened clean and answered zero rows.
@@ -117,6 +117,9 @@ fn whole_pages(path: &Path, file: &File) -> io::Result<u32> {
 pub struct DiskManager {
     file: File,
     num_pages: u32,
+    /// Only during a bulk insert: exclusive end of the checksummed blank extent.
+    /// Readers and row allocation see only the pages actually consumed.
+    insert_extent_end: Option<u32>,
     /// True when the file was opened read-only (snapshot serving). Every write
     /// entry point refuses in this mode, so a stray mutation surfaces as a clean
     /// error instead of an OS-level EBADF on a read-only fd.
@@ -134,6 +137,7 @@ impl DiskManager {
         Ok(DiskManager {
             file,
             num_pages: 0,
+            insert_extent_end: None,
             read_only: false,
         })
     }
@@ -144,6 +148,7 @@ impl DiskManager {
         Ok(DiskManager {
             file,
             num_pages,
+            insert_extent_end: None,
             read_only: false,
         })
     }
@@ -158,6 +163,7 @@ impl DiskManager {
         Ok(DiskManager {
             file,
             num_pages,
+            insert_extent_end: None,
             read_only: true,
         })
     }
@@ -175,6 +181,23 @@ impl DiskManager {
         )
     }
 
+    pub(crate) fn begin_insert_batch(&mut self) {
+        debug_assert!(self.insert_extent_end.is_none());
+        self.insert_extent_end = Some(self.num_pages);
+    }
+
+    /// Discard only unused blank pages, including on a failed insert.
+    pub(crate) fn finish_insert_batch(&mut self) -> io::Result<()> {
+        if self
+            .insert_extent_end
+            .take()
+            .is_some_and(|end| end > self.num_pages)
+        {
+            self.truncate_pages(self.num_pages)?;
+        }
+        Ok(())
+    }
+
     /// Allocate a new page and extend the file. Returns the new page_id.
     pub fn allocate_page(&mut self) -> io::Result<u32> {
         self.allocate_page_with(&[0u8; PAGE_SIZE])
@@ -189,10 +212,82 @@ impl DiskManager {
             return Err(Self::read_only_write_error());
         }
         let id = self.num_pages;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("heap page id exhausted"))?;
         let offset = id as u64 * PAGE_SIZE as u64;
-        write_all_at(&self.file, image, offset)?;
-        self.num_pages += 1;
+        self.write_extension(image, offset, write_all_at)?;
+        self.num_pages = next;
         Ok(id)
+    }
+
+    /// num_pages advances only on success. A short write is invisible to
+    /// statement rollback, so restore the old end here, including on retry.
+    fn write_extension(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        write: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Err(error) = write(&self.file, bytes, offset) {
+            self.file.set_len(offset)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Only identical-purpose blank data pages can reuse a reservation.
+    /// A caller supplying its own image (e.g. an ALTER barrier) must write it.
+    pub(crate) fn allocate_blank_data_page(&mut self) -> io::Result<u32> {
+        let id = self.num_pages;
+        let Some(end) = self.insert_extent_end else {
+            let mut blank = Page::new(id, PageType::Data);
+            blank.stamp_checksum();
+            return self.allocate_page_with(blank.as_bytes());
+        };
+        if self.read_only {
+            return Err(Self::read_only_write_error());
+        }
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("heap page id exhausted"))?;
+        if id >= end {
+            self.extend_insert_batch(write_all_at)?;
+        }
+        self.num_pages = next;
+        Ok(id)
+    }
+
+    /// A crash before trimming must leave valid empty pages. Give each page
+    /// its own id and checksum before issuing one write of up to 128 KiB.
+    fn extend_insert_batch(
+        &mut self,
+        mut write: impl FnMut(&File, &[u8], u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        const PAGES: u32 = 32;
+        let end = self.num_pages.saturating_add(PAGES);
+        let offset = self.num_pages as u64 * PAGE_SIZE as u64;
+        let mut images = Vec::with_capacity((end - self.num_pages) as usize * PAGE_SIZE);
+        for page_id in self.num_pages..end {
+            let mut blank = Page::new(page_id, PageType::Data);
+            blank.stamp_checksum();
+            images.extend_from_slice(blank.as_bytes());
+        }
+        if let Err(error) = write(&self.file, &images, offset) {
+            // A failed truncate must propagate, never trigger a space retry.
+            self.file.set_len(offset)?;
+            match error.kind() {
+                io::ErrorKind::StorageFull
+                | io::ErrorKind::QuotaExceeded
+                | io::ErrorKind::FileTooLarge => {
+                    self.insert_extent_end = None;
+                    return self.write_extension(&images[..PAGE_SIZE], offset, write);
+                }
+                _ => return Err(error),
+            }
+        }
+        self.insert_extent_end = Some(end);
+        Ok(())
     }
 
     pub fn write_page(&mut self, page_id: u32, data: &[u8]) -> io::Result<()> {
@@ -674,6 +769,82 @@ mod tests {
 
         drop(dm);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn insert_extents_only_publish_used_pages_and_trim_the_tail() {
+        let (dir, mut disk) = batch_fixture();
+        let path = dir.path().join("batch.heap");
+        let start = disk.num_pages();
+        disk.begin_insert_batch();
+        assert_eq!(disk.allocate_blank_data_page().unwrap(), start);
+        assert_eq!(disk.num_pages(), start + 1);
+        let reserved = std::fs::metadata(&path).unwrap().len();
+        assert!(reserved > u64::from(start + 1) * PAGE_SIZE as u64);
+        assert_eq!(disk.allocate_blank_data_page().unwrap(), start + 1);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), reserved);
+        // Model a crash before trim: even unused physical pages must be
+        // recognizable as written, empty data pages, not erased pages.
+        let physical = DiskManager::open(&path).unwrap();
+        for id in start..physical.num_pages() {
+            let bytes = physical.read_page(id).unwrap();
+            Page::verify_bytes(&bytes).unwrap();
+            let mut expected = Page::new(id, PageType::Data);
+            expected.stamp_checksum();
+            assert_eq!(&bytes, expected.as_bytes());
+        }
+        drop(physical);
+        disk.finish_insert_batch().unwrap();
+        assert_eq!(DiskManager::open(&path).unwrap().num_pages(), start + 2);
+        // A following ordinary insert must not inherit the reservation.
+        assert_eq!(disk.allocate_page().unwrap(), start + 2);
+        assert_eq!(DiskManager::open(&path).unwrap().num_pages(), start + 3);
+    }
+
+    #[test]
+    fn partial_insert_extent_is_unwound_and_only_space_errors_retry() {
+        use io::ErrorKind;
+        for (kind, fail_retry) in [
+            (ErrorKind::StorageFull, false),
+            (ErrorKind::StorageFull, true),
+            (ErrorKind::Other, false),
+        ] {
+            let (dir, mut disk) = batch_fixture();
+            let start = disk.num_pages();
+            let last = disk.read_page(start - 1).unwrap();
+            disk.begin_insert_batch();
+            let result = disk.extend_insert_batch(|file, bytes, offset| {
+                if bytes.len() == PAGE_SIZE {
+                    assert_eq!(kind, ErrorKind::StorageFull);
+                    if !fail_retry {
+                        return write_all_at(file, bytes, offset);
+                    }
+                    write_all_at(file, &bytes[..17], offset)?;
+                    return Err(io::Error::from(kind));
+                }
+                write_all_at(file, &bytes[..PAGE_SIZE + 1], offset)?;
+                Err(io::Error::from(kind))
+            });
+            let expected = if kind == ErrorKind::StorageFull && !fail_retry {
+                result.unwrap();
+                assert!(disk.insert_extent_end.is_none());
+                // After falling back to ordinary growth, even a later
+                // partial single-page write must leave a whole-page file.
+                let next = u64::from(start + 1) * PAGE_SIZE as u64;
+                disk.write_extension(&[0; PAGE_SIZE], next, |file, bytes, offset| {
+                    write_all_at(file, &bytes[..17], offset)?;
+                    Err(io::Error::from(ErrorKind::StorageFull))
+                })
+                .unwrap_err();
+                start + 1
+            } else {
+                assert_eq!(result.unwrap_err().kind(), kind);
+                start
+            };
+            let disk = DiskManager::open(&dir.path().join("batch.heap")).unwrap();
+            assert_eq!(disk.num_pages(), expected);
+            assert_eq!(disk.read_page(start - 1).unwrap(), last);
+        }
     }
 
     #[test]

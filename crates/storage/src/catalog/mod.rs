@@ -1320,6 +1320,11 @@ impl Catalog {
     fn replay_wal(&mut self, mut archive: Option<WalArchiveCallback<'_>>) -> io::Result<()> {
         let records = self.wal.read_all()?;
         if records.is_empty() {
+            // A pending ALTER may have installed a heap with a different
+            // layout. Nonempty replay rebuilds indexes after resolving DDL.
+            for table in &mut self.tables {
+                table.migrate_datetime_indexes(true)?;
+            }
             return Ok(());
         }
         if archive.is_none() {
@@ -3541,12 +3546,23 @@ impl Catalog {
         let tbl = &mut tables[slot];
         let batch_non_unique =
             rows.len() >= 64 && tbl.expression_indexes.is_empty() && tbl.has_non_unique_index();
-        if !batch_non_unique {
+        let mut rids = batch_non_unique.then(|| Vec::with_capacity(rows.len()));
+        // Amortize file extension on large loads. Small statements should
+        // not pay to reserve (and trim) a mostly unused run of pages.
+        if rows.len() >= 256 {
+            tbl.heap.begin_insert_batch();
+        }
+        let loop_res: io::Result<()> = (|| {
             for values in rows {
                 let expr_keys = tbl.preflight_insert(values)?;
                 encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
-                let new_rid =
-                    tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
+                let new_rid = if let Some(rids) = &mut rids {
+                    let rid = tbl.insert_encoded_checked_unique_only(values, wal_encode_scratch)?;
+                    rids.push(rid);
+                    rid
+                } else {
+                    tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?
+                };
                 wal.append_row_record(
                     tx_id,
                     WalRecordType::Insert,
@@ -3560,35 +3576,18 @@ impl Catalog {
                     tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
                 }
             }
-        } else {
-            let mut rids = Vec::with_capacity(rows.len());
-            let loop_res: io::Result<()> = (|| {
-                for values in rows {
-                    let _ = tbl.preflight_insert(values)?;
-                    encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
-                    let new_rid =
-                        tbl.insert_encoded_checked_unique_only(values, wal_encode_scratch)?;
-                    rids.push(new_rid);
-                    wal.append_row_record(
-                        tx_id,
-                        WalRecordType::Insert,
-                        &tbl.schema.table_name,
-                        new_rid.page_id,
-                        new_rid.slot_index,
-                        wal_encode_scratch,
-                    )?;
-                    let lsn = wal.last_appended_lsn();
-                    if lsn > 0 {
-                        tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
-                    }
-                }
-                Ok(())
-            })();
+            Ok(())
+        })();
+        // End the reservation even on a late constraint or I/O error, but
+        // retain the original error and maintain the inserted prefix below.
+        let finish = tbl.heap.finish_insert_batch();
+        if let Some(rids) = rids {
             // Always bring non-unique indexes up to date for every row already
             // inserted into the heap (even on mid-batch unique/I/O error).
             tbl.maintain_non_unique_indexes_batch(&rows[..rids.len()], &rids);
-            loop_res?;
         }
+        loop_res?;
+        finish?;
         if autocommit {
             self.pending_autocommit_tx_ids.push(tx_id);
         }
@@ -4585,12 +4584,14 @@ impl Catalog {
         key: &Value,
         cap: usize,
     ) -> Option<usize> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        Some(if unique {
-            tree.count_key_capped(key, cap)
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        Some(if entry.unique {
+            entry.btree.count_key_capped(key, cap)
         } else {
-            tree.count_prefix_capped(key, cap)
+            entry
+                .btree
+                .count_prefix_capped(&entry.composite_value(table.schema(), key), cap)
         })
     }
 
@@ -4620,12 +4621,14 @@ impl Catalog {
         key: &Value,
         walk_cap: usize,
     ) -> Option<BoundedRangeEstimate> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        Some(if unique {
-            tree.estimate_raw_key(key, walk_cap)
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        Some(if entry.unique {
+            entry.btree.estimate_raw_key(key, walk_cap)
         } else {
-            tree.estimate_prefix(key, walk_cap)
+            entry
+                .btree
+                .estimate_prefix(&entry.composite_value(table.schema(), key), walk_cap)
         })
     }
 
@@ -4654,9 +4657,10 @@ impl Catalog {
         end: Option<(&Value, bool)>,
         walk_cap: usize,
     ) -> Option<BoundedRangeEstimate> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        if unique {
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        let tree = &entry.btree;
+        if entry.unique {
             let lo = match start {
                 Some((v, true)) => std::ops::Bound::Included(v),
                 Some((v, false)) => std::ops::Bound::Excluded(v),
@@ -4669,7 +4673,13 @@ impl Catalog {
             };
             Some(tree.estimate_raw_range(lo, hi, walk_cap))
         } else {
-            Some(tree.estimate_composite_range(start, end, walk_cap))
+            let lower = start.map(|(v, inc)| (entry.composite_value(table.schema(), v), inc));
+            let upper = end.map(|(v, inc)| (entry.composite_value(table.schema(), v), inc));
+            Some(tree.estimate_composite_range(
+                lower.as_ref().map(|(v, inc)| (v.as_ref(), *inc)),
+                upper.as_ref().map(|(v, inc)| (v.as_ref(), *inc)),
+                walk_cap,
+            ))
         }
     }
 
