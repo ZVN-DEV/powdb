@@ -155,12 +155,14 @@ pub enum ChangedFile {
         len: u64,
         blake3_hex: String,
     },
-    /// A paged heap file: only pages whose LSN > base.source_lsn.
+    /// A paged heap file: only pages whose LSN > base.source_lsn, plus
+    /// (since v0.31.0) pages no logged write stamped (LSN 0).
     /// The sidecar delta file `<name>.delta` holds, for each listed page index
     /// in order, a 4-byte LE page index followed by PAGE_SIZE bytes.
     Pages {
         name: String,
-        /// page count of the file at increment time
+        /// page count of the file at increment time; restore sets the file
+        /// to exactly this many pages
         total_pages: u32,
         /// which pages are in the delta (ascending)
         page_indices: Vec<u32>,
