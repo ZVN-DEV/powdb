@@ -167,6 +167,10 @@ pub(crate) struct FastCanonicalForm<'a> {
     lits_buf: [Option<FastLiteral<'a>>; 4],
     lits_len: usize,
     lits_heap: Option<Vec<Literal>>,
+    /// Exact byte span `(start, end)` in the source query of the first literal
+    /// when captured by the ASCII fast path (`Int` or unescaped `Str`). Used to
+    /// build a boundary-checked MRU prefix/suffix template in [`crate::plan_cache::PlanCache`].
+    first_lit_span: Option<(usize, usize)>,
 }
 
 impl<'a> FastCanonicalForm<'a> {
@@ -180,6 +184,7 @@ impl<'a> FastCanonicalForm<'a> {
             lits_buf: [None, None, None, None],
             lits_len: 0,
             lits_heap: None,
+            first_lit_span: None,
         }
     }
 
@@ -266,6 +271,15 @@ impl<'a> FastCanonicalForm<'a> {
     pub(crate) fn single_literal(&self) -> Option<&FastLiteral<'a>> {
         if self.lits_heap.is_none() && self.lits_len == 1 {
             self.lits_buf[0].as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn single_literal_span(&self) -> Option<(usize, usize)> {
+        if self.lits_heap.is_none() && self.lits_len == 1 {
+            self.first_lit_span
         } else {
             None
         }
@@ -466,6 +480,7 @@ fn try_canonicalize_fast_ascii(input: &str) -> Option<FastCanonicalForm<'_>> {
         }
         // Unescaped ASCII string literal
         if b == b'"' {
+            let lit_start = pos;
             pos += 1;
             let start = pos;
             while pos < len && bytes[pos] != b'"' {
@@ -482,6 +497,9 @@ fn try_canonicalize_fast_ascii(input: &str) -> Option<FastCanonicalForm<'_>> {
             }
             let s = &input[start..pos];
             pos += 1;
+            if form.lits_heap.is_none() && form.lits_len == 0 {
+                form.first_lit_span = Some((lit_start, pos));
+            }
             form.push_literal(FastLiteral::Str(s));
             form.push_byte(0xF2);
             continue;
@@ -539,6 +557,9 @@ fn try_canonicalize_fast_ascii(input: &str) -> Option<FastCanonicalForm<'_>> {
                 } else {
                     input[start..pos].parse::<i64>().ok()?
                 };
+                if form.lits_heap.is_none() && form.lits_len == 0 {
+                    form.first_lit_span = Some((start, pos));
+                }
                 form.push_literal(FastLiteral::Int(value));
                 form.push_byte(0xF0);
             }

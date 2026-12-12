@@ -52,18 +52,552 @@ pub const BTREE_VERSION: u16 = 3;
 const NODE_TAG_INTERNAL: u8 = 0;
 const NODE_TAG_LEAF: u8 = 1;
 
+/// Branchless `partition_point(|&k| k < target)` over a sorted `&[i64]`.
+///
+/// Compiles to a tight `cmp` + conditional move loop with zero branch
+/// mispredictions on random keys.
+#[inline]
+fn lower_bound_i64(keys: &[i64], target: i64) -> usize {
+    let mut base = 0usize;
+    let mut len = keys.len();
+    while len > 1 {
+        let half = len >> 1;
+        let probe = keys[base + half];
+        base = if probe < target { base + half } else { base };
+        len -= half;
+    }
+    if len == 1 && keys[base] < target {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// Branchless integer leaf lookup with software prefetching on x86_64.
+///
+/// While waiting on `keys[base + half]`, prefetches both candidate child
+/// probes (`base + half/2` and `base + half + half/2`) to overlap DRAM cache
+/// misses on multi-million-row trees, then prefetches the narrowed `values`
+/// window (`base` and `base + 8`) before the final four comparisons.
+#[inline]
+fn lookup_int_leaf(keys: &[i64], values: &[RowId], target: i64) -> Option<RowId> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let pos = {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let mut base = 0usize;
+        let mut len = keys.len();
+        let kptr = keys.as_ptr();
+        while len > 16 {
+            let half = len >> 1;
+            let next_half = half >> 1;
+            // SAFETY: loop invariant `base + len <= keys.len()` and `len > 16`
+            // imply `base + next_half < base + half + next_half < keys.len()`.
+            unsafe {
+                _mm_prefetch(kptr.add(base + next_half).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(kptr.add(base + half + next_half).cast::<i8>(), _MM_HINT_T0);
+            }
+            let probe = keys[base + half];
+            base = if probe < target { base + half } else { base };
+            len -= half;
+        }
+        if base < values.len() {
+            let vptr = values.as_ptr();
+            let second = (base + 8).min(values.len() - 1);
+            // SAFETY: `base < values.len()` and `second < values.len()`.
+            unsafe {
+                _mm_prefetch(vptr.add(base).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(vptr.add(second).cast::<i8>(), _MM_HINT_T0);
+            }
+        }
+        while len > 1 {
+            let half = len >> 1;
+            let probe = keys[base + half];
+            base = if probe < target { base + half } else { base };
+            len -= half;
+        }
+        if len == 1 && keys[base] < target {
+            base + 1
+        } else {
+            base
+        }
+    };
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let pos = lower_bound_i64(keys, target);
+
+    if pos < keys.len() && keys[pos] == target {
+        Some(values[pos])
+    } else {
+        None
+    }
+}
+
+/// Branchless `partition_point(|&k| k <= target)` over a sorted `&[i64]`.
+///
+/// Compiles to a tight `cmp` + conditional move loop with zero branch
+/// mispredictions on random keys.
+#[inline]
+fn upper_bound_i64(keys: &[i64], target: i64) -> usize {
+    let mut base = 0usize;
+    let mut len = keys.len();
+    while len > 1 {
+        let half = len >> 1;
+        let probe = keys[base + half];
+        base = if probe <= target { base + half } else { base };
+        len -= half;
+    }
+    if len == 1 && keys[base] <= target {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// Total order matching `<Value as Ord>::cmp(&Value::Int(a), b)` without
+/// constructing a temporary `Value`.
+#[inline]
+fn cmp_int_with_value(a: i64, b: &Value) -> std::cmp::Ordering {
+    match b {
+        Value::Int(v) => a.cmp(v),
+        Value::Float(v) => (a as f64).total_cmp(v),
+        Value::DateTime(v) => a.cmp(v),
+        Value::Empty => std::cmp::Ordering::Greater,
+        other => (TypeId::Int as u8).cmp(&(other.type_id() as u8)),
+    }
+}
+
+/// Compact key storage for a B+tree node.
+///
+/// Pure integer nodes store dense 8-byte `i64` keys (4x smaller than 32-byte
+/// `Value` entries, 8 keys per 64-byte cache line) and promote transparently to
+/// `Generic(Vec<Value>)` if a non-`Int` key is ever inserted into that node.
+/// On-disk BIDX serialization is byte-for-byte unchanged.
 #[derive(Debug, Clone)]
+enum NodeKeys {
+    Int(Vec<i64>),
+    Generic(Vec<Value>),
+}
+
+impl Default for NodeKeys {
+    #[inline]
+    fn default() -> Self {
+        NodeKeys::Generic(Vec::new())
+    }
+}
+
+impl NodeKeys {
+    #[inline]
+    fn new_int() -> Self {
+        NodeKeys::Int(Vec::new())
+    }
+
+    #[inline]
+    fn new_generic() -> Self {
+        NodeKeys::Generic(Vec::new())
+    }
+
+    #[inline]
+    fn single_int(key: i64) -> Self {
+        NodeKeys::Int(vec![key])
+    }
+
+    #[inline]
+    fn single_value(key: Value) -> Self {
+        match key {
+            Value::Int(i) => NodeKeys::Int(vec![i]),
+            other => NodeKeys::Generic(vec![other]),
+        }
+    }
+
+    fn from_values(values: Vec<Value>) -> Self {
+        if values.iter().all(|v| matches!(v, Value::Int(_))) {
+            let mut ints = Vec::with_capacity(values.len());
+            for v in values {
+                if let Value::Int(i) = v {
+                    ints.push(i);
+                }
+            }
+            NodeKeys::Int(ints)
+        } else {
+            NodeKeys::Generic(values)
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            NodeKeys::Int(v) => v.len(),
+            NodeKeys::Generic(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get_value(&self, idx: usize) -> Value {
+        match self {
+            NodeKeys::Int(v) => Value::Int(v[idx]),
+            NodeKeys::Generic(v) => v[idx].clone(),
+        }
+    }
+
+    #[inline]
+    fn first_value(&self) -> Option<Value> {
+        match self {
+            NodeKeys::Int(v) => v.first().copied().map(Value::Int),
+            NodeKeys::Generic(v) => v.first().cloned(),
+        }
+    }
+
+    #[inline]
+    fn with_value_at<R>(&self, idx: usize, f: impl FnOnce(&Value) -> R) -> R {
+        match self {
+            NodeKeys::Int(v) => {
+                let val = Value::Int(v[idx]);
+                f(&val)
+            }
+            NodeKeys::Generic(v) => f(&v[idx]),
+        }
+    }
+
+    #[inline]
+    fn eq_value_at(&self, idx: usize, target: &Value) -> bool {
+        match self {
+            NodeKeys::Int(v) => matches!(target, Value::Int(i) if v[idx] == *i),
+            NodeKeys::Generic(v) => &v[idx] == target,
+        }
+    }
+
+    #[inline]
+    fn cmp_value_at(&self, idx: usize, target: &Value) -> std::cmp::Ordering {
+        match self {
+            NodeKeys::Int(v) => cmp_int_with_value(v[idx], target),
+            NodeKeys::Generic(v) => v[idx].cmp(target),
+        }
+    }
+
+    #[inline]
+    fn composite_prefix_at(&self, idx: usize) -> &[u8] {
+        match self {
+            NodeKeys::Int(_) => &[],
+            NodeKeys::Generic(v) => composite_prefix_bytes(&v[idx]),
+        }
+    }
+
+    #[inline]
+    fn last_composite_prefix(&self) -> Option<&[u8]> {
+        match self {
+            NodeKeys::Int(v) => (!v.is_empty()).then_some(&[][..]),
+            NodeKeys::Generic(v) => v.last().map(composite_prefix_bytes),
+        }
+    }
+
+    #[inline]
+    fn first_composite_prefix(&self) -> Option<&[u8]> {
+        match self {
+            NodeKeys::Int(v) => (!v.is_empty()).then_some(&[][..]),
+            NodeKeys::Generic(v) => v.first().map(composite_prefix_bytes),
+        }
+    }
+
+    #[inline]
+    fn partition_point_lt(&self, target: &Value) -> usize {
+        match (self, target) {
+            (NodeKeys::Int(v), Value::Int(i)) => lower_bound_i64(v, *i),
+            (NodeKeys::Int(v), other) => {
+                v.partition_point(|&k| cmp_int_with_value(k, other).is_lt())
+            }
+            (NodeKeys::Generic(v), target) => v.partition_point(|k| k < target),
+        }
+    }
+
+    #[inline]
+    fn partition_point_le(&self, target: &Value) -> usize {
+        match (self, target) {
+            (NodeKeys::Int(v), Value::Int(i)) => upper_bound_i64(v, *i),
+            (NodeKeys::Int(v), other) => {
+                v.partition_point(|&k| cmp_int_with_value(k, other).is_le())
+            }
+            (NodeKeys::Generic(v), target) => v.partition_point(|k| k <= target),
+        }
+    }
+
+    #[inline]
+    fn binary_search_value(&self, target: &Value) -> Result<usize, usize> {
+        match (self, target) {
+            (NodeKeys::Int(v), Value::Int(i)) => {
+                let pos = lower_bound_i64(v, *i);
+                if pos < v.len() && v[pos] == *i {
+                    Ok(pos)
+                } else {
+                    Err(pos)
+                }
+            }
+            (NodeKeys::Int(v), other) => v.binary_search_by(|&k| cmp_int_with_value(k, other)),
+            (NodeKeys::Generic(v), target) => v.binary_search(target),
+        }
+    }
+
+    #[inline]
+    fn lower_bound_int(&self, key: i64) -> usize {
+        match self {
+            NodeKeys::Int(v) => lower_bound_i64(v, key),
+            NodeKeys::Generic(v) => v.partition_point(|k| match k {
+                Value::Int(i) => *i < key,
+                other => cmp_int_with_value(key, other).is_gt(),
+            }),
+        }
+    }
+
+    #[inline]
+    fn upper_bound_int(&self, key: i64) -> usize {
+        match self {
+            NodeKeys::Int(v) => upper_bound_i64(v, key),
+            NodeKeys::Generic(v) => v.partition_point(|k| match k {
+                Value::Int(i) => *i <= key,
+                other => cmp_int_with_value(key, other).is_ge(),
+            }),
+        }
+    }
+
+    #[inline]
+    fn int_at(&self, idx: usize) -> Option<i64> {
+        match self {
+            NodeKeys::Int(v) => Some(v[idx]),
+            NodeKeys::Generic(v) => match &v[idx] {
+                Value::Int(i) => Some(*i),
+                _ => None,
+            },
+        }
+    }
+
+    #[inline]
+    fn last_int(&self) -> Option<i64> {
+        match self {
+            NodeKeys::Int(v) => v.last().copied(),
+            NodeKeys::Generic(v) => match v.last() {
+                Some(Value::Int(i)) => Some(*i),
+                _ => None,
+            },
+        }
+    }
+
+    fn promote_to_generic(&mut self) -> &mut Vec<Value> {
+        if let NodeKeys::Int(ints) = self {
+            let generic: Vec<Value> = std::mem::take(ints).into_iter().map(Value::Int).collect();
+            *self = NodeKeys::Generic(generic);
+        }
+        match self {
+            NodeKeys::Generic(v) => v,
+            NodeKeys::Int(_) => unreachable!("promoted above"),
+        }
+    }
+
+    #[inline]
+    fn insert_int(&mut self, pos: usize, key: i64) {
+        match self {
+            NodeKeys::Int(v) => v.insert(pos, key),
+            NodeKeys::Generic(v) => v.insert(pos, Value::Int(key)),
+        }
+    }
+
+    #[inline]
+    fn insert_value(&mut self, pos: usize, key: Value) {
+        match (self, key) {
+            (NodeKeys::Int(v), Value::Int(i)) => v.insert(pos, i),
+            (this @ NodeKeys::Int(_), other) => {
+                this.promote_to_generic().insert(pos, other);
+            }
+            (NodeKeys::Generic(v), other) => v.insert(pos, other),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, pos: usize) {
+        match self {
+            NodeKeys::Int(v) => {
+                v.remove(pos);
+            }
+            NodeKeys::Generic(v) => {
+                v.remove(pos);
+            }
+        }
+    }
+
+    #[inline]
+    fn swap(&mut self, a: usize, b: usize) {
+        match self {
+            NodeKeys::Int(v) => v.swap(a, b),
+            NodeKeys::Generic(v) => v.swap(a, b),
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        match self {
+            NodeKeys::Int(v) => v.truncate(len),
+            NodeKeys::Generic(v) => v.truncate(len),
+        }
+    }
+
+    #[inline]
+    fn split_off(&mut self, at: usize) -> NodeKeys {
+        match self {
+            NodeKeys::Int(v) => NodeKeys::Int(v.split_off(at)),
+            NodeKeys::Generic(v) => NodeKeys::Generic(v.split_off(at)),
+        }
+    }
+
+    fn split_internal(&mut self, mid: usize) -> (Value, NodeKeys) {
+        match self {
+            NodeKeys::Int(v) => {
+                let promote = v[mid];
+                let right = v.split_off(mid + 1);
+                v.truncate(mid);
+                (Value::Int(promote), NodeKeys::Int(right))
+            }
+            NodeKeys::Generic(v) => {
+                let promote = v[mid].clone();
+                let right = v.split_off(mid + 1);
+                v.truncate(mid);
+                (promote, NodeKeys::Generic(right))
+            }
+        }
+    }
+
+    fn split_internal_int(&mut self, mid: usize) -> (i64, NodeKeys) {
+        match self {
+            NodeKeys::Int(v) => {
+                let promote = v[mid];
+                let right = v.split_off(mid + 1);
+                v.truncate(mid);
+                (promote, NodeKeys::Int(right))
+            }
+            NodeKeys::Generic(v) => {
+                let promote = match &v[mid] {
+                    Value::Int(i) => *i,
+                    _ => unreachable!("int-keyed internal held non-int key"),
+                };
+                let right = v.split_off(mid + 1);
+                v.truncate(mid);
+                (promote, NodeKeys::Generic(right))
+            }
+        }
+    }
+
+    fn into_values(self) -> Vec<Value> {
+        match self {
+            NodeKeys::Int(v) => v.into_iter().map(Value::Int).collect(),
+            NodeKeys::Generic(v) => v,
+        }
+    }
+
+    fn write_all(&self, buf: &mut Vec<u8>) {
+        match self {
+            NodeKeys::Int(v) => {
+                let tag = TypeId::Int as u8;
+                buf.reserve(v.len() * 9);
+                for &i in v {
+                    buf.push(tag);
+                    buf.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+            NodeKeys::Generic(v) => {
+                for k in v {
+                    write_value(buf, k);
+                }
+            }
+        }
+    }
+
+    fn read_from_buf(buf: &[u8], pos: &mut usize, n_keys: usize) -> io::Result<Self> {
+        if n_keys == 0 {
+            return Ok(NodeKeys::Int(Vec::new()));
+        }
+        let int_tag = TypeId::Int as u8;
+        if buf.get(*pos) == Some(&int_tag) {
+            let mut ints = Vec::with_capacity(n_keys);
+            for i in 0..n_keys {
+                if buf.get(*pos) == Some(&int_tag) {
+                    *pos += 1;
+                    ints.push(read_i64(buf, pos)?);
+                } else {
+                    let mut generic = Vec::with_capacity(n_keys);
+                    generic.extend(ints.into_iter().map(Value::Int));
+                    for _ in i..n_keys {
+                        generic.push(read_value(buf, pos)?);
+                    }
+                    return Ok(NodeKeys::Generic(generic));
+                }
+            }
+            return Ok(NodeKeys::Int(ints));
+        }
+        let mut generic = Vec::with_capacity(n_keys);
+        for _ in 0..n_keys {
+            generic.push(read_value(buf, pos)?);
+        }
+        Ok(NodeKeys::Generic(generic))
+    }
+}
+
+/// Compact 4-byte optional node index (`u32::MAX` sentinel for `None`).
+///
+/// Keeps `Node::Leaf` within a single 64-byte cache line on 64-bit targets
+/// (matching the on-disk BIDX `u32` node-index domain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptNodeId(u32);
+
+impl OptNodeId {
+    const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    fn some(id: usize) -> Self {
+        let raw = u32::try_from(id).expect("btree node id fits in u32");
+        assert!(raw != u32::MAX, "btree node id cannot equal NONE sentinel");
+        Self(raw)
+    }
+
+    #[inline]
+    fn from_opt(id: Option<usize>) -> Self {
+        match id {
+            Some(id) => Self::some(id),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    fn get(self) -> Option<usize> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(self.0 as usize)
+        }
+    }
+
+    #[inline]
+    fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(target_pointer_width = "64", repr(align(64)))]
 enum Node {
     Internal {
-        keys: Vec<Value>,
+        keys: NodeKeys,
         children: Vec<usize>, // indices into nodes vec
     },
     Leaf {
-        keys: Vec<Value>,
+        keys: NodeKeys,
         values: Vec<RowId>,
-        next_leaf: Option<usize>,
+        next_leaf: OptNodeId,
     },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Node>() == 64);
 
 /// Coarse per-index statistics used by the conjunction index chooser to rank
 /// candidates by estimated rows per key. Read O(1) from in-memory counters via
@@ -217,9 +751,9 @@ pub struct BTree {
 impl BTree {
     pub fn create(path: &Path) -> std::io::Result<Self> {
         let root_node = Node::Leaf {
-            keys: Vec::new(),
+            keys: NodeKeys::new_int(),
             values: Vec::new(),
-            next_leaf: None,
+            next_leaf: OptNodeId::NONE,
         };
         Ok(BTree {
             nodes: vec![root_node],
@@ -263,6 +797,7 @@ impl BTree {
         let mut total: u64 = 0;
         let mut distinct: u64 = 0;
         let mut prev_raw: Option<Value> = None;
+        let mut prev_int: Option<i64> = None;
         let mut prev_prefix: Option<Vec<u8>> = None;
         let mut node_id = self.root;
         while let Node::Internal { children, .. } = &self.nodes[node_id] {
@@ -276,16 +811,54 @@ impl BTree {
             else {
                 break;
             };
-            for key in keys {
-                total += 1;
-                match self.key_kind {
-                    KeyKind::Raw => {
+            match (self.key_kind, keys) {
+                (KeyKind::Raw, NodeKeys::Int(ints)) => {
+                    if let Some(prev) = prev_raw.take() {
+                        prev_int = match prev {
+                            Value::Int(i) => Some(i),
+                            other => {
+                                prev_raw = Some(other);
+                                None
+                            }
+                        };
+                    }
+                    for &k in ints {
+                        total += 1;
+                        if prev_raw.is_some() {
+                            distinct += 1;
+                            prev_raw = None;
+                            prev_int = Some(k);
+                        } else if prev_int != Some(k) {
+                            distinct += 1;
+                            prev_int = Some(k);
+                        }
+                    }
+                }
+                (KeyKind::Raw, NodeKeys::Generic(generic)) => {
+                    if let Some(i) = prev_int.take() {
+                        prev_raw = Some(Value::Int(i));
+                    }
+                    for key in generic {
+                        total += 1;
                         if prev_raw.as_ref() != Some(key) {
                             distinct += 1;
                             prev_raw = Some(key.clone());
                         }
                     }
-                    KeyKind::Composite => {
+                }
+                (KeyKind::Composite, NodeKeys::Int(ints)) => {
+                    for _ in ints {
+                        total += 1;
+                        let prefix: &[u8] = &[];
+                        if prev_prefix.as_deref() != Some(prefix) {
+                            distinct += 1;
+                            prev_prefix = Some(Vec::new());
+                        }
+                    }
+                }
+                (KeyKind::Composite, NodeKeys::Generic(generic)) => {
+                    for key in generic {
+                        total += 1;
                         let prefix = composite_prefix_bytes(key);
                         if prev_prefix.as_deref() != Some(prefix) {
                             distinct += 1;
@@ -294,7 +867,7 @@ impl BTree {
                     }
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         self.total_entries = total;
         self.distinct_keys = distinct;
@@ -312,10 +885,10 @@ impl BTree {
             else {
                 return None;
             };
-            if let Some(first) = keys.first() {
-                return Some(composite_prefix_bytes(first));
+            if let Some(prefix) = keys.first_composite_prefix() {
+                return Some(prefix);
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         None
     }
@@ -338,7 +911,7 @@ impl BTree {
 
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator < &start)];
+            node_id = children[keys.partition_point_lt(&start)];
         }
         let mut current = Some(node_id);
         while let Some(id) = current {
@@ -348,16 +921,16 @@ impl BTree {
             else {
                 return false;
             };
-            let pos = keys.partition_point(|k| k < &start);
-            for k in &keys[pos..] {
-                if composite_prefix_bytes(k) != target_prefix {
+            let pos = keys.partition_point_lt(&start);
+            for idx in pos..keys.len() {
+                if keys.composite_prefix_at(idx) != target_prefix {
                     return false;
                 }
-                if k != composite {
+                if !keys.eq_value_at(idx, composite) {
                     return true;
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -382,7 +955,7 @@ impl BTree {
 
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator < &start)];
+            node_id = children[keys.partition_point_lt(&start)];
         }
         let mut current = Some(node_id);
         while let Some(id) = current {
@@ -392,11 +965,11 @@ impl BTree {
             else {
                 return false;
             };
-            let pos = keys.partition_point(|k| k < &start);
+            let pos = keys.partition_point_lt(&start);
             if pos < keys.len() {
-                return composite_prefix_bytes(&keys[pos]) == target_prefix;
+                return keys.composite_prefix_at(pos) == target_prefix;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -412,7 +985,7 @@ impl BTree {
     fn raw_key_present(&self, key: &Value) -> bool {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator < key)];
+            node_id = children[keys.partition_point_lt(key)];
         }
         let mut current = Some(node_id);
         while let Some(id) = current {
@@ -422,11 +995,11 @@ impl BTree {
             else {
                 return false;
             };
-            let pos = keys.partition_point(|stored| stored < key);
+            let pos = keys.partition_point_lt(key);
             if pos < keys.len() {
-                return &keys[pos] == key;
+                return keys.eq_value_at(pos, key);
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -446,6 +1019,9 @@ impl BTree {
     /// re-migrated on the next open.
     pub fn create_non_unique(path: &Path) -> std::io::Result<Self> {
         let mut tree = Self::create(path)?;
+        if let Node::Leaf { keys, .. } = &mut tree.nodes[0] {
+            *keys = NodeKeys::new_generic();
+        }
         tree.format_version = BTREE_VERSION;
         tree.key_kind = KeyKind::Composite;
         Ok(tree)
@@ -505,7 +1081,7 @@ impl BTree {
         {
             // Root was split — create new root
             let new_root = Node::Internal {
-                keys: vec![mid_key],
+                keys: NodeKeys::single_value(mid_key),
                 children: vec![self.root, new_node_id],
             };
             let new_root_id = self.nodes.len();
@@ -567,9 +1143,9 @@ impl BTree {
                 })
             });
             self.nodes = vec![Node::Leaf {
-                keys: Vec::new(),
+                keys: NodeKeys::new_int(),
                 values: Vec::new(),
-                next_leaf: None,
+                next_leaf: OptNodeId::NONE,
             }];
             self.root = 0;
             for (stored_key, stored_rid) in pairs {
@@ -586,7 +1162,7 @@ impl BTree {
                 ) {
                     let new_root_id = self.nodes.len();
                     self.nodes.push(Node::Internal {
-                        keys: vec![mid_key],
+                        keys: NodeKeys::single_value(mid_key),
                         children: vec![self.root, new_node_id],
                     });
                     self.root = new_root_id;
@@ -617,7 +1193,7 @@ impl BTree {
             &mut unused_check,
         ) {
             let new_root = Node::Internal {
-                keys: vec![mid_key],
+                keys: NodeKeys::single_value(mid_key),
                 children: vec![self.root, new_node_id],
             };
             let new_root_id = self.nodes.len();
@@ -633,15 +1209,15 @@ impl BTree {
     fn last_rid_for_raw_key(&self, key: &Value) -> Option<RowId> {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator <= key)];
+            node_id = children[keys.partition_point_le(key)];
         }
         let Node::Leaf { keys, values, .. } = &self.nodes[node_id] else {
             unreachable!("B+tree descent ended at an internal node");
         };
-        let position = keys.partition_point(|stored| stored <= key);
+        let position = keys.partition_point_le(key);
         position
             .checked_sub(1)
-            .filter(|position| keys[*position] == *key)
+            .filter(|position| keys.eq_value_at(*position, key))
             .map(|position| values[position])
     }
 
@@ -670,7 +1246,7 @@ impl BTree {
             self.insert_recursive_int(root, key, rid, &mut replaced)
         {
             let new_root = Node::Internal {
-                keys: vec![Value::Int(mid_key)],
+                keys: NodeKeys::single_int(mid_key),
                 children: vec![self.root, new_node_id],
             };
             let new_root_id = self.nodes.len();
@@ -692,26 +1268,16 @@ impl BTree {
     ) -> Option<(i64, usize)> {
         match &mut self.nodes[node_id] {
             Node::Leaf { keys, values, .. } => {
-                // Single-sided i64 comparison: since the leaf is all
-                // Value::Int (invariant of an int index), LLVM collapses
-                // this to straight `i64 < key` after inlining.
-                let pos = keys.partition_point(|k| match k {
-                    Value::Int(i) => *i < key,
-                    _ => false,
-                });
+                let pos = keys.lower_bound_int(key);
 
                 // Duplicate key — overwrite rid in place.
-                if pos < keys.len() {
-                    if let Value::Int(existing) = &keys[pos] {
-                        if *existing == key {
-                            values[pos] = rid;
-                            *replaced = true;
-                            return None;
-                        }
-                    }
+                if pos < keys.len() && keys.int_at(pos) == Some(key) {
+                    values[pos] = rid;
+                    *replaced = true;
+                    return None;
                 }
 
-                keys.insert(pos, Value::Int(key));
+                keys.insert_int(pos, key);
                 values.insert(pos, rid);
 
                 if keys.len() <= ORDER {
@@ -722,10 +1288,9 @@ impl BTree {
                 let mid = keys.len() / 2;
                 let right_keys = keys.split_off(mid);
                 let right_values = values.split_off(mid);
-                let mid_key = match &right_keys[0] {
-                    Value::Int(i) => *i,
-                    _ => unreachable!("int-keyed btree held non-int key"),
-                };
+                let mid_key = right_keys
+                    .int_at(0)
+                    .expect("int-keyed btree held non-int key");
                 let captured_next_leaf = match &self.nodes[node_id] {
                     Node::Leaf { next_leaf, .. } => *next_leaf,
                     _ => unreachable!(),
@@ -738,18 +1303,13 @@ impl BTree {
                     next_leaf: captured_next_leaf,
                 });
                 if let Node::Leaf { next_leaf, .. } = &mut self.nodes[node_id] {
-                    *next_leaf = Some(right_id);
+                    *next_leaf = OptNodeId::some(right_id);
                 }
 
                 Some((mid_key, right_id))
             }
             Node::Internal { keys, children } => {
-                // First child whose separator key is strictly greater than
-                // `key`. Same single-sided i64 match as `lookup_int`.
-                let pos = keys.partition_point(|k| match k {
-                    Value::Int(i) => *i <= key,
-                    _ => false,
-                });
+                let pos = keys.upper_bound_int(key);
                 let child_id = children[pos];
                 // Drop the borrow on self.nodes[node_id] before recursing.
 
@@ -759,18 +1319,13 @@ impl BTree {
                 // Re-borrow to insert the promoted key; possibly split.
                 let split_payload = match &mut self.nodes[node_id] {
                     Node::Internal { keys, children } => {
-                        keys.insert(pos, Value::Int(mid_key));
+                        keys.insert_int(pos, mid_key);
                         children.insert(pos + 1, new_child_id);
                         if keys.len() <= ORDER {
                             None
                         } else {
                             let mid = keys.len() / 2;
-                            let promote_key = match &keys[mid] {
-                                Value::Int(i) => *i,
-                                _ => unreachable!("int-keyed internal held non-int key"),
-                            };
-                            let right_keys: Vec<Value> = keys.drain(mid + 1..).collect();
-                            keys.truncate(mid);
+                            let (promote_key, right_keys) = keys.split_internal_int(mid);
                             let right_children: Vec<usize> = children.drain(mid + 1..).collect();
                             Some((promote_key, right_keys, right_children))
                         }
@@ -825,11 +1380,11 @@ impl BTree {
                 values,
                 next_leaf,
             } => {
-                let mut pos = keys.partition_point(|k| k < &key);
+                let mut pos = keys.partition_point_lt(&key);
 
                 if !replace_duplicate {
                     while pos < keys.len()
-                        && keys[pos] == key
+                        && keys.eq_value_at(pos, &key)
                         && (values[pos].page_id, values[pos].slot_index)
                             < (rid.page_id, rid.slot_index)
                     {
@@ -838,7 +1393,7 @@ impl BTree {
                 }
 
                 // Duplicate key — update in place.
-                if replace_duplicate && pos < keys.len() && keys[pos] == key {
+                if replace_duplicate && pos < keys.len() && keys.eq_value_at(pos, &key) {
                     values[pos] = rid;
                     *replaced = true;
                     if matches!(composite_check, CompositeInsertCheck::Pending) {
@@ -849,16 +1404,15 @@ impl BTree {
 
                 if matches!(composite_check, CompositeInsertCheck::Pending) {
                     let target_prefix = composite_prefix_bytes(&key);
-                    let left_same =
-                        pos > 0 && composite_prefix_bytes(&keys[pos - 1]) == target_prefix;
+                    let left_same = pos > 0 && keys.composite_prefix_at(pos - 1) == target_prefix;
                     let right_same =
-                        pos < keys.len() && composite_prefix_bytes(&keys[pos]) == target_prefix;
+                        pos < keys.len() && keys.composite_prefix_at(pos) == target_prefix;
                     *composite_check = if left_same || right_same {
                         CompositeInsertCheck::AlreadyPresent
                     } else if pos > 0 && pos < keys.len() {
                         CompositeInsertCheck::DefinitelyAbsent
                     } else if pos > 0 && pos == keys.len() {
-                        match *next_leaf {
+                        match next_leaf.get() {
                             None => CompositeInsertCheck::DefinitelyAbsent,
                             Some(nid) => CompositeInsertCheck::CheckNextLeaf(nid, key.clone()),
                         }
@@ -868,7 +1422,7 @@ impl BTree {
                     };
                 }
 
-                keys.insert(pos, key);
+                keys.insert_value(pos, key);
                 values.insert(pos, rid);
 
                 if keys.len() <= ORDER {
@@ -883,7 +1437,7 @@ impl BTree {
                 let mid = keys.len() / 2;
                 let right_keys = keys.split_off(mid);
                 let right_values = values.split_off(mid);
-                let mid_key = right_keys[0].clone();
+                let mid_key = right_keys.get_value(0);
                 let captured_next_leaf = *next_leaf;
                 // The borrow on self.nodes[node_id] ends here.
 
@@ -894,7 +1448,7 @@ impl BTree {
                     next_leaf: captured_next_leaf,
                 });
                 if let Node::Leaf { next_leaf, .. } = &mut self.nodes[node_id] {
-                    *next_leaf = Some(right_id);
+                    *next_leaf = OptNodeId::some(right_id);
                 }
 
                 Some((mid_key, right_id))
@@ -903,7 +1457,7 @@ impl BTree {
                 // Pick the child whose separator is strictly greater than
                 // `key`. We only need `pos` and `child_id` — drop the borrow
                 // before recursing.
-                let pos = keys.partition_point(|k| k <= &key);
+                let pos = keys.partition_point_le(&key);
                 let child_id = children[pos];
                 // Borrow on self.nodes[node_id] ends here.
 
@@ -922,15 +1476,13 @@ impl BTree {
                 // right-half runs after the borrow drops.
                 let split_payload = match &mut self.nodes[node_id] {
                     Node::Internal { keys, children } => {
-                        keys.insert(pos, mid_key);
+                        keys.insert_value(pos, mid_key);
                         children.insert(pos + 1, new_child_id);
                         if keys.len() <= ORDER {
                             None
                         } else {
                             let mid = keys.len() / 2;
-                            let promote_key = keys[mid].clone();
-                            let right_keys: Vec<Value> = keys.drain(mid + 1..).collect();
-                            keys.truncate(mid);
+                            let (promote_key, right_keys) = keys.split_internal(mid);
                             let right_children: Vec<usize> = children.drain(mid + 1..).collect();
                             Some((promote_key, right_keys, right_children))
                         }
@@ -965,16 +1517,14 @@ impl BTree {
         loop {
             match &self.nodes[node_id] {
                 Node::Leaf { keys, values, .. } => {
-                    return match keys.binary_search(key) {
+                    return match keys.binary_search_value(key) {
                         Ok(i) => Some(values[i]),
                         Err(_) => None,
                     };
                 }
                 Node::Internal { keys, children } => {
                     // First child whose separator is strictly greater than `key`.
-                    // `partition_point(p)` returns the first index where `p` is
-                    // false, so `|k| k <= key` finds the first `k > key`.
-                    let pos = keys.partition_point(|k| k <= key);
+                    let pos = keys.partition_point_le(key);
                     node_id = children[pos];
                 }
             }
@@ -990,7 +1540,7 @@ impl BTree {
         }
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator < key)];
+            node_id = children[keys.partition_point_lt(key)];
         }
 
         let mut matches = Vec::new();
@@ -1004,14 +1554,14 @@ impl BTree {
             else {
                 unreachable!("leaf chain pointed at an internal node");
             };
-            for (stored_key, rid) in keys.iter().zip(values) {
-                match stored_key.cmp(key) {
+            for (idx, rid) in values.iter().enumerate() {
+                match keys.cmp_value_at(idx, key) {
                     std::cmp::Ordering::Less => {}
                     std::cmp::Ordering::Equal => matches.push(*rid),
                     std::cmp::Ordering::Greater => return matches,
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         matches
     }
@@ -1025,7 +1575,7 @@ impl BTree {
         self.dirty = true;
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            node_id = children[keys.partition_point(|separator| separator < key)];
+            node_id = children[keys.partition_point_lt(key)];
         }
 
         let mut current = Some(node_id);
@@ -1036,13 +1586,10 @@ impl BTree {
                     values,
                     next_leaf,
                 } => (
-                    keys.iter()
-                        .zip(values)
-                        .position(|(stored_key, stored_rid)| {
-                            stored_key == key && *stored_rid == rid
-                        }),
-                    *next_leaf,
-                    keys.last().is_some_and(|stored_key| stored_key > key),
+                    (0..keys.len())
+                        .position(|idx| keys.eq_value_at(idx, key) && values[idx] == rid),
+                    next_leaf.get(),
+                    !keys.is_empty() && keys.cmp_value_at(keys.len() - 1, key).is_gt(),
                 ),
                 Node::Internal { .. } => unreachable!("leaf chain pointed at an internal node"),
             };
@@ -1088,8 +1635,20 @@ impl BTree {
             else {
                 unreachable!("leaf chain pointed at an internal node");
             };
-            pairs.extend(keys.iter().cloned().zip(values.iter().copied()));
-            current = *next_leaf;
+            match keys {
+                NodeKeys::Int(ints) => {
+                    pairs.extend(
+                        ints.iter()
+                            .copied()
+                            .map(Value::Int)
+                            .zip(values.iter().copied()),
+                    );
+                }
+                NodeKeys::Generic(generic) => {
+                    pairs.extend(generic.iter().cloned().zip(values.iter().copied()));
+                }
+            }
+            current = next_leaf.get();
         }
         pairs.sort_by(|(left_key, left_rid), (right_key, right_rid)| {
             left_key.cmp(right_key).then_with(|| {
@@ -1132,8 +1691,8 @@ impl BTree {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
             let pos = match start {
-                Bound::Included(v) => keys.partition_point(|k| k < v),
-                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Included(v) => keys.partition_point_lt(v),
+                Bound::Excluded(v) => keys.partition_point_le(v),
                 Bound::Unbounded => 0,
             };
             node_id = children[pos];
@@ -1150,13 +1709,13 @@ impl BTree {
                 break;
             };
             let lo = match start {
-                Bound::Included(v) => keys.partition_point(|k| k < v),
-                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Included(v) => keys.partition_point_lt(v),
+                Bound::Excluded(v) => keys.partition_point_le(v),
                 Bound::Unbounded => 0,
             };
             let hi = match end {
-                Bound::Included(v) => keys.partition_point(|k| k <= v),
-                Bound::Excluded(v) => keys.partition_point(|k| k < v),
+                Bound::Included(v) => keys.partition_point_le(v),
+                Bound::Excluded(v) => keys.partition_point_lt(v),
                 Bound::Unbounded => keys.len(),
             };
             if hi > lo {
@@ -1165,7 +1724,7 @@ impl BTree {
             if hi < keys.len() {
                 break;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         out
     }
@@ -1187,10 +1746,10 @@ impl BTree {
                         return lo;
                     }
                     let pos = match (bound, is_upper) {
-                        (Bound::Included(v), false) => keys.partition_point(|k| k < v),
-                        (Bound::Excluded(v), false) => keys.partition_point(|k| k <= v),
-                        (Bound::Included(v), true) => keys.partition_point(|k| k <= v),
-                        (Bound::Excluded(v), true) => keys.partition_point(|k| k < v),
+                        (Bound::Included(v), false) => keys.partition_point_lt(v),
+                        (Bound::Excluded(v), false) => keys.partition_point_le(v),
+                        (Bound::Included(v), true) => keys.partition_point_le(v),
+                        (Bound::Excluded(v), true) => keys.partition_point_lt(v),
                         (Bound::Unbounded, _) => unreachable!(),
                     };
                     let span = hi - lo;
@@ -1206,10 +1765,10 @@ impl BTree {
                         return lo;
                     }
                     let pos = match (bound, is_upper) {
-                        (Bound::Included(v), false) => keys.partition_point(|k| k < v),
-                        (Bound::Excluded(v), false) => keys.partition_point(|k| k <= v),
-                        (Bound::Included(v), true) => keys.partition_point(|k| k <= v),
-                        (Bound::Excluded(v), true) => keys.partition_point(|k| k < v),
+                        (Bound::Included(v), false) => keys.partition_point_lt(v),
+                        (Bound::Excluded(v), false) => keys.partition_point_le(v),
+                        (Bound::Included(v), true) => keys.partition_point_le(v),
+                        (Bound::Excluded(v), true) => keys.partition_point_lt(v),
                         (Bound::Unbounded, _) => unreachable!(),
                     };
                     return lo + (hi - lo) * (pos as f64 / n as f64);
@@ -1244,8 +1803,8 @@ impl BTree {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
             let pos = match start {
-                Bound::Included(v) => keys.partition_point(|k| k < v),
-                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Included(v) => keys.partition_point_lt(v),
+                Bound::Excluded(v) => keys.partition_point_le(v),
                 Bound::Unbounded => 0,
             };
             node_id = children[pos];
@@ -1263,13 +1822,13 @@ impl BTree {
             };
             visited_leaves += 1;
             let lo = match start {
-                Bound::Included(v) => keys.partition_point(|k| k < v),
-                Bound::Excluded(v) => keys.partition_point(|k| k <= v),
+                Bound::Included(v) => keys.partition_point_lt(v),
+                Bound::Excluded(v) => keys.partition_point_le(v),
                 Bound::Unbounded => 0,
             };
             let hi = match end {
-                Bound::Included(v) => keys.partition_point(|k| k <= v),
-                Bound::Excluded(v) => keys.partition_point(|k| k < v),
+                Bound::Included(v) => keys.partition_point_le(v),
+                Bound::Excluded(v) => keys.partition_point_lt(v),
                 Bound::Unbounded => keys.len(),
             };
             if hi > lo {
@@ -1282,7 +1841,7 @@ impl BTree {
             if count >= walk_cap || visited_leaves >= max_leaves {
                 break;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         if reached_end {
             return BoundedRangeEstimate {
@@ -1447,7 +2006,7 @@ impl BTree {
                         }
                     }
                 }
-                current = *next_leaf;
+                current = next_leaf.get();
             }
         }
 
@@ -1490,12 +2049,13 @@ impl BTree {
                 false
             }
             Node::Leaf { keys, values, .. } => {
-                for (key, rid) in keys.iter().zip(values).rev() {
+                for idx in (0..keys.len()).rev() {
+                    let rid = values[idx];
                     *visited_scalars += 1;
                     if reverse_group
                         .current_key
                         .as_ref()
-                        .is_some_and(|current| current != key)
+                        .is_some_and(|current| !keys.eq_value_at(idx, current))
                     {
                         if flush_reverse_key_group(
                             &mut reverse_group.rids,
@@ -1505,9 +2065,9 @@ impl BTree {
                         ) {
                             return true;
                         }
-                        reverse_group.current_key = Some(key.clone());
+                        reverse_group.current_key = Some(keys.get_value(idx));
                     } else if reverse_group.current_key.is_none() {
-                        reverse_group.current_key = Some(key.clone());
+                        reverse_group.current_key = Some(keys.get_value(idx));
                     }
                     // Reverse traversal sees the largest RID first. Only the
                     // smallest `offset + remaining limit` RIDs can contribute
@@ -1518,7 +2078,7 @@ impl BTree {
                     if reverse_group.rids.len() == group_window {
                         let _ = reverse_group.rids.pop_front();
                     }
-                    reverse_group.rids.push_back(*rid);
+                    reverse_group.rids.push_back(rid);
                     reverse_group.peak = reverse_group.peak.max(reverse_group.rids.len());
                     debug_assert!(reverse_group.rids.len() <= group_window);
                 }
@@ -1553,26 +2113,22 @@ impl BTree {
         let mut node_id = self.root;
         loop {
             match &self.nodes[node_id] {
-                Node::Leaf { keys, values, .. } => {
-                    // Binary search with single-sided discriminant match.
-                    // On a well-typed int index this compiles down to a
-                    // straight `i64::cmp` loop because LLVM speculates the
-                    // match arm.
-                    let result = keys.binary_search_by(|k| match k {
-                        Value::Int(i) => i.cmp(&key),
-                        _ => std::cmp::Ordering::Less,
-                    });
-                    return match result {
-                        Ok(i) => Some(values[i]),
-                        Err(_) => None,
-                    };
-                }
+                Node::Leaf { keys, values, .. } => match keys {
+                    NodeKeys::Int(keys) => return lookup_int_leaf(keys, values, key),
+                    NodeKeys::Generic(keys) => {
+                        let result = keys.binary_search_by(|k| match k {
+                            Value::Int(i) => i.cmp(&key),
+                            other => cmp_int_with_value(key, other).reverse(),
+                        });
+                        return match result {
+                            Ok(i) => Some(values[i]),
+                            Err(_) => None,
+                        };
+                    }
+                },
                 Node::Internal { keys, children } => {
                     // First child whose separator is strictly greater than `key`.
-                    let pos = keys.partition_point(|k| match k {
-                        Value::Int(i) => *i <= key,
-                        _ => false,
-                    });
+                    let pos = keys.upper_bound_int(key);
                     node_id = children[pos];
                 }
             }
@@ -1587,8 +2143,7 @@ impl BTree {
     /// `delete_by_filter` (~3300 rows per iteration × 3 iterations × ~12
     /// comparisons per descent = ~120K dispatch-heavy comparisons) that's a
     /// measurable fraction of the total. This fast path takes the key as a
-    /// raw `i64` and uses single-sided discriminant matching so LLVM can
-    /// compile the binary-search loop down to a straight `i64::cmp`.
+    /// raw `i64` and uses branchless `i64` search on compact integer nodes.
     ///
     /// Returns `true` if the key was found and removed.
     #[inline]
@@ -1599,25 +2154,28 @@ impl BTree {
         self.dirty = true;
         let mut node_id = self.root;
         loop {
-            // Walk internal nodes via single-sided comparison.
             match &self.nodes[node_id] {
                 Node::Internal { keys, children } => {
-                    let pos = keys.partition_point(|k| match k {
-                        Value::Int(i) => *i <= key,
-                        _ => false,
-                    });
+                    let pos = keys.upper_bound_int(key);
                     node_id = children[pos];
                     continue;
                 }
                 Node::Leaf { .. } => {}
             }
-            // Leaf: binary search then remove.
             if let Node::Leaf { keys, values, .. } = &mut self.nodes[node_id] {
-                let result = keys.binary_search_by(|k| match k {
-                    Value::Int(i) => i.cmp(&key),
-                    _ => std::cmp::Ordering::Less,
-                });
-                if let Ok(pos) = result {
+                let pos = match keys {
+                    NodeKeys::Int(ints) => {
+                        let p = lower_bound_i64(ints, key);
+                        (p < ints.len() && ints[p] == key).then_some(p)
+                    }
+                    NodeKeys::Generic(generic) => generic
+                        .binary_search_by(|k| match k {
+                            Value::Int(i) => i.cmp(&key),
+                            _ => std::cmp::Ordering::Less,
+                        })
+                        .ok(),
+                };
+                if let Some(pos) = pos {
                     keys.remove(pos);
                     values.remove(pos);
                     // Unique int column index (Raw, one entry per key).
@@ -1682,22 +2240,15 @@ impl BTree {
             {
                 // Skip leaves whose highest key is strictly below the next
                 // delete target.
-                if let Some(Value::Int(last)) = keys.last() {
-                    if *last < sorted_keys[key_cursor] {
-                        current = *next_leaf;
+                if let Some(last) = keys.last_int() {
+                    if last < sorted_keys[key_cursor] {
+                        current = next_leaf.get();
                         continue;
                     }
                 }
                 let mut write = 0usize;
                 for read in 0..keys.len() {
-                    // Pull the int key out of the Value wrapper. Non-int
-                    // keys shouldn't appear on an int index, but keep them
-                    // defensively — they're impossible to match against an
-                    // `i64` cursor anyway.
-                    let k_opt = match &keys[read] {
-                        Value::Int(i) => Some(*i),
-                        _ => None,
-                    };
+                    let k_opt = keys.int_at(read);
 
                     // Advance cursor past any delete-keys smaller than the
                     // current leaf key. Those were either in a previous
@@ -1728,7 +2279,7 @@ impl BTree {
                 }
                 keys.truncate(write);
                 values.truncate(write);
-                *next_leaf
+                next_leaf.get()
             } else {
                 break;
             };
@@ -1780,39 +2331,42 @@ impl BTree {
             } = &mut self.nodes[nid]
             {
                 if keys.is_empty() {
-                    *next_leaf
+                    next_leaf.get()
                 } else if keys
-                    .last()
-                    .is_some_and(|last| last < &sorted_keys[key_cursor])
+                    .cmp_value_at(keys.len() - 1, &sorted_keys[key_cursor])
+                    .is_lt()
                 {
                     if is_composite {
                         if let Some(pending) = pending_deleted_prefix.take() {
-                            if composite_prefix_bytes(&keys[0]) != pending.as_slice() {
+                            if keys.composite_prefix_at(0) != pending.as_slice() {
                                 distinct_removed += 1;
                             }
                         }
-                        let last_pfx = composite_prefix_bytes(keys.last().unwrap());
+                        let last_pfx = keys.composite_prefix_at(keys.len() - 1);
                         if last_pfx == composite_prefix_bytes(&sorted_keys[key_cursor]) {
                             last_surviving_prefix = Some(last_pfx.to_vec());
                         } else {
                             last_surviving_prefix = None;
                         }
                     }
-                    *next_leaf
+                    next_leaf.get()
                 } else {
                     let mut write = 0usize;
                     let mut prev_surviving_in_leaf: Option<usize> = None;
 
                     for read in 0..keys.len() {
-                        while key_cursor < sorted_keys.len() && sorted_keys[key_cursor] < keys[read]
+                        while key_cursor < sorted_keys.len()
+                            && keys.cmp_value_at(read, &sorted_keys[key_cursor]).is_gt()
                         {
                             key_cursor += 1;
                         }
-                        if key_cursor < sorted_keys.len() && sorted_keys[key_cursor] == keys[read] {
+                        if key_cursor < sorted_keys.len()
+                            && keys.eq_value_at(read, &sorted_keys[key_cursor])
+                        {
                             if is_composite {
-                                let del_prefix = composite_prefix_bytes(&keys[read]);
+                                let del_prefix = keys.composite_prefix_at(read);
                                 let already_survived = match prev_surviving_in_leaf {
-                                    Some(idx) => composite_prefix_bytes(&keys[idx]) == del_prefix,
+                                    Some(idx) => keys.composite_prefix_at(idx) == del_prefix,
                                     None => last_surviving_prefix.as_deref() == Some(del_prefix),
                                 };
                                 if !already_survived
@@ -1831,7 +2385,7 @@ impl BTree {
 
                         if is_composite {
                             if let Some(pending) = pending_deleted_prefix.take() {
-                                if composite_prefix_bytes(&keys[read]) != pending.as_slice() {
+                                if keys.composite_prefix_at(read) != pending.as_slice() {
                                     distinct_removed += 1;
                                 }
                             }
@@ -1847,7 +2401,7 @@ impl BTree {
                     values.truncate(write);
 
                     if is_composite && write > 0 {
-                        let last_pfx = composite_prefix_bytes(&keys[write - 1]);
+                        let last_pfx = keys.composite_prefix_at(write - 1);
                         if key_cursor < sorted_keys.len()
                             && last_pfx == composite_prefix_bytes(&sorted_keys[key_cursor])
                         {
@@ -1856,7 +2410,7 @@ impl BTree {
                             last_surviving_prefix = None;
                         }
                     }
-                    *next_leaf
+                    next_leaf.get()
                 }
             } else {
                 break;
@@ -1888,10 +2442,10 @@ impl BTree {
                 Node::Leaf {
                     keys, next_leaf, ..
                 } => {
-                    if let Some(first) = keys.first() {
-                        return Some(first.clone());
+                    if let Some(first) = keys.first_value() {
+                        return Some(first);
                     }
-                    start_leaf = *next_leaf;
+                    start_leaf = next_leaf.get();
                 }
                 Node::Internal { .. } => return None,
             }
@@ -1947,7 +2501,7 @@ impl BTree {
                 break;
             }
             let old_next_leaf = match &self.nodes[nid] {
-                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Leaf { next_leaf, .. } => next_leaf.get(),
                 Node::Internal { .. } => break,
             };
             let upper_key = self.first_non_empty_leaf_key(old_next_leaf);
@@ -1960,8 +2514,8 @@ impl BTree {
             if !has_entries {
                 if is_composite {
                     if let Node::Leaf { keys, .. } = &self.nodes[nid] {
-                        if let Some(last) = keys.last() {
-                            prev_leaf_last_prefix = Some(composite_prefix_bytes(last).to_vec());
+                        if let Some(last) = keys.last_composite_prefix() {
+                            prev_leaf_last_prefix = Some(last.to_vec());
                         }
                     }
                 }
@@ -1970,7 +2524,9 @@ impl BTree {
             }
 
             let (old_keys, old_values) = match &mut self.nodes[nid] {
-                Node::Leaf { keys, values, .. } => (std::mem::take(keys), std::mem::take(values)),
+                Node::Leaf { keys, values, .. } => {
+                    (std::mem::take(keys).into_values(), std::mem::take(values))
+                }
                 Node::Internal { .. } => break,
             };
             let mut merged_keys = Vec::with_capacity(old_keys.len() + 16);
@@ -2070,9 +2626,9 @@ impl BTree {
 
             if merged_keys.len() <= ORDER {
                 self.nodes[nid] = Node::Leaf {
-                    keys: merged_keys,
+                    keys: NodeKeys::from_values(merged_keys),
                     values: merged_values,
-                    next_leaf: old_next_leaf,
+                    next_leaf: OptNodeId::from_opt(old_next_leaf),
                 };
             } else {
                 // Split evenly into chunks of at most ORDER (targeting ~75% fill
@@ -2097,23 +2653,23 @@ impl BTree {
                     }
                     let id = self.nodes.len();
                     self.nodes.push(Node::Leaf {
-                        keys: ck,
+                        keys: NodeKeys::from_values(ck),
                         values: cv,
-                        next_leaf: None,
+                        next_leaf: OptNodeId::NONE,
                     });
                     tail_ids.push(id);
                 }
 
                 let first_next = tail_ids.first().copied().or(old_next_leaf);
                 self.nodes[nid] = Node::Leaf {
-                    keys: first_keys,
+                    keys: NodeKeys::from_values(first_keys),
                     values: first_vals,
-                    next_leaf: first_next,
+                    next_leaf: OptNodeId::from_opt(first_next),
                 };
                 for idx in 0..tail_ids.len() {
                     let next = tail_ids.get(idx + 1).copied().or(old_next_leaf);
                     if let Node::Leaf { next_leaf, .. } = &mut self.nodes[tail_ids[idx]] {
-                        *next_leaf = next;
+                        *next_leaf = OptNodeId::from_opt(next);
                     }
                 }
             }
@@ -2133,15 +2689,15 @@ impl BTree {
         let mut cur = Some(leftmost);
         while let Some(id) = cur {
             let next = match &self.nodes[id] {
-                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Leaf { next_leaf, .. } => next_leaf.get(),
                 Node::Internal { .. } => break,
             };
             let node = std::mem::replace(
                 &mut self.nodes[id],
                 Node::Leaf {
-                    keys: Vec::new(),
+                    keys: NodeKeys::new_generic(),
                     values: Vec::new(),
-                    next_leaf: None,
+                    next_leaf: OptNodeId::NONE,
                 },
             );
             if let Node::Leaf { keys, values, .. } = node {
@@ -2149,7 +2705,7 @@ impl BTree {
                     new_nodes.push(Node::Leaf {
                         keys,
                         values,
-                        next_leaf: None,
+                        next_leaf: OptNodeId::NONE,
                     });
                 }
             }
@@ -2158,9 +2714,9 @@ impl BTree {
 
         if new_nodes.is_empty() {
             new_nodes.push(Node::Leaf {
-                keys: Vec::new(),
+                keys: NodeKeys::new_int(),
                 values: Vec::new(),
-                next_leaf: None,
+                next_leaf: OptNodeId::NONE,
             });
             self.nodes = new_nodes;
             self.root = 0;
@@ -2174,8 +2730,12 @@ impl BTree {
                 keys, next_leaf, ..
             } = node
             {
-                *next_leaf = if i + 1 < n_leaves { Some(i + 1) } else { None };
-                level.push((keys[0].clone(), i));
+                *next_leaf = if i + 1 < n_leaves {
+                    OptNodeId::some(i + 1)
+                } else {
+                    OptNodeId::NONE
+                };
+                level.push((keys.get_value(0), i));
             }
         }
 
@@ -2202,7 +2762,10 @@ impl BTree {
                     children.push(child_id);
                 }
                 let internal_id = new_nodes.len();
-                new_nodes.push(Node::Internal { keys, children });
+                new_nodes.push(Node::Internal {
+                    keys: NodeKeys::from_values(keys),
+                    children,
+                });
                 next_level.push((first_key, internal_id));
             }
             level = next_level;
@@ -2232,22 +2795,22 @@ impl BTree {
                 } = &mut self.nodes[node_id]
                 {
                     // Mission D1: binary search the leaf for an exact match.
-                    if let Ok(pos) = keys.binary_search(key) {
+                    if let Ok(pos) = keys.binary_search_value(key) {
                         keys.remove(pos);
                         values.remove(pos);
                         hit = true;
                         if is_composite {
                             let target_prefix = composite_prefix_bytes(key);
                             let left_same =
-                                pos > 0 && composite_prefix_bytes(&keys[pos - 1]) == target_prefix;
-                            let right_same = pos < keys.len()
-                                && composite_prefix_bytes(&keys[pos]) == target_prefix;
+                                pos > 0 && keys.composite_prefix_at(pos - 1) == target_prefix;
+                            let right_same =
+                                pos < keys.len() && keys.composite_prefix_at(pos) == target_prefix;
                             delete_outcome = if left_same || right_same {
                                 DeletePrefixOutcome::StillPresent
                             } else if pos > 0 && pos < keys.len() {
                                 DeletePrefixOutcome::Gone
                             } else if pos > 0 && pos == keys.len() {
-                                match *next_leaf {
+                                match next_leaf.get() {
                                     None => DeletePrefixOutcome::Gone,
                                     Some(nid) => DeletePrefixOutcome::CheckNextLeaf(nid),
                                 }
@@ -2262,7 +2825,7 @@ impl BTree {
             match &self.nodes[node_id] {
                 Node::Internal { keys, children } => {
                     // Mission D1: binary search for child descent.
-                    let pos = keys.partition_point(|k| k <= key);
+                    let pos = keys.partition_point_le(key);
                     node_id = children[pos];
                 }
                 _ => unreachable!(),
@@ -2334,8 +2897,8 @@ impl BTree {
                     // Inclusive seeks must also find duplicates straddling
                     // leaves, including a key equal to an internal separator.
                     let pos = match start {
-                        Bound::Included(value) => keys.partition_point(|key| key < value),
-                        Bound::Excluded(value) => keys.partition_point(|key| key <= value),
+                        Bound::Included(value) => keys.partition_point_lt(value),
+                        Bound::Excluded(value) => keys.partition_point_le(value),
                         Bound::Unbounded => 0,
                     };
                     node_id = children[pos];
@@ -2349,34 +2912,34 @@ impl BTree {
                         let first = match start {
                             Bound::Unbounded => 0,
                             Bound::Included(value) => {
-                                if &keys[0] >= value {
+                                if keys.cmp_value_at(0, value).is_ge() {
                                     0
                                 } else {
-                                    keys.partition_point(|key| key < value)
+                                    keys.partition_point_lt(value)
                                 }
                             }
                             Bound::Excluded(value) => {
-                                if &keys[0] > value {
+                                if keys.cmp_value_at(0, value).is_gt() {
                                     0
                                 } else {
-                                    keys.partition_point(|key| key <= value)
+                                    keys.partition_point_le(value)
                                 }
                             }
                         };
                         let last_excl = match end {
                             Bound::Unbounded => keys.len(),
                             Bound::Included(value) => {
-                                if &keys[keys.len() - 1] <= value {
+                                if keys.cmp_value_at(keys.len() - 1, value).is_le() {
                                     keys.len()
                                 } else {
-                                    keys.partition_point(|key| key <= value)
+                                    keys.partition_point_le(value)
                                 }
                             }
                             Bound::Excluded(value) => {
-                                if &keys[keys.len() - 1] < value {
+                                if keys.cmp_value_at(keys.len() - 1, value).is_lt() {
                                     keys.len()
                                 } else {
-                                    keys.partition_point(|key| key < value)
+                                    keys.partition_point_lt(value)
                                 }
                             }
                         };
@@ -2387,8 +2950,10 @@ impl BTree {
                             } else {
                                 let begin = first + remaining_skip;
                                 remaining_skip = 0;
-                                for index in begin..last_excl {
-                                    if visit(&keys[index], values[index])?.is_break() {
+                                for (offset, &rid) in values[begin..last_excl].iter().enumerate() {
+                                    let index = begin + offset;
+                                    if keys.with_value_at(index, |val| visit(val, rid))?.is_break()
+                                    {
                                         return Ok(());
                                     }
                                 }
@@ -2398,8 +2963,8 @@ impl BTree {
                             return Ok(());
                         }
                     }
-                    match next_leaf {
-                        Some(next) => node_id = *next,
+                    match next_leaf.get() {
+                        Some(next) => node_id = next,
                         None => return Ok(()),
                     }
                 }
@@ -2450,13 +3015,13 @@ impl BTree {
                 }
                 let lo_child = match start {
                     Bound::Unbounded => 0,
-                    Bound::Included(value) => keys.partition_point(|sep| sep < value),
-                    Bound::Excluded(value) => keys.partition_point(|sep| sep <= value),
+                    Bound::Included(value) => keys.partition_point_lt(value),
+                    Bound::Excluded(value) => keys.partition_point_le(value),
                 };
                 let hi_child = match end {
                     Bound::Unbounded => children.len() - 1,
-                    Bound::Included(value) => keys.partition_point(|sep| sep <= value),
-                    Bound::Excluded(value) => keys.partition_point(|sep| sep < value),
+                    Bound::Included(value) => keys.partition_point_le(value),
+                    Bound::Excluded(value) => keys.partition_point_lt(value),
                 };
                 if lo_child > hi_child {
                     return Ok(ControlFlow::Continue(()));
@@ -2485,17 +3050,17 @@ impl BTree {
                 let lo = match start {
                     Bound::Unbounded => 0,
                     Bound::Included(value) => {
-                        if &keys[0] >= value {
+                        if keys.cmp_value_at(0, value).is_ge() {
                             0
                         } else {
-                            keys.partition_point(|key| key < value)
+                            keys.partition_point_lt(value)
                         }
                     }
                     Bound::Excluded(value) => {
-                        if &keys[0] > value {
+                        if keys.cmp_value_at(0, value).is_gt() {
                             0
                         } else {
-                            keys.partition_point(|key| key <= value)
+                            keys.partition_point_le(value)
                         }
                     }
                 };
@@ -2505,17 +3070,17 @@ impl BTree {
                 let hi = match end {
                     Bound::Unbounded => keys.len(),
                     Bound::Included(value) => {
-                        if &keys[keys.len() - 1] <= value {
+                        if keys.cmp_value_at(keys.len() - 1, value).is_le() {
                             keys.len()
                         } else {
-                            keys.partition_point(|key| key <= value)
+                            keys.partition_point_le(value)
                         }
                     }
                     Bound::Excluded(value) => {
-                        if &keys[keys.len() - 1] < value {
+                        if keys.cmp_value_at(keys.len() - 1, value).is_lt() {
                             keys.len()
                         } else {
-                            keys.partition_point(|key| key < value)
+                            keys.partition_point_lt(value)
                         }
                     }
                 };
@@ -2538,7 +3103,10 @@ impl BTree {
                 let rev_hi = hi - *remaining_skip;
                 *remaining_skip = 0;
                 for index in (lo..rev_hi).rev() {
-                    if visit(&keys[index], values[index])?.is_break() {
+                    if keys
+                        .with_value_at(index, |val| visit(val, values[index]))?
+                        .is_break()
+                    {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
@@ -2617,7 +3185,7 @@ impl BTree {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
             // Mission D1: binary search for child descent.
-            let pos = keys.partition_point(|k| k <= start);
+            let pos = keys.partition_point_le(start);
             node_id = children[pos];
         }
 
@@ -2634,19 +3202,19 @@ impl BTree {
                     next_leaf,
                 } => {
                     let mut done = false;
-                    for (i, k) in keys.iter().enumerate() {
-                        if k > &end {
+                    for (i, &rid) in values.iter().enumerate() {
+                        if keys.cmp_value_at(i, &end).is_gt() {
                             done = true;
                             break;
                         }
-                        if k >= &start {
-                            results.push((k.clone(), values[i]));
+                        if keys.cmp_value_at(i, &start).is_ge() {
+                            results.push((keys.get_value(i), rid));
                         }
                     }
                     if done {
                         break;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -2658,7 +3226,7 @@ impl BTree {
     pub fn range_from(&self, start: &Value) -> Vec<(Value, RowId)> {
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            let pos = keys.partition_point(|k| k <= start);
+            let pos = keys.partition_point_le(start);
             node_id = children[pos];
         }
         let start = start.clone();
@@ -2671,12 +3239,12 @@ impl BTree {
                     values,
                     next_leaf,
                 } => {
-                    for (i, k) in keys.iter().enumerate() {
-                        if k >= &start {
-                            results.push((k.clone(), values[i]));
+                    for (i, &rid) in values.iter().enumerate() {
+                        if keys.cmp_value_at(i, &start).is_ge() {
+                            results.push((keys.get_value(i), rid));
                         }
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -2702,17 +3270,17 @@ impl BTree {
                     next_leaf,
                 } => {
                     let mut done = false;
-                    for (i, k) in keys.iter().enumerate() {
-                        if k > &end {
+                    for (i, &rid) in values.iter().enumerate() {
+                        if keys.cmp_value_at(i, &end).is_gt() {
                             done = true;
                             break;
                         }
-                        results.push((k.clone(), values[i]));
+                        results.push((keys.get_value(i), rid));
                     }
                     if done {
                         break;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -2904,7 +3472,7 @@ impl BTree {
         }
         let mut node_id = self.root;
         while let Node::Internal { keys, children } = &self.nodes[node_id] {
-            let pos = keys.partition_point(|k| k < start);
+            let pos = keys.partition_point_lt(start);
             node_id = children[pos];
         }
         let mut count = 0usize;
@@ -2914,8 +3482,8 @@ impl BTree {
                 Node::Leaf {
                     keys, next_leaf, ..
                 } => {
-                    let lo = keys.partition_point(|k| k < start);
-                    let hi = keys.partition_point(|k| k <= end);
+                    let lo = keys.partition_point_lt(start);
+                    let hi = keys.partition_point_le(end);
                     if hi > lo {
                         count = count.saturating_add(hi - lo);
                         if count >= cap {
@@ -2925,7 +3493,7 @@ impl BTree {
                     if hi < keys.len() {
                         return count;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -2976,7 +3544,7 @@ impl BTree {
                     keys, next_leaf, ..
                 } => {
                     count += keys.len();
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3064,9 +3632,7 @@ impl BTree {
                 Node::Internal { keys, children } => {
                     buf.push(NODE_TAG_INTERNAL);
                     buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-                    for k in keys {
-                        write_value(&mut buf, k);
-                    }
+                    keys.write_all(&mut buf);
                     buf.extend_from_slice(&(children.len() as u32).to_le_bytes());
                     for &c in children {
                         buf.extend_from_slice(&(c as u32).to_le_bytes());
@@ -3079,19 +3645,17 @@ impl BTree {
                 } => {
                     buf.push(NODE_TAG_LEAF);
                     buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-                    for k in keys {
-                        write_value(&mut buf, k);
-                    }
+                    keys.write_all(&mut buf);
                     // values align 1:1 with keys, so we don't repeat the
                     // count — caller reads `n_keys` rids.
                     for rid in values {
                         buf.extend_from_slice(&rid.page_id.to_le_bytes());
                         buf.extend_from_slice(&rid.slot_index.to_le_bytes());
                     }
-                    match next_leaf {
+                    match next_leaf.get() {
                         Some(nid) => {
                             buf.push(1);
-                            buf.extend_from_slice(&(*nid as u32).to_le_bytes());
+                            buf.extend_from_slice(&(nid as u32).to_le_bytes());
                         }
                         None => {
                             buf.push(0);
@@ -3243,10 +3807,7 @@ impl BTree {
                         (buf.len() - pos).saturating_sub(4),
                         "internal key",
                     )?;
-                    let mut keys = Vec::with_capacity(n_keys);
-                    for _ in 0..n_keys {
-                        keys.push(read_value(&buf, &mut pos)?);
-                    }
+                    let keys = NodeKeys::read_from_buf(&buf, &mut pos, n_keys)?;
                     let n_children = read_u32(&buf, &mut pos)? as usize;
                     check_serialized_count(n_children, 4, buf.len() - pos, "child")?;
                     let mut children = Vec::with_capacity(n_children);
@@ -3264,10 +3825,7 @@ impl BTree {
                         (buf.len() - pos).saturating_sub(1),
                         "leaf key",
                     )?;
-                    let mut keys = Vec::with_capacity(n_keys);
-                    for _ in 0..n_keys {
-                        keys.push(read_value(&buf, &mut pos)?);
-                    }
+                    let keys = NodeKeys::read_from_buf(&buf, &mut pos, n_keys)?;
                     let mut values = Vec::with_capacity(n_keys);
                     for _ in 0..n_keys {
                         let page_id = read_u32(&buf, &mut pos)?;
@@ -3279,9 +3837,16 @@ impl BTree {
                     }
                     let has_next = read_u8(&buf, &mut pos)? != 0;
                     let next_leaf = if has_next {
-                        Some(read_u32(&buf, &mut pos)? as usize)
+                        let raw = read_u32(&buf, &mut pos)?;
+                        if raw as usize >= n_nodes {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("btree next_leaf index {raw} out of range ({n_nodes})"),
+                            ));
+                        }
+                        OptNodeId::some(raw as usize)
                     } else {
-                        None
+                        OptNodeId::NONE
                     };
                     nodes.push(Node::Leaf {
                         keys,
@@ -5908,6 +6473,155 @@ mod tests {
                     "composite desc start={start:?} end={end:?}"
                 );
             }
+        }
+        cleanup(&bt);
+    }
+
+    #[test]
+    fn test_lookup_int_compact_nodes_and_branchless_bounds() {
+        // 1. Exhaustive verification of branchless lower_bound_i64 / upper_bound_i64
+        // against std slice::partition_point across empty, odd, even, duplicate, and
+        // extreme-value slices.
+        let slices: &[&[i64]] = &[
+            &[],
+            &[0],
+            &[i64::MIN, i64::MAX],
+            &[-10, -5, 0, 5, 10],
+            &[1, 2, 2, 2, 3, 4, 4, 9],
+            &[1, 3, 5, 7, 9, 11, 13, 15, 17],
+        ];
+        let probes = [
+            i64::MIN,
+            i64::MIN + 1,
+            -11,
+            -10,
+            -6,
+            -5,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            8,
+            9,
+            10,
+            15,
+            17,
+            18,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for s in slices {
+            for &p in &probes {
+                assert_eq!(
+                    lower_bound_i64(s, p),
+                    s.partition_point(|&k| k < p),
+                    "lower_bound mismatch for slice={s:?} target={p}"
+                );
+                assert_eq!(
+                    upper_bound_i64(s, p),
+                    s.partition_point(|&k| k <= p),
+                    "upper_bound mismatch for slice={s:?} target={p}"
+                );
+            }
+        }
+
+        // 2. cmp_int_with_value must match Value::Int(a).cmp(&b) across all Value variants.
+        let targets = [
+            Value::Empty,
+            Value::Int(i64::MIN),
+            Value::Int(-1),
+            Value::Int(0),
+            Value::Int(42),
+            Value::Int(i64::MAX),
+            Value::Float(f64::NEG_INFINITY),
+            Value::Float(-0.0),
+            Value::Float(0.0),
+            Value::Float(42.0),
+            Value::Float(42.5),
+            Value::Float(f64::INFINITY),
+            Value::Float(f64::NAN),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Str("42".into()),
+            Value::DateTime(-1),
+            Value::DateTime(0),
+            Value::DateTime(42),
+            Value::Uuid([0u8; 16]),
+            Value::Bytes(vec![1, 2, 3]),
+            Value::Json(vec![0u8].into()),
+        ];
+        for a in [i64::MIN, -1, 0, 42, i64::MAX] {
+            for b in &targets {
+                assert_eq!(
+                    cmp_int_with_value(a, b),
+                    Value::Int(a).cmp(b),
+                    "cmp_int_with_value({a}, {b:?}) diverged from Value::Ord"
+                );
+            }
+        }
+
+        // 3. Pure-int tree stays compact across insert_int, save, and load, and
+        // seamlessly promotes to Generic if a mixed-type key arrives.
+        let mut bt = temp_btree("compact_int");
+        let n = if cfg!(miri) { 300i64 } else { 1500i64 };
+        for i in 0..n {
+            bt.insert_int(
+                i * 3,
+                RowId {
+                    page_id: (i / 100) as u32 + 1,
+                    slot_index: (i % 100) as u16,
+                },
+            );
+        }
+        assert!(bt.nodes.iter().all(|node| match node {
+            Node::Internal { keys, .. } | Node::Leaf { keys, .. } => {
+                matches!(keys, NodeKeys::Int(_))
+            }
+        }));
+        bt.save().unwrap();
+        let mut reloaded = BTree::load(bt.file_path()).unwrap();
+        assert!(reloaded.nodes.iter().all(|node| match node {
+            Node::Internal { keys, .. } | Node::Leaf { keys, .. } => {
+                matches!(keys, NodeKeys::Int(_))
+            }
+        }));
+        for i in 0..n {
+            let expected = Some(RowId {
+                page_id: (i / 100) as u32 + 1,
+                slot_index: (i % 100) as u16,
+            });
+            assert_eq!(reloaded.lookup_int(i * 3), expected);
+            assert_eq!(reloaded.lookup(&Value::Int(i * 3)), expected);
+            assert_eq!(reloaded.lookup_int(i * 3 + 1), None);
+        }
+        // Cross-type lookup (Float/DateTime) against compact Int nodes matches Value::Ord.
+        assert_eq!(
+            reloaded.lookup(&Value::Float(9.0)),
+            reloaded.lookup(&Value::Int(9))
+        );
+        assert_eq!(
+            reloaded.lookup(&Value::DateTime(9)),
+            reloaded.lookup(&Value::Int(9))
+        );
+        // Mixed-type insert promotes the touched node cleanly without losing any key.
+        reloaded.insert(
+            Value::Str("mixed".into()),
+            RowId {
+                page_id: 99,
+                slot_index: 1,
+            },
+        );
+        assert_eq!(
+            reloaded.lookup(&Value::Str("mixed".into())),
+            Some(RowId {
+                page_id: 99,
+                slot_index: 1,
+            })
+        );
+        for i in 0..n {
+            assert!(reloaded.lookup_int(i * 3).is_some());
         }
         cleanup(&bt);
     }
