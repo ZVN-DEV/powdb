@@ -1847,7 +1847,6 @@ impl Catalog {
                                     tbl.schema.columns.iter().position(|c| c.name == col_name)
                                 {
                                     let mut old_schema = tbl.schema.clone();
-                                    let has_rows = tbl.heap.has_rows()?;
                                     let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                     tbl.schema.columns.remove(idx);
                                     for (i, c) in tbl.schema.columns.iter_mut().enumerate() {
@@ -1857,20 +1856,23 @@ impl Catalog {
                                     if rewritten {
                                         old_schema = tbl.schema.clone();
                                     }
-                                    if has_rows {
-                                        let fill = vec![Value::Empty; tbl.schema.columns.len()];
-                                        let data_dir = self.data_dir.clone();
-                                        tbl.rewrite_rows_for_schema_change(
-                                            &old_schema,
-                                            &fill,
-                                            &data_dir,
-                                        )
-                                        .map_err(|error| {
-                                            StorageError::WalReplay(format!(
-                                                "table '{table_name}': drop column rewrite failed: {error}"
-                                            ))
-                                        })?;
-                                    }
+                                    // Always rewrite, even with no rows: the rewrite is
+                                    // also where every surviving index re-reads its
+                                    // column position by name, and a drop shifts every
+                                    // column after the dropped one. Same as the live
+                                    // `alter_table_drop_column`.
+                                    let fill = vec![Value::Empty; tbl.schema.columns.len()];
+                                    let data_dir = self.data_dir.clone();
+                                    tbl.rewrite_rows_for_schema_change(
+                                        &old_schema,
+                                        &fill,
+                                        &data_dir,
+                                    )
+                                    .map_err(|error| {
+                                        StorageError::WalReplay(format!(
+                                            "table '{table_name}': drop column rewrite failed: {error}"
+                                        ))
+                                    })?;
                                 }
                                 if rec.lsn > 0 {
                                     tbl.heap.stamp_all_pages_min_lsn(rec.lsn).map_err(|error| {
