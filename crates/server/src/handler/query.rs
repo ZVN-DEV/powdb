@@ -105,10 +105,8 @@ async fn acquire_inline_reader_permit(
                 }
             }
         }
-        if !tx_gate.write_batcher.is_gate_busy() {
-            if let Ok(permit) = tx_gate.try_acquire_many_owned(1) {
-                return Ok(permit);
-            }
+        if let Ok(permit) = tx_gate.try_acquire_many_owned(1) {
+            return Ok(permit);
         }
         let notified = tx_gate.write_batcher.reader_wave_notified();
         tokio::pin!(notified);
