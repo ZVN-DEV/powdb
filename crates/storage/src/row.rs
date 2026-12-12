@@ -539,6 +539,22 @@ pub fn try_encode_row_into_with_layout(
     Ok(())
 }
 
+/// Precomputed per-column decode descriptor for inline (v0/v1) rows.
+/// Offsets are pre-added relative to the start of `body` (past the optional
+/// 6-byte `PROW` prefix), eliminating per-column schema/layout indexing and
+/// offset arithmetic on hot row reads.
+#[derive(Debug, Clone, Copy)]
+enum InlineColPlan {
+    Int(usize),
+    Float(usize),
+    Bool(usize),
+    DateTime(usize),
+    Uuid(usize),
+    Str(usize),
+    Bytes(usize),
+    Json(usize),
+}
+
 /// Precomputed layout information for fast selective column decoding.
 ///
 /// Computing offsets requires iterating through schema columns every time,
@@ -558,6 +574,11 @@ pub struct RowLayout {
     n_var: usize,
     /// Size of the null bitmap in bytes.
     bitmap_size: usize,
+    /// Byte offset of variable-length data relative to `body` start for inline
+    /// (v0/v1) rows: `2 + bitmap_size + fixed_region_size + (n_var + 1) * 2`.
+    inline_var_data_start: usize,
+    /// Flat per-column inline decode descriptors in schema order.
+    inline_decode_plan: Vec<InlineColPlan>,
 }
 
 impl RowLayout {
@@ -614,12 +635,42 @@ impl RowLayout {
             }
         }
 
+        let fixed_start = 2 + bitmap_size;
+        let offset_table_start = fixed_start + fixed_pos;
+        let inline_var_data_start = offset_table_start + (var_count + 1) * 2;
+        let mut inline_decode_plan = Vec::with_capacity(n_cols);
+        for (i, col) in schema.columns.iter().enumerate() {
+            let plan = if let Some(offset) = fixed_offsets[i] {
+                let pos = fixed_start + offset;
+                match col.type_id {
+                    TypeId::Int => InlineColPlan::Int(pos),
+                    TypeId::Float => InlineColPlan::Float(pos),
+                    TypeId::Bool => InlineColPlan::Bool(pos),
+                    TypeId::DateTime => InlineColPlan::DateTime(pos),
+                    TypeId::Uuid => InlineColPlan::Uuid(pos),
+                    _ => unreachable!(),
+                }
+            } else {
+                let vi = var_index[i].expect("invariant: var column has var_index");
+                let off_pos = offset_table_start + vi * 2;
+                match col.type_id {
+                    TypeId::Str => InlineColPlan::Str(off_pos),
+                    TypeId::Bytes => InlineColPlan::Bytes(off_pos),
+                    TypeId::Json => InlineColPlan::Json(off_pos),
+                    _ => unreachable!(),
+                }
+            };
+            inline_decode_plan.push(plan);
+        }
+
         RowLayout {
             fixed_offsets,
             fixed_region_size: fixed_pos,
             var_index,
             n_var: var_count,
             bitmap_size,
+            inline_var_data_start,
+            inline_decode_plan,
         }
     }
 }
@@ -1089,6 +1140,92 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
     values
 }
 
+#[cold]
+#[inline(never)]
+fn decode_utf8_lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[inline]
+fn decode_inline_col(plan: InlineColPlan, body: &[u8], var_data_start: usize) -> Value {
+    match plan {
+        InlineColPlan::Int(pos) => Value::Int(i64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Float(pos) => Value::Float(f64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Bool(pos) => Value::Bool(body[pos] != 0),
+        InlineColPlan::DateTime(pos) => Value::DateTime(i64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Uuid(pos) => {
+            let mut v = [0u8; 16];
+            v.copy_from_slice(&body[pos..pos + 16]);
+            Value::Uuid(v)
+        }
+        InlineColPlan::Str(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            let bytes = &body[var_data_start + var_offset..var_data_start + var_next];
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Value::Str(s.to_owned()),
+                Err(_) => Value::Str(decode_utf8_lossy(bytes)),
+            }
+        }
+        InlineColPlan::Bytes(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            Value::Bytes(body[var_data_start + var_offset..var_data_start + var_next].to_vec())
+        }
+        InlineColPlan::Json(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            Value::Json(body[var_data_start + var_offset..var_data_start + var_next].into())
+        }
+    }
+}
+
+/// Decode an inline v0/v1 row body (already past the optional `PROW` prefix)
+/// with the table's immutable cached layout in a single pass with zero
+/// auxiliary allocations.
+///
+/// Unlike selective decoding, full-row decoding requires the entire metadata
+/// span even when every field is null (including the terminal offset when
+/// there are no variable columns). Preserve `decode_row`'s bounds behavior.
+#[inline]
+pub(crate) fn decode_inline_body_with_layout(layout: &RowLayout, body: &[u8]) -> Row {
+    let bitmap_start = 2;
+    let fixed_start = bitmap_start + layout.bitmap_size;
+    let var_data_start = layout.inline_var_data_start;
+    let _metadata = &body[..var_data_start];
+    let null_bitmap = &body[bitmap_start..fixed_start];
+    let mut values = Vec::with_capacity(layout.inline_decode_plan.len());
+    if null_bitmap.iter().all(|&b| b == 0) {
+        for &plan in &layout.inline_decode_plan {
+            values.push(decode_inline_col(plan, body, var_data_start));
+        }
+    } else {
+        for (col_idx, &plan) in layout.inline_decode_plan.iter().enumerate() {
+            if (null_bitmap[col_idx >> 3] >> (col_idx & 7)) & 1 == 1 {
+                values.push(Value::Empty);
+            } else {
+                values.push(decode_inline_col(plan, body, var_data_start));
+            }
+        }
+    }
+    values
+}
+
 /// Decode an inline v0/v1 row with the table's immutable cached layout in a
 /// single pass with zero auxiliary allocations.
 /// Unlike selective decoding, full-row decoding requires the entire metadata
@@ -1096,70 +1233,11 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
 /// there are no variable columns). Preserve `decode_row`'s bounds behavior.
 #[inline]
 pub(crate) fn decode_inline_row_with_layout(
-    schema: &Schema,
+    _schema: &Schema,
     layout: &RowLayout,
     data: &[u8],
 ) -> Row {
-    let body = row_body(data);
-    let bitmap_start = 2;
-    let fixed_start = bitmap_start + layout.bitmap_size;
-    let offset_table_start = fixed_start + layout.fixed_region_size;
-    let var_data_start = offset_table_start + (layout.n_var + 1) * 2;
-    let _metadata = &body[..var_data_start];
-    let null_bitmap = &body[bitmap_start..fixed_start];
-    let mut values = Vec::with_capacity(schema.columns.len());
-    for (col_idx, col) in schema.columns.iter().enumerate() {
-        if (null_bitmap[col_idx >> 3] >> (col_idx & 7)) & 1 == 1 {
-            values.push(Value::Empty);
-            continue;
-        }
-        if let Some(offset) = layout.fixed_offsets[col_idx] {
-            let pos = fixed_start + offset;
-            let val = match col.type_id {
-                TypeId::Int => Value::Int(i64::from_le_bytes(
-                    body[pos..pos + 8]
-                        .try_into()
-                        .expect("invariant: 8-byte slice"),
-                )),
-                TypeId::Float => Value::Float(f64::from_le_bytes(
-                    body[pos..pos + 8]
-                        .try_into()
-                        .expect("invariant: 8-byte slice"),
-                )),
-                TypeId::Bool => Value::Bool(body[pos] != 0),
-                TypeId::DateTime => Value::DateTime(i64::from_le_bytes(
-                    body[pos..pos + 8]
-                        .try_into()
-                        .expect("invariant: 8-byte slice"),
-                )),
-                TypeId::Uuid => {
-                    let mut v = [0u8; 16];
-                    v.copy_from_slice(&body[pos..pos + 16]);
-                    Value::Uuid(v)
-                }
-                _ => unreachable!(),
-            };
-            values.push(val);
-        } else {
-            let vi = layout.var_index[col_idx]
-                .expect("invariant: column is variable-length (not in fixed_offsets)");
-            let off_pos = offset_table_start + vi * 2;
-            let var_offset = u16::from_le_bytes([body[off_pos], body[off_pos + 1]]) as usize;
-            let var_next = u16::from_le_bytes([body[off_pos + 2], body[off_pos + 3]]) as usize;
-            let bytes = &body[var_data_start + var_offset..var_data_start + var_next];
-            let val = match col.type_id {
-                TypeId::Str => match std::str::from_utf8(bytes) {
-                    Ok(s) => Value::Str(s.to_owned()),
-                    Err(_) => Value::Str(String::from_utf8_lossy(bytes).into_owned()),
-                },
-                TypeId::Bytes => Value::Bytes(bytes.to_vec()),
-                TypeId::Json => Value::Json(bytes.into()),
-                _ => unreachable!(),
-            };
-            values.push(val);
-        }
-    }
-    values
+    decode_inline_body_with_layout(layout, row_body(data))
 }
 
 /// Encode a row in format v2: v1 layout plus an overflow bitmap, with the

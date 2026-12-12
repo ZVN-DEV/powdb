@@ -517,6 +517,57 @@ fn fast_literal_to_exact_value(lit: &FastLiteral<'_>, col_type: TypeId) -> Optio
     }
 }
 
+/// Execute a generation-validated, pre-checked unique [`PointIndexFast`]
+/// lookup directly against the catalog for an exact `Int` or `Str` literal
+/// without duplicating engine-health checks.
+#[inline]
+fn execute_point_index_fast_unique(
+    catalog: &Catalog,
+    fast: &PointIndexFast,
+    lit: &FastLiteral<'_>,
+) -> Result<QueryResult, QueryError> {
+    let tbl = catalog.table_by_slot(fast.table_slot);
+    let rid = match (fast.is_int, lit) {
+        (true, FastLiteral::Int(i)) => {
+            #[cfg(feature = "testing")]
+            work_stats::record_index_probe();
+            tbl.index_lookup_unique_int_by_slot(fast.indexed_col_slot, *i)
+        }
+        (false, FastLiteral::Int(i)) => {
+            #[cfg(feature = "testing")]
+            work_stats::record_index_probe();
+            tbl.index_lookup_unique_by_slot(fast.indexed_col_slot, &Value::Int(*i))
+        }
+        (_, FastLiteral::Str(s)) => {
+            #[cfg(feature = "testing")]
+            work_stats::record_index_probe();
+            tbl.index_lookup_unique_by_slot(fast.indexed_col_slot, &Value::Str((*s).to_string()))
+        }
+        _ => unreachable!("PointFastTemplate only matches Int or Str literals"),
+    };
+    let rows = match rid {
+        Some(rid) => {
+            #[cfg(feature = "testing")]
+            work_stats::record_heap_fetch();
+            let row_opt = match &fast.proj_indices {
+                None => tbl.get(rid).map_err(QueryError::from_storage_io)?,
+                Some(proj) => tbl
+                    .get_projected(rid, proj)
+                    .map_err(QueryError::from_storage_io)?,
+            };
+            match row_opt {
+                Some(row) => vec![row],
+                None => Vec::new(),
+            }
+        }
+        None => Vec::new(),
+    };
+    Ok(QueryResult::Rows {
+        columns: fast.columns.clone(),
+        rows,
+    })
+}
+
 /// Execute a generation-validated [`PointIndexFast`] directly against the
 /// catalog without plan cloning, lowering, or repeated validation.
 ///
@@ -909,6 +960,11 @@ pub struct Engine {
     /// shared reader lock, and every mutating execute path returns the terminal
     /// [`QueryError::ReadonlyMode`] instead of ever touching disk.
     read_only: bool,
+    /// Set whenever a caller borrows `&mut Catalog` via [`Engine::catalog_mut`]
+    /// directly so the read-only statement fast path does not skip
+    /// `commit_statement()` if direct catalog writes buffered WAL records.
+    /// Cleared after `commit_statement()` completes.
+    catalog_mut_dirty: bool,
     /// Test-only: when true, every executor fast path and the compiled
     /// predicate entry decline to fire, so the query runs through the generic
     /// evaluator. See [`Engine::set_force_generic_path`]. The field only
@@ -1024,6 +1080,7 @@ impl Engine {
             nested_loop_pair_limit: MAX_NESTED_LOOP_PAIRS,
             wal_archive_hook,
             read_only: false,
+            catalog_mut_dirty: false,
             #[cfg(feature = "testing")]
             force_generic_path: false,
             #[cfg(feature = "testing")]
@@ -1076,6 +1133,7 @@ impl Engine {
             // must never checkpoint (the hook is what would drive that).
             wal_archive_hook: None,
             read_only: true,
+            catalog_mut_dirty: false,
             #[cfg(feature = "testing")]
             force_generic_path: false,
             #[cfg(feature = "testing")]
@@ -1538,6 +1596,7 @@ impl Engine {
             }
         };
         self.in_transaction = false;
+        self.catalog_mut_dirty = false;
         self.transaction_aborted.store(false, Ordering::Relaxed);
         if let Ok(mut cache) = self.plan_cache.lock() {
             cache.clear();
@@ -1628,7 +1687,9 @@ impl Engine {
         }
         self.catalog
             .commit_autocommit()
-            .map_err(QueryError::from_storage_io)
+            .map_err(QueryError::from_storage_io)?;
+        self.catalog_mut_dirty = false;
+        Ok(())
     }
 
     /// Parse + plan + execute a PowQL query.
@@ -1667,6 +1728,38 @@ impl Engine {
     /// around 3μs per call on bench workloads. On a miss we plan as before
     /// and insert the plan under its canonical hash.
     pub fn execute_powql(&mut self, input: &str) -> Result<QueryResult, QueryError> {
+        // Fast path for repeated unique single-literal point lookups: match the
+        // MRU boundary-checked `<prefix><literal><suffix>` template directly
+        // before `run_statement` / `enter_memory_budget` / `canonicalize_fast`
+        // / `commit_statement`. Every safety precondition (poison, aborted txn,
+        // cancellation token, DEBUG tracing, dirty view, structure generation,
+        // `force_generic_path`, and direct `catalog_mut` writes) is checked up
+        // front, and any storage error marks an explicit transaction aborted.
+        if !self.read_only
+            && !self.poisoned
+            && self.statement_depth == 0
+            && !self.catalog_mut_dirty
+            && !self.is_generic_path_forced()
+            && !crate::cancel::has_active_install()
+            && !tracing::enabled!(Level::DEBUG)
+            && !self.catalog.is_sync_poisoned()
+            && !self.transaction_aborted.load(Ordering::Relaxed)
+        {
+            let struct_gen = self.catalog.structure_generation();
+            if let Ok(cache) = self.plan_cache.get_mut() {
+                if let Some((fast, lit)) =
+                    cache.match_unique_point_fast_template(input, struct_gen, |f| {
+                        !self.view_registry.is_dirty(&f.table_name)
+                    })
+                {
+                    let result = execute_point_index_fast_unique(&self.catalog, fast, &lit);
+                    if result.is_err() {
+                        self.mark_transaction_aborted();
+                    }
+                    return result;
+                }
+            }
+        }
         self.run_statement(|engine| engine.execute_powql_inner(input))
     }
 
@@ -1730,6 +1823,16 @@ impl Engine {
                                             fast,
                                             lit,
                                         )? {
+                                            if fast.unique {
+                                                if let Some(span) = form.single_literal_span() {
+                                                    let fast_clone = fast.clone();
+                                                    cache.record_point_fast_template(
+                                                        input,
+                                                        span,
+                                                        &fast_clone,
+                                                    );
+                                                }
+                                            }
                                             break 'run Ok(res);
                                         }
                                     }
@@ -1813,20 +1916,26 @@ impl Engine {
                     })?;
                     let raw = raw.expect("retain_raw=true returns the raw plan");
                     let lit_count = form.literal_count();
+                    let single_span = form.single_literal_span();
                     let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
-                    self.plan_cache
-                        .get_mut()
-                        .map_err(|e| {
-                            QueryError::Execution(format!("plan cache lock poisoned: {e}"))
-                        })?
-                        .insert_with_fast(
-                            hash,
-                            form.into_canonical_vec(),
-                            raw,
-                            lit_count,
-                            point_fast,
-                            struct_gen,
-                        );
+                    let template_fast = point_fast
+                        .as_ref()
+                        .filter(|f| f.unique && single_span.is_some())
+                        .cloned();
+                    let cache = self.plan_cache.get_mut().map_err(|e| {
+                        QueryError::Execution(format!("plan cache lock poisoned: {e}"))
+                    })?;
+                    cache.insert_with_fast(
+                        hash,
+                        form.into_canonical_vec(),
+                        raw,
+                        lit_count,
+                        point_fast,
+                        struct_gen,
+                    );
+                    if let (Some(span), Some(fast)) = (single_span, template_fast.as_ref()) {
+                        cache.record_point_fast_template(input, span, fast);
+                    }
                     break 'run self.execute_lowered(&plan);
                 }
             }
@@ -2168,6 +2277,9 @@ impl Engine {
                     let (raw, plan) = self.plan_and_lower_cacheable(parsed.statement)?;
                     let lit_count = form.literal_count();
                     let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
+                    // No point-lookup text template here: `form` spans the
+                    // lowered PowQL, not the SQL `input`, and only the PowQL
+                    // entry points read the template.
                     let mut cache = self.plan_cache.lock().map_err(|e| {
                         QueryError::Execution(format!("plan cache lock poisoned: {e}"))
                     })?;
@@ -2359,6 +2471,24 @@ impl Engine {
         let _budget = self.enter_memory_budget();
         crate::cancel::check()?;
 
+        // Fast path for repeated unique single-literal point lookups on the
+        // concurrent read-only surface: match the MRU boundary-checked
+        // template under a brief lock, then drop the mutex before B-tree /
+        // heap I/O.
+        if !self.is_generic_path_forced() {
+            let struct_gen = self.catalog.structure_generation();
+            let matched = self
+                .plan_cache
+                .lock()
+                .map_err(|e| QueryError::Execution(format!("plan cache lock poisoned: {e}")))?
+                .match_point_fast_template_owned(input, struct_gen, |f| {
+                    f.unique && !self.view_registry.is_dirty(&f.table_name)
+                });
+            if let Some((fast, lit)) = matched {
+                return execute_point_index_fast_unique(&self.catalog, &fast, &lit);
+            }
+        }
+
         // Check the plan cache before parsing: on a hit, canonical bytes already
         // identify a previously parsed plan and `is_read_only_plan` classifies
         // read vs. write without re-running the parser.
@@ -2428,7 +2558,12 @@ impl Engine {
                     }
                     let (raw, plan) = self.plan_and_lower_cacheable(stmt)?;
                     let lit_count = form.literal_count();
+                    let single_span = form.single_literal_span();
                     let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
+                    let template_fast = point_fast
+                        .as_ref()
+                        .filter(|f| f.unique && single_span.is_some())
+                        .cloned();
                     let mut cache = self.plan_cache.lock().map_err(|e| {
                         QueryError::Execution(format!("plan cache lock poisoned: {e}"))
                     })?;
@@ -2443,6 +2578,9 @@ impl Engine {
                         point_fast,
                         struct_gen,
                     );
+                    if let (Some(span), Some(fast)) = (single_span, template_fast.as_ref()) {
+                        cache.record_point_fast_template(input, span, fast);
+                    }
                     drop(cache);
                     return self.execute_plan_readonly(&plan);
                 }
@@ -3936,6 +4074,7 @@ impl Engine {
     }
 
     pub fn catalog_mut(&mut self) -> &mut Catalog {
+        self.catalog_mut_dirty = true;
         &mut self.catalog
     }
 }

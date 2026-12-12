@@ -26,6 +26,7 @@
 //! comments below for the exact traversal contract.
 
 use crate::ast::{Assignment, Expr, Literal};
+use crate::canonicalize::FastLiteral;
 use crate::plan::PlanNode;
 use powdb_storage::types::TypeId;
 use rustc_hash::FxHashMap;
@@ -100,6 +101,99 @@ pub(crate) enum ReadonlyCacheLookup {
     Collision,
 }
 
+/// Single-slot MRU exact-slice template (`<prefix><literal><suffix>`) for the
+/// most recently matched single-literal [`PointIndexFast`] query.
+///
+/// Boundaries are restricted to bytes that cannot merge with an adjacent
+/// integer or unescaped ASCII string literal during lexing, so a match is
+/// guaranteed to tokenize to the exact same canonical form as the cached plan
+/// without initializing `FastCanonicalForm`, hashing, or probing `FxHashMap`.
+struct PointFastTemplate {
+    prefix: Box<[u8]>,
+    suffix: Box<[u8]>,
+    structure_generation: u64,
+    fast: PointIndexFast,
+}
+
+#[inline]
+fn is_safe_point_fast_span(bytes: &[u8], start: usize, end: usize) -> bool {
+    if start == 0 || end > bytes.len() || start >= end {
+        return false;
+    }
+    let prev = bytes[start - 1];
+    if !matches!(prev, b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'(' | b',') {
+        return false;
+    }
+    if end < bytes.len() {
+        let next = bytes[end];
+        if !matches!(
+            next,
+            b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b')' | b';' | b','
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn parse_inline_int(mid: &[u8]) -> Option<i64> {
+    if mid.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if mid[0] == b'-' {
+        (true, &mid[1..])
+    } else {
+        (false, mid)
+    };
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc * 10 + (b - b'0') as i64;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+impl PointFastTemplate {
+    #[inline]
+    fn match_input<'a>(&self, input: &'a str) -> Option<FastLiteral<'a>> {
+        let bytes = input.as_bytes();
+        let prefix_len = self.prefix.len();
+        let suffix_len = self.suffix.len();
+        if bytes.len() <= prefix_len + suffix_len {
+            return None;
+        }
+        if !bytes.starts_with(&self.prefix) || !bytes.ends_with(&self.suffix) {
+            return None;
+        }
+        let mid_end = bytes.len() - suffix_len;
+        let mid = &bytes[prefix_len..mid_end];
+        match self.fast.col_type {
+            TypeId::Int => parse_inline_int(mid).map(FastLiteral::Int),
+            TypeId::Str => {
+                if mid.len() < 2
+                    || mid[0] != b'"'
+                    || mid[mid.len() - 1] != b'"'
+                    || mid.len() - 2 > 16 * 1024 * 1024
+                {
+                    return None;
+                }
+                let inner = &mid[1..mid.len() - 1];
+                if inner.iter().any(|&b| b >= 0x80 || b == b'"' || b == b'\\') {
+                    return None;
+                }
+                Some(FastLiteral::Str(&input[prefix_len + 1..mid_end - 1]))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// LRU-ish plan cache keyed by canonical query hash.
 ///
 /// Mission F: uses FxHashMap. The keys are u64 hashes (already pre-hashed
@@ -109,6 +203,9 @@ pub struct PlanCache {
     /// Keyed by canonical hash; each entry keeps the canonical byte stream
     /// its hash covers, re-compared on every hit (see `hash_collisions`).
     cache: FxHashMap<u64, CacheEntry>,
+    /// Single-slot MRU prefix/suffix template for the most recent
+    /// single-literal [`PointIndexFast`] shape. Cleared on eviction/clear/DDL.
+    last_point_fast: Option<PointFastTemplate>,
     capacity: usize,
     pub hits: u64,
     pub misses: u64,
@@ -123,6 +220,7 @@ impl PlanCache {
     pub fn new(capacity: usize) -> Self {
         PlanCache {
             cache: FxHashMap::default(),
+            last_point_fast: None,
             capacity,
             hits: 0,
             misses: 0,
@@ -202,6 +300,7 @@ impl PlanCache {
             // handful of slots, so this is acceptable for now. A real LRU
             // would matter once we have hundreds of distinct query shapes.
             self.cache.clear();
+            self.last_point_fast = None;
         }
         let literal_insert = match &plan {
             PlanNode::Insert {
@@ -321,12 +420,96 @@ impl PlanCache {
         point_fast: Option<PointIndexFast>,
         checked_generation: u64,
     ) {
+        self.last_point_fast = None;
         if let Some(entry) = self.cache.get_mut(&hash) {
             if entry.canonical.as_slice() == canonical {
                 entry.point_fast = point_fast;
                 entry.checked_generation = checked_generation;
             }
         }
+    }
+
+    /// Record the MRU prefix/suffix template for a generation-valid
+    /// single-literal [`PointIndexFast`] query when its literal boundaries are
+    /// lex-safe.
+    pub(crate) fn record_point_fast_template(
+        &mut self,
+        input: &str,
+        span: (usize, usize),
+        fast: &PointIndexFast,
+    ) {
+        if !matches!(fast.col_type, TypeId::Int | TypeId::Str) {
+            return;
+        }
+        let bytes = input.as_bytes();
+        if !is_safe_point_fast_span(bytes, span.0, span.1) {
+            return;
+        }
+        let prefix = &bytes[..span.0];
+        let suffix = &bytes[span.1..];
+        if let Some(existing) = &self.last_point_fast {
+            if existing.structure_generation == fast.structure_generation
+                && existing.prefix.as_ref() == prefix
+                && existing.suffix.as_ref() == suffix
+            {
+                return;
+            }
+        }
+        self.last_point_fast = Some(PointFastTemplate {
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+            structure_generation: fast.structure_generation,
+            fast: fast.clone(),
+        });
+    }
+
+    /// Fast-path match against the MRU unique point-lookup template. Only
+    /// increments `self.hits` when `accept(&tmpl.fast)` returns `true` (used to
+    /// verify the target table is not a dirty view before claiming the hit).
+    #[inline]
+    pub(crate) fn match_unique_point_fast_template<'a>(
+        &mut self,
+        input: &'a str,
+        structure_generation: u64,
+        accept: impl FnOnce(&PointIndexFast) -> bool,
+    ) -> Option<(&PointIndexFast, FastLiteral<'a>)> {
+        let tmpl = self.last_point_fast.as_ref()?;
+        if !tmpl.fast.unique || tmpl.structure_generation != structure_generation {
+            return None;
+        }
+        let lit = tmpl.match_input(input)?;
+        if !accept(&tmpl.fast) {
+            return None;
+        }
+        self.hits += 1;
+        let fast = &self
+            .last_point_fast
+            .as_ref()
+            .expect("checked Some above")
+            .fast;
+        Some((fast, lit))
+    }
+
+    /// Fast-path match against the MRU point-lookup template (unique or
+    /// non-unique) for the read-only (`&self`) path, cloning the small metadata
+    /// so the cache mutex can drop before B-tree / heap I/O.
+    #[inline]
+    pub(crate) fn match_point_fast_template_owned<'a>(
+        &mut self,
+        input: &'a str,
+        structure_generation: u64,
+        accept: impl FnOnce(&PointIndexFast) -> bool,
+    ) -> Option<(PointIndexFast, FastLiteral<'a>)> {
+        let tmpl = self.last_point_fast.as_ref()?;
+        if tmpl.structure_generation != structure_generation {
+            return None;
+        }
+        let lit = tmpl.match_input(input)?;
+        if !accept(&tmpl.fast) {
+            return None;
+        }
+        self.hits += 1;
+        Some((tmpl.fast.clone(), lit))
     }
 
     /// Look up a cached plan for `&self` (read-only) execution, checking
@@ -429,6 +612,7 @@ impl PlanCache {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.last_point_fast = None;
     }
 }
 

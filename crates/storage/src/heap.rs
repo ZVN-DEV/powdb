@@ -1,4 +1,4 @@
-use crate::disk::{read_pages_verified, DiskManager};
+use crate::disk::{read_pages_verified, AlignedPageBuf, DiskManager};
 use crate::error::StorageError;
 use crate::page::{
     iter_page_slots, verify_page_layout_bytes, Page, PageType, SlotPlacement, UpdateFit,
@@ -1978,8 +1978,10 @@ impl HeapFile {
                 return hot.page.get(rid.slot_index).map(f).transpose();
             }
         }
-        if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
-            return page.get(rid.slot_index).map(f).transpose();
+        if !self.dirty_buffer.is_empty() {
+            if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
+                return page.get(rid.slot_index).map(f).transpose();
+            }
         }
         if let Some((ptr, len)) = self.mmap_ptr {
             let offset = rid.page_id as usize * PAGE_SIZE;
@@ -1997,12 +1999,13 @@ impl HeapFile {
         if rid.page_id >= self.disk.num_pages() {
             return Ok(None);
         }
-        let buf = self.disk.read_page(rid.page_id)?;
-        Page::verify_bytes(&buf)?;
-        if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
+        let mut aligned = AlignedPageBuf::uninit();
+        let buf = self.disk.read_page_uninit(rid.page_id, &mut aligned)?;
+        Page::verify_bytes_mut(buf)?;
+        if rid.slot_index >= crate::page::slot_count_from_page(buf) {
             return Ok(None);
         }
-        match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
+        match crate::page::slot_bytes_from_page(buf, rid.slot_index) {
             Some(row) => {
                 validate_row_format(row)?;
                 f(row).map(Some)
@@ -2037,8 +2040,10 @@ impl HeapFile {
 
         // Mission C Phase 9: parked dirty page is also authoritative
         // over mmap/disk.
-        if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
-            return Ok(page.get(rid.slot_index).map(|d| d.to_vec()));
+        if !self.dirty_buffer.is_empty() {
+            if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
+                return Ok(page.get(rid.slot_index).map(|d| d.to_vec()));
+            }
         }
 
         // Fast path: mmap — read directly from mapped memory
@@ -2077,20 +2082,21 @@ impl HeapFile {
             // written. Absent, not an I/O failure.
             return Ok(None);
         }
-        let buf = self.disk.read_page(rid.page_id)?;
+        let mut aligned = AlignedPageBuf::uninit();
+        let buf = self.disk.read_page_uninit(rid.page_id, &mut aligned)?;
         // The disk point-lookup path consults the CRC (validate-if-present)
         // rather than trusting the bytes, so a corrupt page is refused
         // instead of yielding garbage or panicking. The row is copied out of
         // `buf`, so the check must not build a Page.
-        Page::verify_bytes(&buf)?;
+        Page::verify_bytes_mut(buf)?;
         // The CRC only covers pages this build (or a recent one) wrote. A
         // legacy page has none, so the row header is the last thing standing
         // between rotted bytes and a decoder that trusts the version.
         // `slot_bytes_from_page` does not check the slot count itself.
-        if rid.slot_index >= crate::page::slot_count_from_page(&buf) {
+        if rid.slot_index >= crate::page::slot_count_from_page(buf) {
             return Ok(None);
         }
-        match crate::page::slot_bytes_from_page(&buf, rid.slot_index) {
+        match crate::page::slot_bytes_from_page(buf, rid.slot_index) {
             Some(row) => {
                 validate_row_format(row)?;
                 Ok(Some(row.to_vec()))
@@ -2146,9 +2152,11 @@ impl HeapFile {
                     continue;
                 }
             }
-            if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
-                f(position, page.get(rid.slot_index))?;
-                continue;
+            if !self.dirty_buffer.is_empty() {
+                if let Some(page) = self.dirty_buffer.get(&rid.page_id) {
+                    f(position, page.get(rid.slot_index))?;
+                    continue;
+                }
             }
             if let Some(page_bytes) = self.mapped_page(rid.page_id) {
                 // `get`'s mmap branch: count check, bounded slot read, no CRC.
@@ -2171,13 +2179,16 @@ impl HeapFile {
         }
 
         let may_go_parallel = depth > 1 && disk.pages.len() >= MIN_PARALLEL_PAGES;
+        let mut aligned = AlignedPageBuf::uninit();
         for group in 0..disk.pages.len() {
             let started = may_go_parallel.then(std::time::Instant::now);
-            let page = self.disk.read_page(disk.pages[group])?;
+            let page = self
+                .disk
+                .read_page_uninit(disk.pages[group], &mut aligned)?;
             let cold = started.is_some_and(|started| started.elapsed() > COLD_PAGE_READ)
                 || (may_go_parallel && testing::page_reads_look_cold());
-            Page::verify_bytes(&page)?;
-            disk.visit_page(group, &page, &mut f)?;
+            Page::verify_bytes_mut(page)?;
+            disk.visit_page(group, page, &mut f)?;
             if cold {
                 // The device is serving this batch. Read the rest together.
                 let rest = group + 1;
