@@ -2850,9 +2850,10 @@ impl BTree {
                             } else {
                                 let begin = first + remaining_skip;
                                 remaining_skip = 0;
-                                for index in begin..last_excl {
+                                for (offset, &rid) in values[begin..last_excl].iter().enumerate() {
+                                    let index = begin + offset;
                                     if keys
-                                        .with_value_at(index, |val| visit(val, values[index]))?
+                                        .with_value_at(index, |val| visit(val, rid))?
                                         .is_break()
                                     {
                                         return Ok(());
