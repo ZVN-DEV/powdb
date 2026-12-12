@@ -1660,14 +1660,20 @@ impl Table {
     #[inline]
     pub fn get(&self, rid: RowId) -> io::Result<Option<Row>> {
         self.heap.with_row_bytes_ref(rid, |data| {
-            if crate::row::row_is_v2(data) {
-                // v2 row: reassemble each spilled column from its overflow chain.
-                crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
-                    self.heap.read_overflow_value(stub).map_err(io::Error::from)
-                })
+            if data.len() >= crate::row::ROW_PREFIX_SIZE && &data[0..4] == crate::row::ROW_MAGIC {
+                if u16::from_le_bytes([data[4], data[5]]) == crate::row::ROW_FORMAT_VERSION_V2 {
+                    // v2 row: reassemble each spilled column from its overflow chain.
+                    crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+                        self.heap.read_overflow_value(stub).map_err(io::Error::from)
+                    })
+                } else {
+                    Ok(crate::row::decode_inline_body_with_layout(
+                        &self.row_layout,
+                        &data[crate::row::ROW_PREFIX_SIZE..],
+                    ))
+                }
             } else {
-                Ok(crate::row::decode_inline_row_with_layout(
-                    &self.schema,
+                Ok(crate::row::decode_inline_body_with_layout(
                     &self.row_layout,
                     data,
                 ))
@@ -1686,13 +1692,23 @@ impl Table {
             let Some(data) = data else {
                 return Ok(());
             };
-            rows[position] = Some(if crate::row::row_is_v2(data) {
-                crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
-                    self.heap.read_overflow_value(stub).map_err(io::Error::from)
-                })?
-            } else {
-                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, data)
-            });
+            rows[position] = Some(
+                if data.len() >= crate::row::ROW_PREFIX_SIZE && &data[0..4] == crate::row::ROW_MAGIC
+                {
+                    if u16::from_le_bytes([data[4], data[5]]) == crate::row::ROW_FORMAT_VERSION_V2 {
+                        crate::row::decode_row_v2(&self.schema, &self.row_layout, data, |stub| {
+                            self.heap.read_overflow_value(stub).map_err(io::Error::from)
+                        })?
+                    } else {
+                        crate::row::decode_inline_body_with_layout(
+                            &self.row_layout,
+                            &data[crate::row::ROW_PREFIX_SIZE..],
+                        )
+                    }
+                } else {
+                    crate::row::decode_inline_body_with_layout(&self.row_layout, data)
+                },
+            );
             Ok(())
         })?;
         Ok(rows)

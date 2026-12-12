@@ -1484,7 +1484,8 @@ impl BTree {
                     values,
                     next_leaf,
                 } => (
-                    (0..keys.len()).position(|idx| keys.eq_value_at(idx, key) && values[idx] == rid),
+                    (0..keys.len())
+                        .position(|idx| keys.eq_value_at(idx, key) && values[idx] == rid),
                     *next_leaf,
                     !keys.is_empty() && keys.cmp_value_at(keys.len() - 1, key).is_gt(),
                 ),

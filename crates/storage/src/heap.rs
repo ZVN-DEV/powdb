@@ -2071,7 +2071,9 @@ impl HeapFile {
         let mut aligned = AlignedPageBuf::uninit();
         for group in 0..disk.pages.len() {
             let started = may_go_parallel.then(std::time::Instant::now);
-            let page = self.disk.read_page_uninit(disk.pages[group], &mut aligned)?;
+            let page = self
+                .disk
+                .read_page_uninit(disk.pages[group], &mut aligned)?;
             let cold = started.is_some_and(|started| started.elapsed() > COLD_PAGE_READ)
                 || (may_go_parallel && testing::page_reads_look_cold());
             Page::verify_bytes_mut(page)?;
