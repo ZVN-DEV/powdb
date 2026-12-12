@@ -1457,3 +1457,203 @@ fn execute_write_batch_blocking(
         sync_slot_free.notify_one();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_handoff_median_tracker_is_outlier_immune_and_converges() {
+        let handoff = SyncHandoffState::new();
+        assert_eq!(
+            handoff.est_fsync_ns.load(Ordering::Relaxed),
+            INIT_EST_FSYNC_NS
+        );
+
+        // A single 100 ms stall moves the quantile estimate by one step (+3.125%),
+        // never dragging the threshold into the milliseconds.
+        let after_spike = handoff.record_fsync_sample(100_000_000);
+        assert_eq!(after_spike, INIT_EST_FSYNC_NS + (INIT_EST_FSYNC_NS >> 5));
+
+        // Repeated 400 us samples converge to ~400 us without overshoot.
+        for _ in 0..80 {
+            handoff.record_fsync_sample(400_000);
+        }
+        let est = handoff.est_fsync_ns.load(Ordering::Relaxed);
+        assert!(
+            (370_000..=430_000).contains(&est),
+            "expected convergence near 400 us, got {est} ns"
+        );
+
+        // Repeated sub-floor samples clamp at MIN_EST_FSYNC_NS.
+        for _ in 0..200 {
+            handoff.record_fsync_sample(1_000);
+        }
+        assert_eq!(
+            handoff.est_fsync_ns.load(Ordering::Relaxed),
+            MIN_EST_FSYNC_NS
+        );
+    }
+
+    #[test]
+    fn sync_handoff_fast_wave_does_not_inherit_next_wave() {
+        let handoff = SyncHandoffState::new();
+        let _slot = SlotWaitGuard::enter(&handoff);
+        let enter_ns = handoff.begin_fsync(true);
+        assert!(!handoff.gate_busy.load(Ordering::Acquire));
+
+        // No reader parked in the tail landing window: finishing fsync returns
+        // to IDLE and does not pre-set gate_busy for the waiting batch loop.
+        let wake_tail = handoff.finish_fsync_and_maybe_inherit(enter_ns);
+        assert!(!wake_tail);
+        assert_eq!(
+            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
+            SYNC_PHASE_IDLE
+        );
+        assert!(!handoff.gate_busy.load(Ordering::Acquire));
+        assert!(!handoff.inherited_gate_busy.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn sync_handoff_conditional_single_wake_and_slot_guard_drop_safety() {
+        let handoff = SyncHandoffState::new();
+        let slot = SlotWaitGuard::enter(&handoff);
+        let enter_ns = handoff.begin_fsync(false);
+        handoff.tail_parked.store(true, Ordering::SeqCst);
+
+        // With a tail-parked reader and active SlotWaitGuard, fsync hands
+        // gate_busy directly to Wave N+1 instead of waking readers into a
+        // double-park.
+        let wake_now = handoff.finish_fsync_and_maybe_inherit(enter_ns);
+        assert!(!wake_now);
+        assert!(handoff.gate_busy.load(Ordering::Acquire));
+        assert!(handoff.inherited_gate_busy.load(Ordering::Acquire));
+        assert_eq!(
+            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
+            SYNC_PHASE_NEXT_WAVE_EXEC
+        );
+
+        // Register a waiter on handoff_done and drop SlotWaitGuard without
+        // transferring to GateBusyGuard (simulating abandoned queue / cancel).
+        let notified = handoff.handoff_done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(slot);
+
+        tokio::time::timeout(Duration::from_millis(50), notified)
+            .await
+            .expect("dropping SlotWaitGuard must wake parked handoff readers");
+        assert!(!handoff.gate_busy.load(Ordering::Acquire));
+        assert!(!handoff.inherited_gate_busy.load(Ordering::Acquire));
+        assert_eq!(
+            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
+            SYNC_PHASE_IDLE
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_handoff_deferred_gate_busy_wakes_once_at_begin_fsync() {
+        let batcher = WriteBatcher::new();
+        let slot = SlotWaitGuard::enter(&batcher.handoff);
+        let mut gate_guard = slot.into_gate_guard(&batcher);
+        assert!(batcher.is_gate_busy());
+
+        let reader_wait = batcher.reader_wave_notified();
+        tokio::pin!(reader_wait);
+        reader_wait.as_mut().enable();
+
+        // Disarming hands gate_busy ownership to SyncSettler: dropping
+        // gate_guard must leave gate_busy set until begin_fsync(true) runs.
+        gate_guard.disarm();
+        drop(gate_guard);
+        assert!(batcher.is_gate_busy());
+
+        batcher.handoff.begin_fsync(true);
+        assert!(!batcher.is_gate_busy());
+        tokio::time::timeout(Duration::from_millis(50), reader_wait)
+            .await
+            .expect("begin_fsync(true) must release gate_busy and wake waiting readers");
+    }
+
+    #[tokio::test]
+    async fn sync_handoff_watchdog_drop_guard_unblocks_sibling_readers() {
+        let batcher = Arc::new(WriteBatcher::new());
+        // Advance past 1ms so `now_ns()` has plenty of headroom to backdate
+        // `fsync_enter_ns` right into the start of the tail landing window.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        batcher
+            .handoff
+            .est_fsync_ns
+            .store(INIT_EST_FSYNC_NS, Ordering::Relaxed);
+        let enter_ns = batcher.handoff.begin_fsync(false);
+        let landing_start = (INIT_EST_FSYNC_NS * LANDING_START_PCT) / 100;
+        let now = batcher.handoff.now_ns().max(enter_ns);
+        batcher
+            .handoff
+            .fsync_enter_ns
+            .store(now.saturating_sub(landing_start + 5_000), Ordering::Relaxed);
+
+        let (tok, rem_ns) = batcher
+            .handoff
+            .should_pause()
+            .expect("test setup must enter tail landing window");
+        assert!(rem_ns > 0 && rem_ns <= MAX_LANDING_PAUSE_NS);
+
+        // Short tx_wait_timeout (< 5ms) must bypass immediately without parking
+        // or setting `tail_parked`.
+        batcher.handoff.tail_parked.store(false, Ordering::SeqCst);
+        batcher
+            .wait_if_in_sync_handoff(Duration::from_millis(2))
+            .await;
+        assert!(
+            !batcher.handoff.tail_parked.load(Ordering::SeqCst),
+            "short tx_wait_timeout must bypass sync handoff before parking"
+        );
+
+        // Dropping an armed WatchdogDropGuard (simulating task abort/cancel)
+        // must immediately set stall_bypass_token and wake sibling waiters.
+        let sibling_wait = batcher.handoff.handoff_done.notified();
+        tokio::pin!(sibling_wait);
+        sibling_wait.as_mut().enable();
+        {
+            let _guard = WatchdogDropGuard {
+                handoff: &batcher.handoff,
+                token: tok,
+                disarmed: false,
+            };
+        }
+        assert!(batcher.handoff.stall_bypass_token.load(Ordering::Acquire) >= tok);
+        assert!(
+            batcher.handoff.should_pause().is_none(),
+            "bypassed token must stop pausing readers"
+        );
+        tokio::time::timeout(Duration::from_millis(50), sibling_wait)
+            .await
+            .expect("dropping WatchdogDropGuard must wake sibling readers");
+
+        // End-to-end abort test: spawning watchdog + sibling and aborting the
+        // watchdog must never leave the sibling hung.
+        let enter2 = batcher.handoff.begin_fsync(false);
+        let now2 = batcher.handoff.now_ns().max(enter2);
+        batcher.handoff.fsync_enter_ns.store(
+            now2.saturating_sub(landing_start + 5_000),
+            Ordering::Relaxed,
+        );
+        let b1 = Arc::clone(&batcher);
+        let watchdog_task = tokio::spawn(async move {
+            b1.wait_if_in_sync_handoff(Duration::from_secs(5)).await;
+        });
+        let b2 = Arc::clone(&batcher);
+        let sibling_task = tokio::spawn(async move {
+            b2.wait_if_in_sync_handoff(Duration::from_secs(5)).await;
+        });
+        tokio::task::yield_now().await;
+        watchdog_task.abort();
+        let _ = watchdog_task.await;
+
+        tokio::time::timeout(Duration::from_millis(100), sibling_task)
+            .await
+            .expect("aborting watchdog must release sibling reader")
+            .expect("sibling task must not panic");
+    }
+}

@@ -648,3 +648,48 @@ async fn inline_unique_point_lookup_returns_rows_and_honors_zero_timeout() {
     );
     drop(dir);
 }
+
+#[tokio::test]
+async fn reusable_sleep_honors_shorter_longer_and_reused_deadlines() {
+    use crate::handler::wire::{deadline_from_now, ReusableSleep};
+
+    // Start armed at 20ms, then wait for a 60ms deadline: the first firing at
+    // 20ms must return false and re-arm until 60ms elapses.
+    let started = Instant::now();
+    let mut timer = ReusableSleep::new(Duration::from_millis(20));
+    let long_dl = deadline_from_now(Duration::from_millis(60));
+    timer.arm_for(long_dl);
+    let mut wakes = 0usize;
+    loop {
+        timer.poll_future().await;
+        wakes += 1;
+        if timer.check_expired_or_rearm(long_dl) {
+            break;
+        }
+    }
+    assert!(wakes >= 2, "expected lazy re-arm after initial 20ms wake");
+    assert!(
+        started.elapsed() >= Duration::from_millis(55),
+        "long deadline expired prematurely at {:?}",
+        started.elapsed()
+    );
+
+    // Reusing the timer after it already fired must honor a fresh deadline.
+    let reuse_start = Instant::now();
+    let reuse_dl = deadline_from_now(Duration::from_millis(80));
+    timer.arm_for(reuse_dl);
+    // Shrinking the armed deadline via arm_for must fire at the shorter bound.
+    let short_dl = deadline_from_now(Duration::from_millis(25));
+    timer.arm_for(short_dl);
+    loop {
+        timer.poll_future().await;
+        if timer.check_expired_or_rearm(short_dl) {
+            break;
+        }
+    }
+    let elapsed = reuse_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(20) && elapsed < Duration::from_millis(75),
+        "shrunk deadline expected near 25ms, elapsed {elapsed:?}"
+    );
+}
