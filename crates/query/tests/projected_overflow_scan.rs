@@ -176,7 +176,7 @@ fn spilled_payload_page(path: &Path) -> u32 {
     let heap = HeapFile::open(path).unwrap();
     let mut found = None;
     heap.try_for_each_row(|_rid, data| {
-        if let Some(stub) = raw_stub(&schema, &layout, data, 1) {
+        if let Some(stub) = raw_stub(&schema, &layout, data, 1).unwrap() {
             if stub.total_len == LARGE_LEN as u64 {
                 found = Some(stub.first_page);
                 return ControlFlow::Break(());

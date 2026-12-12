@@ -600,17 +600,26 @@ impl Engine {
         mut on_value: impl FnMut(&Value),
     ) -> Result<(), QueryError> {
         let layout = RowLayout::new(schema);
+        let mut decode_err = None;
         self.for_each_on_disk_slot(table, |data| {
+            if decode_err.is_some() {
+                return;
+            }
             if let Some(pred) = pred {
                 if !pred(data) {
                     return;
                 }
             }
-            let value = decode_column(schema, &layout, data, col_idx);
-            if !value.is_empty() {
-                on_value(&value);
+            match decode_column(schema, &layout, data, col_idx) {
+                Ok(value) if !value.is_empty() => on_value(&value),
+                Ok(_) => {}
+                Err(e) => decode_err = Some(e),
             }
-        })
+        })?;
+        match decode_err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     /// Every live slot, raw on-disk bytes. No rehydrate and no skip.
@@ -834,8 +843,8 @@ pub(super) fn decode_projected_column(
     column: usize,
     read_overflow: impl FnOnce(&OverflowStub) -> Result<Vec<u8>, StorageError>,
 ) -> Result<Value, QueryError> {
-    let Some(stub) = raw_stub(schema, layout, data, column) else {
-        return Ok(decode_column(schema, layout, data, column));
+    let Some(stub) = raw_stub(schema, layout, data, column)? else {
+        return Ok(decode_column(schema, layout, data, column)?);
     };
     let bytes = read_overflow(&stub)?;
     Ok(match schema.columns[column].type_id {
