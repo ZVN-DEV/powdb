@@ -1320,6 +1320,11 @@ impl Catalog {
     fn replay_wal(&mut self, mut archive: Option<WalArchiveCallback<'_>>) -> io::Result<()> {
         let records = self.wal.read_all()?;
         if records.is_empty() {
+            // A pending ALTER may have installed a heap with a different
+            // layout. Nonempty replay rebuilds indexes after resolving DDL.
+            for table in &mut self.tables {
+                table.migrate_datetime_indexes(true)?;
+            }
             return Ok(());
         }
         if archive.is_none() {

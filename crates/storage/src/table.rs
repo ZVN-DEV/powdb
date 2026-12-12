@@ -502,13 +502,6 @@ impl Table {
                         "rebuilding pre-v3 non-unique index in NUL-safe format"
                     );
                     build_from_heap(&idx_path)?
-                } else if !unique
-                    && table.schema.columns[col_idx].type_id == TypeId::DateTime
-                    && loaded.has_legacy_datetime_keys()
-                {
-                    // ENG-9337: old Int-tagged entries can point at deleted or
-                    // reused slots. Reconstruct from live rows, never re-tag.
-                    build_from_heap(&idx_path)?
                 } else {
                     // v3 non-unique (or any unique) index: serve as loaded.
                     // Load counts distinct keys in Raw mode; a non-unique column
@@ -573,7 +566,37 @@ impl Table {
             }
         }
 
+        if read_only {
+            table.migrate_datetime_indexes(false)?;
+        }
         Ok(table)
+    }
+
+    /// ENG-9337: stale integer keys can point at reused slots. Rebuild from
+    /// live data only once the heap and catalog are known to agree.
+    pub(crate) fn migrate_datetime_indexes(&mut self, persist: bool) -> io::Result<()> {
+        for entry in &mut self.indexed_cols {
+            if entry.unique
+                || self.schema.columns[entry.col_idx].type_id != TypeId::DateTime
+                || !entry.btree.has_legacy_datetime_keys()
+            {
+                continue;
+            }
+            let mut fresh = BTree::create_non_unique(entry.btree.file_path())?;
+            for row in self.heap.scan() {
+                let (rid, bytes) = row?;
+                // Fixed-width timestamps never require overflow assembly.
+                let value = decode_column(&self.schema, &self.row_layout, &bytes, entry.col_idx)?;
+                if !value.is_empty() {
+                    fresh.insert_non_unique(value, rid);
+                }
+            }
+            if persist {
+                fresh.save()?;
+            }
+            entry.btree = fresh;
+        }
+        Ok(())
     }
 
     /// Mission 3: catalog uses this to snapshot the list of columns that
@@ -3095,7 +3118,11 @@ impl Table {
             }
         } else {
             // Non-unique: return the first match (for backwards compat).
-            entry.btree.lookup_prefix(key).first().copied()
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
+                .first()
+                .copied()
         };
         let Some(rid) = rid else {
             return Ok(None);
@@ -3126,7 +3153,9 @@ impl Table {
                 None => Vec::new(),
             }
         } else {
-            entry.btree.lookup_prefix(key)
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
         }
     }
 
@@ -3173,7 +3202,9 @@ impl Table {
                 None => Vec::new(),
             }
         } else {
-            entry.btree.lookup_prefix(key)
+            entry
+                .btree
+                .lookup_prefix(&entry.composite_value(&self.schema, key))
         }
     }
 
@@ -3188,9 +3219,10 @@ impl Table {
             return false;
         }
         let stats = entry.btree.stats();
-        let est = entry
-            .btree
-            .estimate_prefix(key, crate::btree::DEFAULT_ESTIMATE_WALK_CAP);
+        let est = entry.btree.estimate_prefix(
+            &entry.composite_value(&self.schema, key),
+            crate::btree::DEFAULT_ESTIMATE_WALK_CAP,
+        );
         est.estimated_rows > stats.total_entries / 2
     }
 

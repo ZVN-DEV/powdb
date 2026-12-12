@@ -91,6 +91,12 @@ fn datetime_keys_survive_mixed_writes_and_reopen() {
         assert_eq!(index.stats().distinct_keys, 1);
         assert_eq!(index.lookup_prefix(&Value::DateTime(200)).len(), 2);
         assert!(index.lookup_prefix(&Value::Int(200)).is_empty());
+        let key = Value::Int(200);
+        let (slot, _, _) = table.indexed_col_slot("ts").unwrap();
+        assert!(table.index_lookup("ts", &key).unwrap().is_some());
+        assert_eq!(table.index_lookup_all("ts", &key).len(), 2);
+        assert_eq!(table.index_lookup_all_by_slot(slot, &key).len(), 2);
+        assert!(table.index_is_hot_by_slot(slot, &key));
     };
     check(&e);
     e.catalog_mut().checkpoint().unwrap();
