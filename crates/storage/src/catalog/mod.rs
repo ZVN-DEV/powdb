@@ -3541,12 +3541,23 @@ impl Catalog {
         let tbl = &mut tables[slot];
         let batch_non_unique =
             rows.len() >= 64 && tbl.expression_indexes.is_empty() && tbl.has_non_unique_index();
-        if !batch_non_unique {
+        let mut rids = batch_non_unique.then(|| Vec::with_capacity(rows.len()));
+        // Amortize file extension on large loads. Small statements should
+        // not pay to reserve (and trim) a mostly unused run of pages.
+        if rows.len() >= 256 {
+            tbl.heap.begin_insert_batch();
+        }
+        let loop_res: io::Result<()> = (|| {
             for values in rows {
                 let expr_keys = tbl.preflight_insert(values)?;
                 encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
-                let new_rid =
-                    tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?;
+                let new_rid = if let Some(rids) = &mut rids {
+                    let rid = tbl.insert_encoded_checked_unique_only(values, wal_encode_scratch)?;
+                    rids.push(rid);
+                    rid
+                } else {
+                    tbl.insert_encoded_checked(values, wal_encode_scratch, expr_keys.as_deref())?
+                };
                 wal.append_row_record(
                     tx_id,
                     WalRecordType::Insert,
@@ -3560,35 +3571,18 @@ impl Catalog {
                     tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
                 }
             }
-        } else {
-            let mut rids = Vec::with_capacity(rows.len());
-            let loop_res: io::Result<()> = (|| {
-                for values in rows {
-                    let _ = tbl.preflight_insert(values)?;
-                    encode_row_with_spill_logged_into(tbl, wal, tx_id, values, wal_encode_scratch)?;
-                    let new_rid =
-                        tbl.insert_encoded_checked_unique_only(values, wal_encode_scratch)?;
-                    rids.push(new_rid);
-                    wal.append_row_record(
-                        tx_id,
-                        WalRecordType::Insert,
-                        &tbl.schema.table_name,
-                        new_rid.page_id,
-                        new_rid.slot_index,
-                        wal_encode_scratch,
-                    )?;
-                    let lsn = wal.last_appended_lsn();
-                    if lsn > 0 {
-                        tbl.heap.set_page_lsn(new_rid.page_id, lsn)?;
-                    }
-                }
-                Ok(())
-            })();
+            Ok(())
+        })();
+        // End the reservation even on a late constraint or I/O error, but
+        // retain the original error and maintain the inserted prefix below.
+        let finish = tbl.heap.finish_insert_batch();
+        if let Some(rids) = rids {
             // Always bring non-unique indexes up to date for every row already
             // inserted into the heap (even on mid-batch unique/I/O error).
             tbl.maintain_non_unique_indexes_batch(&rows[..rids.len()], &rids);
-            loop_res?;
         }
+        loop_res?;
+        finish?;
         if autocommit {
             self.pending_autocommit_tx_ids.push(tx_id);
         }

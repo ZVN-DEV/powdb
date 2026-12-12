@@ -1404,6 +1404,14 @@ impl HeapFile {
         self.disk.num_pages()
     }
 
+    pub(crate) fn begin_insert_batch(&mut self) {
+        self.disk.begin_insert_batch();
+    }
+
+    pub(crate) fn finish_insert_batch(&mut self) -> io::Result<()> {
+        self.disk.finish_insert_batch()
+    }
+
     pub(crate) fn begin_statement_snapshot(&mut self) {
         if self.statement_snapshot.is_some() {
             return;

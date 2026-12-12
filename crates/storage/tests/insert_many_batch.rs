@@ -90,6 +90,27 @@ fn wal_off_insert_many_without_a_spill_row_maintains_every_index() {
 }
 
 #[test]
+fn failed_logged_batch_releases_the_unused_tail_before_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table(schema()).unwrap();
+    cat.create_index_unique("T", "id", true).unwrap();
+    cat.create_index("T", "g").unwrap();
+    let row = vec![Value::Int(1), Value::Int(3), Value::Str("first".into())];
+    cat.begin_transaction().unwrap();
+    let error = cat.insert_many("T", &vec![row; 300]).unwrap_err();
+    assert!(error.to_string().contains("unique constraint"), "{error}");
+    let table = cat.get_table("T").unwrap();
+    assert_eq!(table.index_lookup_all("g", &Value::Int(3)).len(), 1);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("T.heap")).unwrap().len(),
+        u64::from(table.heap.num_pages()) * powdb_storage::page::PAGE_SIZE as u64
+    );
+    cat.rollback_to_last_sync().unwrap();
+    assert_eq!(cat.scan("T").unwrap().count(), 0);
+}
+
+#[test]
 fn logged_batch_matches_serial_heap_across_page_runs_and_spills() {
     let rows: Vec<_> = (0..320i64)
         .map(|i| {
