@@ -1530,10 +1530,22 @@ impl HeapFile {
         // Hot-path: the pinned page already has room. This is the bench's
         // insert_batch_1k / insert_single loop. No file growth happens here,
         // so the mmap stays mapped.
-        if let Some(page_id) = self.hot_page.as_ref().map(|hot| hot.page_id) {
+        //
+        // Only a data page may take the row. The hot slot can hold the
+        // superblock or an overflow-chain page, and a row written into either
+        // destroys it (ENG-9347: a superblock left hot by an ALTER made the
+        // heap unopenable). Such a hot page is skipped, not evicted: the
+        // free-space search below replaces it through `ensure_hot`.
+        let hot_takes_rows = self.hot_page_takes_rows();
+        if let Some(page_id) = self
+            .hot_page
+            .as_ref()
+            .filter(|_| hot_takes_rows)
+            .map(|hot| hot.page_id)
+        {
             self.remember_page_before_statement_write(page_id)?;
         }
-        if let Some(hot) = self.hot_page.as_mut() {
+        if let Some(hot) = self.hot_page.as_mut().filter(|_| hot_takes_rows) {
             if let Some(slot) = hot.page.insert(row_data) {
                 let page_id = hot.page_id;
                 hot.dirty = true;
@@ -1560,6 +1572,18 @@ impl HeapFile {
                 self.candidate_probes += 1;
             }
             self.ensure_hot(page_id)?;
+            if !self.hot_page_takes_rows() {
+                // The free list should only ever name data pages. If it names
+                // the superblock or an overflow page, writing a row there
+                // would destroy it, so drop the page from the list instead.
+                tracing::warn!(
+                    page_id,
+                    "heap free list named a page that is not a data page; \
+                     dropping it from the free list"
+                );
+                self.note_free_bytes(page_id, 0);
+                continue;
+            }
             self.remember_page_before_statement_write(page_id)?;
             // The summary counts space that deleted rows left behind, which
             // only exists as a contiguous run once the page is compacted.
@@ -1706,6 +1730,21 @@ impl HeapFile {
     /// instead of failing, so WAL replay can check the rest of the log before
     /// it decides. A slot that already holds `row_data` counts as applied.
     pub(crate) fn redo_insert(&mut self, rid: RowId, row_data: &[u8]) -> io::Result<RedoOutcome> {
+        // No row ever lives below the first data page: on a heap with a
+        // superblock, page 0 is the superblock. A record that names it was
+        // written by a build with ENG-9347 (a row inserted over the
+        // superblock). Placing it would destroy the superblock, so refuse
+        // and let the open fail loudly instead of making the heap unopenable.
+        if rid.page_id < self.first_data_page {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "replay: insert at {rid:?} names the heap superblock (page {}), \
+                     which never holds rows",
+                    rid.page_id
+                ),
+            ));
+        }
         // Grow the file so the target page exists. Initialise each new page
         // as a proper empty page so a later read sees a valid layout.
         if rid.page_id >= self.disk.num_pages() {
@@ -3335,15 +3374,78 @@ impl HeapFile {
     /// the new on-disk layout and must be skipped (otherwise replay would
     /// re-inject rows in the OLD layout next to the rewritten rows and
     /// corrupt the heap).
+    ///
+    /// The stamped set is every page `0..num_pages`, superblock and overflow
+    /// pages included, and [`Self::all_pages_at_min_lsn`] checks exactly that
+    /// set. Each page is stamped where its authoritative copy lives (see
+    /// [`Self::stamp_page_min_lsn_in_place`]) and never becomes the hot page.
+    /// This used to go through [`Self::set_page_lsn`], which loads each page
+    /// into the hot slot. On a heap that is only its superblock, page 0 was
+    /// left hot, and the next insert took the hot page and wrote its row over
+    /// the superblock: every later open failed with "bad heap superblock
+    /// magic" (ENG-9347).
     pub fn stamp_all_pages_min_lsn(&mut self, barrier_lsn: u64) -> io::Result<()> {
         if barrier_lsn == 0 {
             return Ok(());
         }
         let n = self.disk.num_pages();
         for page_id in 0..n {
-            self.set_page_lsn(page_id, barrier_lsn)?;
+            self.stamp_page_min_lsn_in_place(page_id, barrier_lsn)?;
         }
         Ok(())
+    }
+
+    /// Raise one page's LSN to at least `lsn` without changing which page is
+    /// hot. A page held in memory (the hot page or the dirty buffer) is
+    /// stamped there and marked dirty, so its LSN reaches disk in the same
+    /// write as its contents. A page that lives only on disk has no pending
+    /// change, so it is read, stamped, and written straight back, the way
+    /// [`Self::write_overflow_page`] and [`Self::ensure_heap_v3`] write
+    /// non-data pages. Either way an on-disk page that carries the new LSN
+    /// also carries every change made to it before the stamp, which is what
+    /// [`Self::all_pages_at_min_lsn`] relies on.
+    fn stamp_page_min_lsn_in_place(&mut self, page_id: u32, lsn: u64) -> io::Result<()> {
+        if let Some(hot) = self.hot_page.as_ref().filter(|hot| hot.page_id == page_id) {
+            if hot.page.lsn() >= lsn {
+                return Ok(());
+            }
+            self.remember_page_before_statement_write(page_id)?;
+            let hot = self.hot_page.as_mut().expect("hot page checked above");
+            hot.page.set_lsn(lsn);
+            hot.dirty = true;
+            return Ok(());
+        }
+        if let Some(page) = self.dirty_buffer.get(&page_id) {
+            if page.lsn() >= lsn {
+                return Ok(());
+            }
+            self.remember_page_before_statement_write(page_id)?;
+            self.dirty_buffer
+                .get_mut(&page_id)
+                .expect("dirty page checked above")
+                .set_lsn(lsn);
+            return Ok(());
+        }
+        let buf = self.disk.read_page(page_id)?;
+        if crate::page::page_lsn(&buf) >= lsn {
+            return Ok(());
+        }
+        let mut page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
+        self.remember_page_before_statement_write(page_id)?;
+        page.set_lsn(lsn);
+        page.stamp_checksum();
+        write_page_flushing(&mut self.disk, page_id, page.as_bytes())
+    }
+
+    /// True when the hot page may take a new row: it is a slotted data page.
+    /// The hot slot can also hold the superblock or an overflow-chain page
+    /// (anything [`Self::ensure_hot`] was asked to load, a bogus `RowId`
+    /// from a caller included), and writing a row into either destroys it.
+    #[inline]
+    fn hot_page_takes_rows(&self) -> bool {
+        self.hot_page
+            .as_ref()
+            .is_some_and(|hot| hot.page.page_type() == Some(PageType::Data))
     }
 
     /// The inverse of [`Self::stamp_all_pages_min_lsn`]: does every page
@@ -3567,6 +3669,185 @@ mod tests {
         let path = std::env::temp_dir().join(format!("powdb_heap_{name}_{}", std::process::id()));
         let heap = HeapFile::create(&path).unwrap();
         (heap, path)
+    }
+
+    fn hot_page_id(heap: &HeapFile) -> Option<u32> {
+        heap.hot_page.as_ref().map(|hot| hot.page_id)
+    }
+
+    /// A real encoded row: reopen validates every slot's row format.
+    fn user_row(name: &str, age: i64) -> Vec<u8> {
+        encode_row(&user_schema(), &[Value::Str(name.into()), Value::Int(age)])
+    }
+
+    /// ENG-9347: an ALTER on a never-written table stamps a heap that is only
+    /// its superblock. The stamp used to leave page 0 hot, and the next insert
+    /// wrote its row over the superblock.
+    #[test]
+    fn stamp_on_a_superblock_only_heap_keeps_the_superblock_out_of_the_insert_path() {
+        let (mut heap, path) = temp_heap("eng9347_stamp_empty");
+        assert_eq!(
+            heap.disk.num_pages(),
+            1,
+            "a new heap is only its superblock"
+        );
+        heap.stamp_all_pages_min_lsn(7).unwrap();
+        assert_eq!(
+            hot_page_id(&heap),
+            None,
+            "stamping must not load a hot page"
+        );
+        assert!(heap.all_pages_at_min_lsn(7));
+        assert_eq!(
+            heap.page_lsn(0),
+            7,
+            "the superblock is part of the stamped set"
+        );
+
+        let first = user_row("first row", 1);
+        let rid = heap.insert(&first).unwrap();
+        assert!(rid.page_id >= 1, "row landed on the superblock: {rid:?}");
+        heap.flush().unwrap();
+        drop(heap);
+
+        let heap = HeapFile::open(&path).expect("reopen after the stamp and an insert");
+        assert_eq!(heap.get(rid).unwrap().as_deref(), Some(&first[..]));
+        assert_eq!(heap.page_lsn(0), 7, "the superblock's stamp reached disk");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The stamped set is unchanged by the ENG-9347 fix: every page, with the
+    /// in-memory ones stamped in memory and left dirty, the on-disk ones
+    /// stamped on disk, and the hot page left exactly where it was.
+    #[test]
+    fn stamp_covers_every_page_and_leaves_the_hot_page_alone() {
+        let (mut heap, path) = temp_heap("eng9347_stamp_full");
+        let row = user_row(&"r".repeat(600), 2);
+        let mut rids = Vec::new();
+        for _ in 0..20 {
+            rids.push(heap.insert(&row).unwrap());
+        }
+        heap.flush().unwrap();
+        // One more insert leaves the last data page dirty in memory, then a
+        // touch of the first data page makes that one hot, while the
+        // superblock and the pages between live only on disk.
+        rids.push(heap.insert(&row).unwrap());
+        heap.set_page_lsn(rids[0].page_id, 1).unwrap();
+        let hot_before = hot_page_id(&heap);
+        assert_eq!(hot_before, Some(rids[0].page_id));
+        assert_eq!(
+            heap.dirty_page_count(),
+            1,
+            "the last data page is parked dirty"
+        );
+        let n = heap.disk.num_pages();
+        assert!(n >= 4, "want several data pages, got {n}");
+
+        assert!(!heap.all_pages_at_min_lsn(11));
+        heap.stamp_all_pages_min_lsn(11).unwrap();
+        assert_eq!(hot_page_id(&heap), hot_before, "the hot page must not move");
+        assert!(heap.all_pages_at_min_lsn(11));
+        for page_id in 0..n {
+            assert!(heap.page_lsn(page_id) >= 11, "page {page_id} not stamped");
+        }
+        // A lower barrier never lowers a stamp.
+        heap.stamp_all_pages_min_lsn(3).unwrap();
+        assert!(heap.all_pages_at_min_lsn(11));
+
+        heap.flush().unwrap();
+        drop(heap);
+        let heap = HeapFile::open(&path).unwrap();
+        assert!(heap.all_pages_at_min_lsn(11), "every stamp reached disk");
+        for rid in &rids {
+            assert_eq!(heap.get(*rid).unwrap().as_deref(), Some(&row[..]));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Whatever makes the superblock hot (here a replay-style `set_page_lsn`,
+    /// equally a point read or delete with a bogus RowId), an insert must
+    /// never take it.
+    #[test]
+    fn insert_never_takes_a_hot_superblock() {
+        let (mut heap, path) = temp_heap("eng9347_hot_superblock");
+        heap.set_page_lsn(0, 5).unwrap();
+        assert_eq!(
+            hot_page_id(&heap),
+            Some(0),
+            "precondition: superblock is hot"
+        );
+        let one = user_row("row", 1);
+        let rid = heap.insert(&one).unwrap();
+        assert!(rid.page_id >= 1, "row landed on the superblock: {rid:?}");
+        // A delete through a bogus RowId on page 0 loads it hot too.
+        heap.delete(RowId {
+            page_id: 0,
+            slot_index: 0,
+        })
+        .unwrap();
+        assert_eq!(hot_page_id(&heap), Some(0));
+        let two = user_row("row two", 2);
+        let rid2 = heap.insert(&two).unwrap();
+        assert!(rid2.page_id >= 1, "row landed on the superblock: {rid2:?}");
+        heap.flush().unwrap();
+        drop(heap);
+        let heap = HeapFile::open(&path).expect("superblock intact");
+        assert_eq!(heap.get(rid).unwrap().as_deref(), Some(&one[..]));
+        assert_eq!(heap.get(rid2).unwrap().as_deref(), Some(&two[..]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The same hazard for an overflow-chain page: a row written into a hot
+    /// overflow page overwrites the chunk header and payload.
+    #[test]
+    fn insert_never_takes_a_hot_overflow_page() {
+        let (mut heap, path) = temp_heap("eng9347_hot_overflow");
+        heap.insert(&user_row("seed", 0)).unwrap();
+        let chunk = vec![0xAB; 100];
+        let pid = heap.allocate_overflow_page().unwrap();
+        heap.write_overflow_page(pid, crate::page::OVERFLOW_CHAIN_END, &chunk, 9)
+            .unwrap();
+        heap.set_page_lsn(pid, 10).unwrap();
+        assert_eq!(
+            hot_page_id(&heap),
+            Some(pid),
+            "precondition: overflow page is hot"
+        );
+        let one = user_row("row", 1);
+        let rid = heap.insert(&one).unwrap();
+        assert_ne!(rid.page_id, pid, "row landed on the overflow page");
+        heap.flush().unwrap();
+        let stub = crate::row::OverflowStub {
+            total_len: chunk.len() as u64,
+            first_page: pid,
+            value_crc32: crc32fast::hash(&chunk),
+            flags: 0,
+            stub_version: 0,
+        };
+        assert_eq!(heap.read_overflow_value(&stub).unwrap(), chunk);
+        assert_eq!(heap.get(rid).unwrap().as_deref(), Some(&one[..]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Replay must refuse an Insert record that names the superblock (one a
+    /// build with ENG-9347 could have logged) instead of writing over it.
+    #[test]
+    fn insert_at_refuses_the_superblock() {
+        let (mut heap, path) = temp_heap("eng9347_insert_at_superblock");
+        let err = heap
+            .insert_at(
+                RowId {
+                    page_id: 0,
+                    slot_index: 0,
+                },
+                &user_row("row", 1),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        heap.flush().unwrap();
+        drop(heap);
+        HeapFile::open(&path).expect("superblock intact");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

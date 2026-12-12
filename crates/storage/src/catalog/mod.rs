@@ -78,6 +78,55 @@ fn validate_column_name(name: &str) -> io::Result<()> {
     validate_identifier("column", name)
 }
 
+/// Refuse a schema that cannot store any row: its encoding with every value
+/// missing already exceeds a page. `alter_table_add_column` checks this
+/// before it logs anything; without the check the backfill rewrite failed on
+/// the first row after the record was already in the WAL. The PowQL executor
+/// runs the same check with its own wording before it reaches the catalog.
+fn refuse_schema_with_no_room_for_a_row(schema: &Schema) -> io::Result<()> {
+    let empty_row = vec![Value::Empty; schema.columns.len()];
+    let size = crate::row::try_encode_row(schema, &empty_row)?.len();
+    if size <= crate::page::MAX_ROW_DATA_SIZE {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "cannot store any row of '{}': its {} columns need {size} bytes even with every \
+             value missing, and a row must fit {} bytes",
+            schema.table_name,
+            schema.columns.len(),
+            crate::page::MAX_ROW_DATA_SIZE
+        ),
+    ))
+}
+
+/// The file a column index of `table` lives in. Two (table, column) pairs can
+/// name the same file (`a`.`b_c` and `a_b`.`c` are both `a_b_c.idx`), which
+/// is why index creation refuses a name another table's index already holds
+/// (ENG-9349). The naming itself is on-disk format and is unchanged.
+pub(crate) fn column_index_file_name(table: &str, column: &str) -> String {
+    format!("{table}_{column}.idx")
+}
+
+/// The refusal for an index whose file another table's index already uses.
+/// Public so the PowQL executor can refuse a `type` declaration with the same
+/// words before it creates anything.
+pub fn column_index_file_conflict_message(
+    table: &str,
+    column: &str,
+    other_table: &str,
+    other_column: &str,
+) -> String {
+    format!(
+        "cannot create an index on '{table}.{column}': its file '{}' is already used by \
+         the index on '{other_table}.{other_column}'. Index files are named \
+         '<table>_<column>.idx', so these two names collide; use a table or column name \
+         that does not produce the same file name",
+        column_index_file_name(table, column)
+    )
+}
+
 /// On-disk catalog file: lists every table's schema so we can reopen them
 /// after a restart. Format is a small custom binary blob (no serde dep).
 ///
@@ -389,12 +438,14 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 /// rewrites `catalog.bin`. When a step after the record fails, the statement
 /// poisons the handle ([`Catalog::abandon_after_logged_ddl`]) and a poisoned
 /// handle refuses DDL, so nothing more is logged before the next open settles
-/// the statement from the log. A crash ends the log the same way. One
-/// statement predates this and breaks it: `alter_table_add_column` logs a
-/// required column before it refuses one for a table that has rows, and
-/// leaves the handle usable. That record changed nothing. The ALTER rule below
-/// skips it when a later ALTER of the table follows; as the table's last
-/// ALTER, the replay arm still applies it.
+/// the statement from the log. A crash ends the log the same way. A refused
+/// statement logs nothing: every DDL refusal, ALTER's included, comes before
+/// its record is appended (ENG-9348). Only a log written by an earlier build
+/// breaks the precondition. Such a build logged a required column before
+/// `alter_table_add_column` refused it for a table that had rows, and left the
+/// handle usable. That record changed nothing. The ALTER rule below skips it
+/// when a later ALTER of the table follows; as the table's last ALTER, the
+/// replay arm still applies it.
 ///
 /// - When the catalog names a table whose last create or drop record in the
 ///   log is a create, it already describes that last instance, and its heap
@@ -477,13 +528,15 @@ fn moot_table_records(
 /// The rows are then already in the new layout, and the replay arm decodes
 /// them with it instead of rewriting them a second time.
 ///
-/// One statement breaks that premise: an ALTER that refuses a required column
-/// for a table with rows logs its record first and leaves the handle usable,
-/// so rows written after it carry later LSNs while the heap keeps the old
-/// layout. Only an ALTER barrier stamps the heap superblock (page 0), so that
-/// page stays below the refused record's LSN and this answers no. A change to
-/// the pages the barrier stamp and `all_pages_at_min_lsn` cover has to keep
-/// that true, or that ALTER has to refuse before it logs.
+/// A refused ALTER never reaches this: every refusal comes before the record
+/// is logged (ENG-9348), so a refused statement leaves nothing to replay. A
+/// log written by an earlier build can still hold one. Such a build logged a
+/// required column before refusing it for a table with rows and left the
+/// handle usable, so rows written after it carry later LSNs while the heap
+/// keeps the old layout. Only an ALTER barrier stamps the heap superblock
+/// (page 0), so that page stays below the refused record's LSN and this
+/// answers no. While such logs can still be replayed, a change to the pages
+/// the barrier stamp and `all_pages_at_min_lsn` cover has to keep that true.
 fn alter_rewrite_reached_disk(heap: &HeapFile, lsn: u64) -> bool {
     lsn > 0 && heap.all_pages_at_min_lsn(lsn)
 }
@@ -976,6 +1029,7 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
+        cat.report_column_index_file_conflicts();
         if let Err(error) = cat.replay_wal(archive) {
             // A refused or failed replay must leave the directory exactly as
             // recoverable as it found it. Dropping `cat` normally would run
@@ -1090,7 +1144,7 @@ impl Catalog {
             tables.push(table);
         }
         let wal = Wal::open_read_only(&wal_path, WAL_BATCH_SIZE)?;
-        Ok(Catalog {
+        let cat = Catalog {
             tables,
             name_to_slot,
             data_dir: data_dir.to_path_buf(),
@@ -1115,7 +1169,9 @@ impl Catalog {
             sync_poisoned: false,
             pending_wal_sync_mode: None,
             wal_encode_scratch: Vec::new(),
-        })
+        };
+        cat.report_column_index_file_conflicts();
+        Ok(cat)
     }
 
     /// Replay every record currently buffered in the WAL file onto the open
@@ -1791,7 +1847,6 @@ impl Catalog {
                                     tbl.schema.columns.iter().position(|c| c.name == col_name)
                                 {
                                     let mut old_schema = tbl.schema.clone();
-                                    let has_rows = tbl.heap.has_rows()?;
                                     let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                     tbl.schema.columns.remove(idx);
                                     for (i, c) in tbl.schema.columns.iter_mut().enumerate() {
@@ -1801,20 +1856,23 @@ impl Catalog {
                                     if rewritten {
                                         old_schema = tbl.schema.clone();
                                     }
-                                    if has_rows {
-                                        let fill = vec![Value::Empty; tbl.schema.columns.len()];
-                                        let data_dir = self.data_dir.clone();
-                                        tbl.rewrite_rows_for_schema_change(
-                                            &old_schema,
-                                            &fill,
-                                            &data_dir,
-                                        )
-                                        .map_err(|error| {
-                                            StorageError::WalReplay(format!(
-                                                "table '{table_name}': drop column rewrite failed: {error}"
-                                            ))
-                                        })?;
-                                    }
+                                    // Always rewrite, even with no rows: the rewrite is
+                                    // also where every surviving index re-reads its
+                                    // column position by name, and a drop shifts every
+                                    // column after the dropped one. Same as the live
+                                    // `alter_table_drop_column`.
+                                    let fill = vec![Value::Empty; tbl.schema.columns.len()];
+                                    let data_dir = self.data_dir.clone();
+                                    tbl.rewrite_rows_for_schema_change(
+                                        &old_schema,
+                                        &fill,
+                                        &data_dir,
+                                    )
+                                    .map_err(|error| {
+                                        StorageError::WalReplay(format!(
+                                            "table '{table_name}': drop column rewrite failed: {error}"
+                                        ))
+                                    })?;
                                 }
                                 if rec.lsn > 0 {
                                     tbl.heap.stamp_all_pages_min_lsn(rec.lsn).map_err(|error| {
@@ -4072,6 +4130,14 @@ impl Catalog {
         unique: bool,
     ) -> io::Result<()> {
         self.ensure_no_active_transaction_for_ddl("create index")?;
+        {
+            let tbl = self.by_name(table)?;
+            // An existing index is a no-op below, so only a new one can
+            // claim a file.
+            if tbl.schema.column_index(column).is_some() && !tbl.has_index(column) {
+                self.refuse_column_index_file_conflict(table, column)?;
+            }
+        }
         self.invalidate_structure();
         let data_dir = self.data_dir.clone();
         self.by_name_mut(table)?
@@ -4770,6 +4836,80 @@ impl Catalog {
             .unwrap_or(false)
     }
 
+    /// The column index of *another* table whose file an index on
+    /// `table.column` would share, as `(table, column)`, or `None` when the
+    /// file name is free. Column indexes live in `{table}_{column}.idx`, so
+    /// `a`.`b_c` and `a_b`.`c` both map to `a_b_c.idx`; two indexes in one
+    /// file overwrite each other's tree and a drop of either table deletes
+    /// both (ENG-9349). Callers that create several objects in one statement
+    /// (a `type` with `unique` fields) check every index first, so the
+    /// statement is refused before anything is created.
+    pub fn column_index_file_conflict(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<(String, String)> {
+        let file = column_index_file_name(table, column);
+        self.tables
+            .iter()
+            .filter(|other| other.schema.table_name != table)
+            .find_map(|other| {
+                other
+                    .indexed_column_names()
+                    .into_iter()
+                    .find(|other_col| {
+                        column_index_file_name(&other.schema.table_name, other_col) == file
+                    })
+                    .map(|other_col| (other.schema.table_name.clone(), other_col))
+            })
+    }
+
+    /// Refuse an index on `table.column` whose file another table's index
+    /// already uses. See [`Self::column_index_file_conflict`].
+    fn refuse_column_index_file_conflict(&self, table: &str, column: &str) -> io::Result<()> {
+        match self.column_index_file_conflict(table, column) {
+            None => Ok(()),
+            Some((other_table, other_col)) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                column_index_file_conflict_message(table, column, &other_table, &other_col),
+            )),
+        }
+    }
+
+    /// Log an error for every pair of column indexes that share one file.
+    /// Directories created before index creation refused such a pair
+    /// (ENG-9349) can hold one; the open goes ahead, because refusing would
+    /// strand data that is still readable, but the operator is told which
+    /// two indexes are involved so one can be dropped and re-created under a
+    /// table or column name that does not collide.
+    fn report_column_index_file_conflicts(&self) {
+        let mut owners: FxHashMap<String, (String, String)> = FxHashMap::default();
+        for tbl in &self.tables {
+            for col in tbl.indexed_column_names() {
+                let file = column_index_file_name(&tbl.schema.table_name, &col);
+                match owners.get(&file) {
+                    Some((first_table, first_col)) => {
+                        tracing::error!(
+                            file = %file,
+                            first = %format!("{first_table}.{first_col}"),
+                            second = %format!("{}.{col}", tbl.schema.table_name),
+                            "two column indexes share one index file: the index on \
+                             {first_table}.{first_col} and the index on {}.{col} both use \
+                             {file}, so each overwrites the other's tree, lookups on either \
+                             can answer from the other table, and dropping either table \
+                             deletes both. Drop both indexes, then re-create the one you \
+                             need; creating the other is refused while the names collide",
+                            tbl.schema.table_name
+                        );
+                    }
+                    None => {
+                        owners.insert(file, (tbl.schema.table_name.clone(), col));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn index_lookup(&self, table: &str, column: &str, key: &Value) -> io::Result<Option<Row>> {
         Ok(self
             .by_name(table)?
@@ -4901,15 +5041,40 @@ impl Catalog {
         self.ensure_no_active_transaction_for_ddl("alter table add column")?;
         self.invalidate_structure();
         let data_dir = self.data_dir.clone();
-        {
-            let tbl = self.by_name_mut(table)?;
+        // Every refusal comes before the DdlAddColumn record is logged. A
+        // logged record is applied by the next replay (a crash, or the reopen
+        // a statement rollback does) whether or not this call went on to
+        // succeed, so refusing after the append left a "refused" column that
+        // the next rollback added anyway, rewriting the heap under rows
+        // written in the old layout (ENG-9348).
+        validate_column_name(&col.name)?;
+        // Peek at the heap to learn whether there are any existing rows at
+        // all. An empty table is always safe to alter: no rewrite needed,
+        // required columns are fine, etc.
+        let has_rows = {
+            let tbl = self.by_name(table)?;
             if tbl.schema.columns.iter().any(|c| c.name == col.name) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("column '{}' already exists in table '{table}'", col.name),
                 ));
             }
+            let mut widened = tbl.schema.clone();
+            widened.columns.push(col.clone());
+            refuse_schema_with_no_room_for_a_row(&widened)?;
+            tbl.heap.has_rows()?
+        };
+        if has_rows && col.required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot add required column '{}' to non-empty table '{table}': \
+                     no default value to backfill existing rows with",
+                    col.name
+                ),
+            ));
         }
+
         const VERB: &str = "alter table add column";
         let logged = !self.wal.is_off();
         let barrier_lsn = if logged {
@@ -4921,25 +5086,6 @@ impl Catalog {
         let tbl = self.by_name_mut(table)?;
 
         let old_schema = tbl.schema.clone();
-
-        // Peek at the heap to learn whether there are any existing
-        // rows at all. An empty table is always safe to alter — no
-        // rewrite needed, required columns are fine, etc.
-        let has_rows = match tbl.heap.has_rows() {
-            Ok(has_rows) => has_rows,
-            Err(error) => return Err(self.fail_ddl(logged, VERB, table, error)),
-        };
-
-        if has_rows && col.required {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cannot add required column '{}' to non-empty table '{table}': \
-                     no default value to backfill existing rows with",
-                    col.name
-                ),
-            ));
-        }
 
         // Commit the new column into the schema and refresh the
         // cached layout so the rewrite below encodes with the new
@@ -4996,8 +5142,9 @@ impl Catalog {
     ///
     /// The fix mirrors `alter_table_add_column`: snapshot the old
     /// schema, mutate to the new schema, then rewrite every row
-    /// through `Table::rewrite_rows_for_schema_change`. Dropping a
-    /// column from an empty table skips the rewrite.
+    /// through `Table::rewrite_rows_for_schema_change`. The rewrite runs
+    /// even on an empty table, because it is also what moves every
+    /// surviving index onto its column's new position.
     pub fn alter_table_drop_column(&mut self, table: &str, col_name: &str) -> io::Result<()> {
         self.ensure_no_active_transaction_for_ddl("alter table drop column")?;
         self.invalidate_structure();
@@ -5031,10 +5178,8 @@ impl Catalog {
                 ),
             ));
         }
-        let removed_expression_index_ids = self
-            .by_name_mut(table)?
-            .remove_expression_indexes_for_root(col_name);
-        let had_plain_index = self.by_name_mut(table)?.remove_index_for_column(col_name);
+        // Every refusal is above this line, and nothing in memory changes
+        // until the record is logged (ENG-9348).
         const VERB: &str = "alter table drop column";
         let logged = !self.wal.is_off();
         let barrier_lsn = if logged {
@@ -5043,6 +5188,10 @@ impl Catalog {
         } else {
             0
         };
+        let removed_expression_index_ids = self
+            .by_name_mut(table)?
+            .remove_expression_indexes_for_root(col_name);
+        let had_plain_index = self.by_name_mut(table)?.remove_index_for_column(col_name);
         let tbl = self.by_name_mut(table)?;
         let idx = tbl
             .schema
@@ -5058,10 +5207,6 @@ impl Catalog {
 
         // Snapshot for decoding old rows.
         let old_schema = tbl.schema.clone();
-        let has_rows = match tbl.heap.has_rows() {
-            Ok(has_rows) => has_rows,
-            Err(error) => return Err(self.fail_ddl(logged, VERB, table, error)),
-        };
 
         // Commit the schema change.
         tbl.schema.columns.remove(idx);
@@ -5071,16 +5216,19 @@ impl Catalog {
         tbl.refresh_layout();
 
         // From here on a failure leaves the logged statement half applied.
-        let mut applied = Ok(());
-        if has_rows {
-            // Build a filler matching the new (smaller) shape. The
-            // rewrite path overwrites each new-column slot from the
-            // matching old-column value by name, so the filler only
-            // matters for brand-new columns — drop has none, so
-            // `Empty` is a safe placeholder that never gets read.
-            let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-            applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
-        }
+        // Build a filler matching the new (smaller) shape. The rewrite path
+        // overwrites each new-column slot from the matching old-column value
+        // by name, so the filler only matters for brand-new columns — drop has
+        // none, so `Empty` is a safe placeholder that never gets read.
+        //
+        // Run the rewrite even when the table has no rows. It is also where
+        // every surviving index re-reads its column position by name, and a
+        // drop shifts every column after the dropped one. Skipping it on an
+        // empty table left those indexes on their old positions, so the next
+        // insert indexed past the end of the row and aborted the process. On
+        // an empty heap it rewrites nothing and rebuilds empty indexes.
+        let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
+        let mut applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
         // P0 fix: see matching comment in alter_table_add_column.
         if barrier_lsn > 0 {
             applied = applied
