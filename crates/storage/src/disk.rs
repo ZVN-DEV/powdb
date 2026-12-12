@@ -247,7 +247,7 @@ impl DiskManager {
     /// its own id and checksum before issuing one write of up to 128 KiB.
     fn extend_insert_batch(
         &mut self,
-        write: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+        mut write: impl FnMut(&File, &[u8], u64) -> io::Result<()>,
     ) -> io::Result<()> {
         const PAGES: u32 = 32;
         let end = self.num_pages.saturating_add(PAGES);
@@ -268,7 +268,13 @@ impl DiskManager {
                 | io::ErrorKind::QuotaExceeded
                 | io::ErrorKind::FileTooLarge => {
                     self.insert_extent_end = None;
-                    return write_all_at(&self.file, &images[..PAGE_SIZE], offset);
+                    if let Err(retry) = write(&self.file, &images[..PAGE_SIZE], offset) {
+                        // This page has not advanced num_pages, so statement
+                        // rollback cannot see a partial retry either.
+                        self.file.set_len(offset)?;
+                        return Err(retry);
+                    }
+                    return Ok(());
                 }
                 _ => return Err(error),
             }
@@ -791,16 +797,28 @@ mod tests {
     #[test]
     fn partial_insert_extent_is_unwound_and_only_space_errors_retry() {
         use io::ErrorKind;
-        for kind in [ErrorKind::StorageFull, ErrorKind::Other] {
+        for (kind, fail_retry) in [
+            (ErrorKind::StorageFull, false),
+            (ErrorKind::StorageFull, true),
+            (ErrorKind::Other, false),
+        ] {
             let (dir, mut disk) = batch_fixture();
             let start = disk.num_pages();
             let last = disk.read_page(start - 1).unwrap();
             disk.begin_insert_batch();
             let result = disk.extend_insert_batch(|file, bytes, offset| {
+                if bytes.len() == PAGE_SIZE {
+                    assert_eq!(kind, ErrorKind::StorageFull);
+                    if !fail_retry {
+                        return write_all_at(file, bytes, offset);
+                    }
+                    write_all_at(file, &bytes[..17], offset)?;
+                    return Err(io::Error::from(kind));
+                }
                 write_all_at(file, &bytes[..PAGE_SIZE + 1], offset)?;
                 Err(io::Error::from(kind))
             });
-            let expected = if kind == ErrorKind::StorageFull {
+            let expected = if kind == ErrorKind::StorageFull && !fail_retry {
                 result.unwrap();
                 assert!(disk.insert_extent_end.is_none());
                 start + 1
