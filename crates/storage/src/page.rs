@@ -959,6 +959,26 @@ pub fn page_lsn(page_bytes: &[u8]) -> u64 {
     )
 }
 
+/// Whether raw page bytes carry a page type, that is, whether any build ever
+/// wrote a page here. Every write path, legacy ones included, sets the type
+/// byte; a page that was allocated but never written, or one whose block
+/// reads back as zeros, has type 0.
+///
+/// The heap uses this below its recorded count of written pages (see
+/// `HeapFile`'s superblock): there every page was written and fsynced, so a
+/// page without a type lost that write rather than never had one.
+#[inline]
+pub fn page_was_written(page_bytes: &[u8]) -> bool {
+    page_bytes[4] != 0
+}
+
+/// Whether a page's checksum flag is set (see [`Page::has_checksum`]), read
+/// straight from its bytes.
+#[inline]
+pub fn page_bytes_have_checksum(page_bytes: &[u8]) -> bool {
+    page_bytes[5] & FLAG_HAS_CHECKSUM != 0
+}
+
 #[inline]
 pub fn iter_page_slots(page_bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     // Overflow-chain pages carry value payload where a data page keeps its

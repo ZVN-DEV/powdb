@@ -305,6 +305,7 @@ fn seed_bad_chain() -> (tempfile::TempDir, Engine) {
     let rid = table.heap.scan().next().unwrap().unwrap().0;
     let raw = table.heap.get(rid).unwrap().unwrap();
     let stub = powdb_storage::row::raw_stub(table.schema(), table.row_layout(), &raw, 1)
+        .unwrap()
         .expect("payload must be spilled");
     table
         .heap

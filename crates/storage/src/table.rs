@@ -1031,7 +1031,7 @@ impl Table {
             // auto ids that collide with existing rows.
             for item in self.heap.scan() {
                 let (_rid, row) = item?;
-                let decoded = crate::row::decode_row(&self.schema, &row);
+                let decoded = crate::row::decode_row(&self.schema, &row)?;
                 for &i in &auto_idxs {
                     if let Some(Value::Int(v)) = decoded.get(i) {
                         if *v >= next[i] {
@@ -1150,7 +1150,7 @@ impl Table {
                     self.heap.read_overflow_value(stub).map_err(io::Error::from)
                 })?
             } else {
-                decode_row(old_schema, old_bytes)
+                decode_row(old_schema, old_bytes)?
             };
             // Start from the caller-supplied defaults for the new shape, then
             // overwrite with whatever the old row had. Dropped columns are
@@ -1457,13 +1457,21 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         let mut heads: Vec<u32> = Vec::new();
+        // A row whose stub cannot be read stops the sweep: carrying on would
+        // free the chain that row still points at.
+        let mut stub_err: Option<crate::row::RowLayoutMismatch> = None;
         self.heap.for_each_row(|_rid, bytes| {
-            if crate::row::row_is_v2(bytes) {
-                crate::row::for_each_stub(schema, layout, bytes, |_col, stub| {
+            if stub_err.is_none() && crate::row::row_is_v2(bytes) {
+                if let Err(e) = crate::row::for_each_stub(schema, layout, bytes, |_col, stub| {
                     heads.push(stub.first_page);
-                });
+                }) {
+                    stub_err = Some(e);
+                }
             }
         })?;
+        if let Some(e) = stub_err {
+            return Err(e.into());
+        }
         let mut referenced: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for head in heads {
             for pid in self.heap.overflow_chain_pages(head)? {
@@ -1496,7 +1504,7 @@ impl Table {
         let mut heads: Vec<u32> = Vec::new();
         crate::row::for_each_stub(&self.schema, &self.row_layout, &data, |_col, stub| {
             heads.push(stub.first_page);
-        });
+        })?;
         let mut pages = Vec::new();
         for head in heads {
             pages.extend(self.heap.overflow_chain_pages(head)?);
@@ -1757,7 +1765,7 @@ impl Table {
                     owned = row[entry.col_idx].clone();
                     &owned
                 } else {
-                    owned = decode_column(schema, layout, raw, entry.col_idx);
+                    owned = decode_column(schema, layout, raw, entry.col_idx)?;
                     &owned
                 };
                 if v.is_empty() {
@@ -1789,7 +1797,7 @@ impl Table {
                         heap.read_overflow_value(stub).map_err(io::Error::from)
                     })?
                 } else {
-                    decode_row(schema, raw)
+                    decode_row(schema, raw)?
                 };
                 let key = expression_key(&entry.meta, &row[entry.root_col_idx])?;
                 if key.is_empty() {
@@ -1831,13 +1839,13 @@ impl Table {
                     Ok(crate::row::decode_inline_body_with_layout(
                         &self.row_layout,
                         &data[crate::row::ROW_PREFIX_SIZE..],
-                    ))
+                    )?)
                 }
             } else {
                 Ok(crate::row::decode_inline_body_with_layout(
                     &self.row_layout,
                     data,
-                ))
+                )?)
             }
         })
     }
@@ -1864,10 +1872,10 @@ impl Table {
                         crate::row::decode_inline_body_with_layout(
                             &self.row_layout,
                             &data[crate::row::ROW_PREFIX_SIZE..],
-                        )
+                        )?
                     }
                 } else {
-                    crate::row::decode_inline_body_with_layout(&self.row_layout, data)
+                    crate::row::decode_inline_body_with_layout(&self.row_layout, data)?
                 },
             );
             Ok(())
@@ -1914,28 +1922,28 @@ impl Table {
                 continue;
             }
 
-            let value = if let Some(stub) = crate::row::raw_stub(schema, layout, data, column_index)
-            {
-                let bytes = heap.read_overflow_value(&stub).map_err(io::Error::from)?;
-                match schema.columns[column_index].type_id {
-                    TypeId::Str => Value::Str(String::from_utf8(bytes).map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid UTF-8 in projected string column: {error}"),
-                        )
-                    })?),
-                    TypeId::Bytes => Value::Bytes(bytes),
-                    TypeId::Json => Value::Json(bytes.into()),
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "fixed-width column has an overflow stub",
-                        ));
+            let value =
+                if let Some(stub) = crate::row::raw_stub(schema, layout, data, column_index)? {
+                    let bytes = heap.read_overflow_value(&stub).map_err(io::Error::from)?;
+                    match schema.columns[column_index].type_id {
+                        TypeId::Str => Value::Str(String::from_utf8(bytes).map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid UTF-8 in projected string column: {error}"),
+                            )
+                        })?),
+                        TypeId::Bytes => Value::Bytes(bytes),
+                        TypeId::Json => Value::Json(bytes.into()),
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "fixed-width column has an overflow stub",
+                            ));
+                        }
                     }
-                }
-            } else {
-                decode_column(schema, layout, data, column_index)
-            };
+                } else {
+                    decode_column(schema, layout, data, column_index)?
+                };
             values.push(value);
         }
         Ok(values)
@@ -2037,13 +2045,17 @@ impl Table {
         // fast path is unchanged (no v2 row ⇒ `raw_stub` is always None ⇒ no
         // allocation, no deferral).
         let mut deferred: Vec<(usize, crate::row::OverflowStub)> = Vec::new();
-        heap.with_row_bytes(rid, |data| {
+        //
+        // A row whose bytes do not fit the layout fails the delete before the
+        // heap slot is touched; the statement's rollback restores any index
+        // key this loop already removed.
+        heap.with_row_bytes(rid, |data| -> Result<(), crate::row::RowLayoutMismatch> {
             for (slot, entry) in indexed_cols.iter_mut().enumerate() {
-                if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx) {
+                if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx)? {
                     deferred.push((slot, stub));
                     continue;
                 }
-                let val = decode_column(schema, layout, data, entry.col_idx);
+                let val = decode_column(schema, layout, data, entry.col_idx)?;
                 if val.is_empty() {
                     continue;
                 }
@@ -2062,7 +2074,9 @@ impl Table {
                     entry.btree.delete_non_unique(&val, rid);
                 }
             }
-        })?;
+            Ok(())
+        })?
+        .transpose()?;
 
         // Reassemble + delete keys for any spilled indexed columns (rare:
         // `plan_spill` keeps indexed columns inline, so this only fires for
@@ -2166,33 +2180,46 @@ impl Table {
             })
             .collect();
         let mut deferred: Vec<(usize, crate::row::OverflowStub, RowId)> = Vec::new();
+        // A row whose bytes do not fit the layout still goes (the heap hook
+        // cannot veto the delete); the error is returned once every other
+        // row's keys are out of the indexes, so the statement fails and
+        // rolls back instead of panicking.
+        let mut decode_err: Option<crate::row::RowLayoutMismatch> = None;
 
         let mut count = 0u64;
         for &rid in rids {
             let found = heap.delete_with_hook(rid, |data| {
-                for (slot_i, entry) in indexed_cols.iter().enumerate() {
-                    if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx) {
-                        deferred.push((slot_i, stub, rid));
-                        continue;
-                    }
-                    let v = decode_column(schema, layout, data, entry.col_idx);
-                    if v.is_empty() {
-                        continue;
-                    }
-                    match &mut batches[slot_i] {
-                        IndexDeleteBatch::UniqueInt(keys) => {
-                            if let Value::Int(i) = v {
-                                keys.push(i);
+                let mut collect = || -> Result<(), crate::row::RowLayoutMismatch> {
+                    for (slot_i, entry) in indexed_cols.iter().enumerate() {
+                        if let Some(stub) =
+                            crate::row::raw_stub(schema, layout, data, entry.col_idx)?
+                        {
+                            deferred.push((slot_i, stub, rid));
+                            continue;
+                        }
+                        let v = decode_column(schema, layout, data, entry.col_idx)?;
+                        if v.is_empty() {
+                            continue;
+                        }
+                        match &mut batches[slot_i] {
+                            IndexDeleteBatch::UniqueInt(keys) => {
+                                if let Value::Int(i) = v {
+                                    keys.push(i);
+                                }
+                            }
+                            IndexDeleteBatch::SortedKeys(keys) => {
+                                if entry.unique {
+                                    keys.push(v);
+                                } else {
+                                    keys.push(BTree::make_composite_key(&v, rid));
+                                }
                             }
                         }
-                        IndexDeleteBatch::SortedKeys(keys) => {
-                            if entry.unique {
-                                keys.push(v);
-                            } else {
-                                keys.push(BTree::make_composite_key(&v, rid));
-                            }
-                        }
                     }
+                    Ok(())
+                };
+                if let Err(e) = collect() {
+                    decode_err.get_or_insert(e);
                 }
             })?;
             if found {
@@ -2244,6 +2271,9 @@ impl Table {
             }
         }
 
+        if let Some(e) = decode_err {
+            return Err(e.into());
+        }
         Ok(count)
     }
 
@@ -2340,30 +2370,40 @@ impl Table {
         // (P2: a v1-only decode_column would yield Empty ⇒ dangling entry).
         let mut deferred: Vec<(usize, crate::row::OverflowStub, RowId)> = Vec::new();
 
+        // See `delete_many`: a row that will not decode is still deleted and
+        // still reaches `user_hook` (so the WAL matches the heap), and the
+        // error is returned after the scan.
+        let mut decode_err: Option<crate::row::RowLayoutMismatch> = None;
         let count = heap.scan_delete_matching(pred, |rid, data| {
-            for (slot_i, entry) in indexed_cols.iter().enumerate() {
-                if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx) {
-                    deferred.push((slot_i, stub, rid));
-                    continue;
-                }
-                let v = decode_column(schema, layout, data, entry.col_idx);
-                if v.is_empty() {
-                    continue;
-                }
-                match &mut batches[slot_i] {
-                    IndexDeleteBatch::UniqueInt(keys) => {
-                        if let Value::Int(i) = v {
-                            keys.push(i);
+            let mut collect = || -> Result<(), crate::row::RowLayoutMismatch> {
+                for (slot_i, entry) in indexed_cols.iter().enumerate() {
+                    if let Some(stub) = crate::row::raw_stub(schema, layout, data, entry.col_idx)? {
+                        deferred.push((slot_i, stub, rid));
+                        continue;
+                    }
+                    let v = decode_column(schema, layout, data, entry.col_idx)?;
+                    if v.is_empty() {
+                        continue;
+                    }
+                    match &mut batches[slot_i] {
+                        IndexDeleteBatch::UniqueInt(keys) => {
+                            if let Value::Int(i) = v {
+                                keys.push(i);
+                            }
+                        }
+                        IndexDeleteBatch::SortedKeys(keys) => {
+                            if entry.unique {
+                                keys.push(v);
+                            } else {
+                                keys.push(BTree::make_composite_key(&v, rid));
+                            }
                         }
                     }
-                    IndexDeleteBatch::SortedKeys(keys) => {
-                        if entry.unique {
-                            keys.push(v);
-                        } else {
-                            keys.push(BTree::make_composite_key(&v, rid));
-                        }
-                    }
                 }
+                Ok(())
+            };
+            if let Err(e) = collect() {
+                decode_err.get_or_insert(e);
             }
             user_hook(rid, data);
         })?;
@@ -2413,6 +2453,9 @@ impl Table {
                     }
                 }
             }
+        }
+        if let Some(e) = decode_err {
+            return Err(e.into());
         }
         Ok(count)
     }
@@ -2532,7 +2575,11 @@ impl Table {
         let schema = &self.schema;
         let layout = &self.row_layout;
         for entry in self.indexed_cols.iter_mut() {
-            let val = decode_column(schema, layout, raw_row_bytes, entry.col_idx);
+            // `patch_var_col_raw_into` proved every indexed column decodes
+            // from these bytes before the row moved.
+            let Ok(val) = decode_column(schema, layout, raw_row_bytes, entry.col_idx) else {
+                continue;
+            };
             if val.is_empty() {
                 continue;
             }
@@ -2571,7 +2618,13 @@ impl Table {
         let layout = &self.row_layout;
         let mut non_unique_slot = 0usize;
         for entry in self.indexed_cols.iter_mut() {
-            let val = decode_column(schema, layout, raw_row_bytes, entry.col_idx);
+            // Proved decodable by `patch_var_col_raw_into`, as above.
+            let Ok(val) = decode_column(schema, layout, raw_row_bytes, entry.col_idx) else {
+                if !entry.unique {
+                    non_unique_slot += 1;
+                }
+                continue;
+            };
             if entry.unique {
                 if val.is_empty() {
                     continue;
@@ -2827,10 +2880,26 @@ impl Table {
         new_value: Option<&[u8]>,
         out: &mut Vec<u8>,
     ) -> io::Result<Option<Option<()>>> {
-        let layout = &self.row_layout;
-        self.heap.with_row_bytes(rid, |old_bytes| {
+        let Table {
+            heap,
+            schema,
+            row_layout: layout,
+            indexed_cols,
+            ..
+        } = self;
+        let patched = heap.with_row_bytes(rid, |old_bytes| {
             crate::row::patch_var_column_into(old_bytes, layout, col_idx, new_value, out)
-        })
+        })?;
+        // The caller repoints every column index from `out` if the row
+        // relocates, and that repoint cannot fail. Prove here that each
+        // indexed column decodes, so a row that does not fit its layout
+        // fails the update instead.
+        if let Some(Some(())) = patched {
+            for entry in indexed_cols.iter() {
+                decode_column(schema, layout, out, entry.col_idx)?;
+            }
+        }
+        Ok(patched)
     }
 
     /// Cached row layout for this table. Used by the executor to plan
@@ -2900,7 +2969,7 @@ impl Table {
             let row = if crate::row::row_is_v2(&data) {
                 self.decode_spilled_row(&data)?
             } else {
-                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, &data)
+                crate::row::decode_inline_row_with_layout(&self.schema, &self.row_layout, &data)?
             };
             Ok((rid, row))
         })
@@ -3243,8 +3312,16 @@ mod projected_tests {
         let rid = table.insert(&row).expect("insert spilled row");
         let raw = table.heap.get(rid).expect("read row").expect("raw row");
         assert!(crate::row::row_is_v2(&raw));
-        assert!(crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 1).is_some());
-        assert!(crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 2).is_some());
+        assert!(
+            crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 1)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 2)
+                .unwrap()
+                .is_some()
+        );
         (dir, table, rid, row)
     }
 
@@ -3302,8 +3379,9 @@ mod projected_tests {
                         bytes.len() < payload.len(),
                         "v2 slot must stay a stub, not a rehydrated row"
                     );
-                    let stub =
-                        crate::row::raw_stub(&schema, &layout, bytes, 2).expect("payload stub");
+                    let stub = crate::row::raw_stub(&schema, &layout, bytes, 2)
+                        .unwrap()
+                        .expect("payload stub");
                     let fetched = slot.read_overflow(&stub).expect("chain");
                     assert_eq!(fetched, *payload);
                 }
@@ -3318,6 +3396,7 @@ mod projected_tests {
         let (_dir, mut table, rid, row) = projected_table();
         let raw = table.heap.get(rid).expect("read row").expect("raw row");
         let document_stub = crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 1)
+            .unwrap()
             .expect("document stub");
         table
             .heap
@@ -3362,7 +3441,9 @@ mod projected_tests {
             .expect("short row bytes")
             .expect("short row present");
         assert!(
-            crate::row::raw_stub(&table.schema, table.row_layout(), &short_raw, 2).is_none(),
+            crate::row::raw_stub(&table.schema, table.row_layout(), &short_raw, 2)
+                .unwrap()
+                .is_none(),
             "the short payload must stay inline"
         );
 
@@ -3413,8 +3494,9 @@ mod projected_tests {
             .get(spilled_rid)
             .expect("read row")
             .expect("raw row");
-        let payload_stub =
-            crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 2).expect("payload stub");
+        let payload_stub = crate::row::raw_stub(&table.schema, table.row_layout(), &raw, 2)
+            .unwrap()
+            .expect("payload stub");
         table
             .heap
             .write_overflow_page(payload_stub.first_page, OVERFLOW_CHAIN_END, b"corrupt", 0)

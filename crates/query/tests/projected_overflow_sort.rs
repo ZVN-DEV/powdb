@@ -207,8 +207,8 @@ fn payload_page_for_id(path: &Path, id: i64) -> u32 {
     let heap = HeapFile::open(path).unwrap();
     let mut found = None;
     heap.try_for_each_row(|_rid, data| {
-        if decode_column(&schema, &layout, data, 0) == Value::Int(id) {
-            if let Some(stub) = raw_stub(&schema, &layout, data, 2) {
+        if decode_column(&schema, &layout, data, 0).unwrap() == Value::Int(id) {
+            if let Some(stub) = raw_stub(&schema, &layout, data, 2).unwrap() {
                 found = Some(stub.first_page);
                 return ControlFlow::Break(());
             }

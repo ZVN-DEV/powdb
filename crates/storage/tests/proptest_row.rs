@@ -146,7 +146,7 @@ proptest! {
         ) as usize;
         prop_assert_eq!(stored_len, encoded.len() - ROW_PREFIX_SIZE);
 
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         prop_assert_eq!(decoded.len(), row.len());
         for (dec, orig) in decoded.iter().zip(row.iter()) {
             prop_assert_eq!(dec, orig);
@@ -157,7 +157,7 @@ proptest! {
     #[test]
     fn row_roundtrip_no_empties((schema, row) in schema_and_full_row()) {
         let encoded = encode_row(&schema, &row);
-        let decoded = decode_row(&schema, &encoded);
+        let decoded = decode_row(&schema, &encoded).unwrap();
         prop_assert_eq!(&decoded, &row);
     }
 
@@ -205,7 +205,7 @@ proptest! {
             let from_page = page.get(slot).unwrap();
             prop_assert_eq!(from_page, encoded.as_slice());
 
-            let decoded = decode_row(&schema, from_page);
+            let decoded = decode_row(&schema, from_page).unwrap();
             prop_assert_eq!(decoded.len(), row.len());
             for (dec, orig) in decoded.iter().zip(row.iter()) {
                 prop_assert_eq!(dec, orig);

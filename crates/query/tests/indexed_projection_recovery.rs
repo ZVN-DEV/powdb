@@ -124,6 +124,7 @@ fn indexed_projection_reads_a_corrupt_chain_only_when_selected() {
     let rid = table.index_lookup_all("id", &Value::Int(1))[0];
     let raw = table.heap.get(rid).unwrap().unwrap();
     let stub = powdb_storage::row::raw_stub(table.schema(), table.row_layout(), &raw, 3)
+        .unwrap()
         .expect("body must be spilled");
     table
         .heap

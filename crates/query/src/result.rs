@@ -204,6 +204,14 @@ impl From<StorageError> for QueryError {
     }
 }
 
+/// A stored row whose bytes do not fit its table's layout: the same
+/// `CorruptData` storage error the heap read boundary reports.
+impl From<powdb_storage::row::RowLayoutMismatch> for QueryError {
+    fn from(error: powdb_storage::row::RowLayoutMismatch) -> Self {
+        QueryError::from(StorageError::from(error))
+    }
+}
+
 impl From<String> for QueryError {
     fn from(s: String) -> Self {
         QueryError::Execution(s)

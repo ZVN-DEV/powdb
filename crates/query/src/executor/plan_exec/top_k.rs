@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 
-use powdb_storage::row::{decode_column, RowLayout};
+use powdb_storage::row::{decode_column, RowLayout, RowLayoutMismatch};
 use powdb_storage::table::{OnDiskSlot, Table};
 
 use crate::cancel::CancelCheck;
@@ -145,6 +145,9 @@ fn heap_push<T>(heap: &mut Vec<T>, item: T, cmp: &impl Fn(&T, &T) -> Ordering) {
     sift_up(heap, last, cmp);
 }
 
+/// `None` when the row is too short to hold the key: a row that does not fit
+/// its table's layout, which callers report as `CorruptData` (ENG-9355)
+/// rather than leave out of the result.
 #[inline]
 fn read_fixed_rank(data: &[u8], base: usize, spec: &FixedKeySpec) -> Option<(bool, u64)> {
     let bitmap_off = base + 2 + spec.bitmap_byte;
@@ -761,7 +764,7 @@ fn top_k_single_fixed8(
                 let base = row_body_base(data);
                 let off = base + body_data_offset;
                 if data.len() < off + 8 || data.len() <= base + 2 + bitmap_byte {
-                    return Ok(ControlFlow::Continue(()));
+                    return Err(RowLayoutMismatch.into());
                 }
                 if (data[base + 2 + bitmap_byte] >> bitmap_bit) & 1 != 0 {
                     if null_rids.len() < cap.saturating_sub(heap.len()) {
@@ -864,7 +867,7 @@ fn top_k_multi_fixed2(
     let mut process = |rid: RowId, data: &[u8]| -> Result<ControlFlow<()>, QueryError> {
         let base = row_body_base(data);
         let Some(k0) = read_fixed_rank(data, base, &spec0) else {
-            return Ok(ControlFlow::Continue(()));
+            return Err(RowLayoutMismatch.into());
         };
         if heap.len() == cap {
             // Fast rejection on leading key alone without decoding key 1.
@@ -872,7 +875,7 @@ fn top_k_multi_fixed2(
                 return Ok(ControlFlow::Continue(()));
             }
             let Some(k1) = read_fixed_rank(data, base, &spec1) else {
-                return Ok(ControlFlow::Continue(()));
+                return Err(RowLayoutMismatch.into());
             };
             let top = &heap[0];
             if (k0, k1) >= (top.k0, top.k1) {
@@ -884,7 +887,7 @@ fn top_k_multi_fixed2(
             threshold_k0 = heap[0].k0;
         } else {
             let Some(k1) = read_fixed_rank(data, base, &spec1) else {
-                return Ok(ControlFlow::Continue(()));
+                return Err(RowLayoutMismatch.into());
             };
             charge_fixed_batch(
                 heap.len(),
@@ -946,7 +949,7 @@ fn top_k_multi_fixed_n(
     let mut process = |rid: RowId, data: &[u8]| -> Result<ControlFlow<()>, QueryError> {
         let base = row_body_base(data);
         let Some(k0) = read_fixed_rank(data, base, &specs[0]) else {
-            return Ok(ControlFlow::Continue(()));
+            return Err(RowLayoutMismatch.into());
         };
         if heap.len() == cap {
             if k0 > threshold_k0 {
@@ -956,7 +959,7 @@ fn top_k_multi_fixed_n(
             scratch.push(k0);
             for spec in &specs[1..] {
                 let Some(ki) = read_fixed_rank(data, base, spec) else {
-                    return Ok(ControlFlow::Continue(()));
+                    return Err(RowLayoutMismatch.into());
                 };
                 scratch.push(ki);
             }
@@ -975,7 +978,7 @@ fn top_k_multi_fixed_n(
             keys_vec.push(k0);
             for spec in &specs[1..] {
                 let Some(ki) = read_fixed_rank(data, base, spec) else {
-                    return Ok(ControlFlow::Continue(()));
+                    return Err(RowLayoutMismatch.into());
                 };
                 keys_vec.push(ki);
             }
@@ -1052,7 +1055,7 @@ fn top_k_single_str(
         let base = row_body_base(data);
         let bm_off = base + 2 + bitmap_byte;
         if data.len() <= bm_off {
-            return Ok(ControlFlow::Continue(()));
+            return Err(RowLayoutMismatch.into());
         }
         if (data[bm_off] >> bitmap_bit) & 1 != 0 {
             if null_rids.len() < cap.saturating_sub(heap.len()) {
@@ -1068,14 +1071,14 @@ fn top_k_single_str(
         }
         let off_pos = base + off_pos_rel;
         if data.len() < off_pos + 4 {
-            return Ok(ControlFlow::Continue(()));
+            return Err(RowLayoutMismatch.into());
         }
         let var_start = u16::from_le_bytes([data[off_pos], data[off_pos + 1]]) as usize;
         let var_end = u16::from_le_bytes([data[off_pos + 2], data[off_pos + 3]]) as usize;
         let abs_start = base + var_data_start + var_start;
         let abs_end = base + var_data_start + var_end;
         if abs_end > data.len() || abs_start > abs_end {
-            return Ok(ControlFlow::Continue(()));
+            return Err(RowLayoutMismatch.into());
         }
         let raw_bytes = &data[abs_start..abs_end];
 
@@ -1209,7 +1212,7 @@ fn top_k_general(
                 slot.read_overflow(stub)
             })
         } else {
-            Ok(decode_column(schema, &row_layout, slot.bytes(), col))
+            Ok(decode_column(schema, &row_layout, slot.bytes(), col)?)
         }
     };
 

@@ -16,6 +16,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The server refuses non-UTF-8 configuration instead of silently dropping
   settings such as a password, TLS certificate or read-only flag.
 
+- A table page that came back from disk as all zeros made its rows vanish
+  without an error (ENG-9355). The open sweep read a page with no page type as
+  one that was allocated but never written and rewrote it as an empty page,
+  and checksum verification passed it because a block of zeros has no
+  checksum flag. The database opened cleanly, `verify_integrity` passed, and
+  point lookups through a unique index reported the rows as absent. The heap
+  superblock now records how many pages are known to be on disk, raised after
+  each checkpoint's fsync. Below that count a page without a page type is a
+  lost write: opening the database, a read that touches the page, and
+  `verify_integrity` refuse it with `PageCorrupt`, and a heap file shorter
+  than its count is refused as truncated. Pages allocated after the last
+  checkpoint are past the count, so a crash that leaves them as zeros, or
+  leaves the file short, still recovers from the write-ahead log as before.
+  New pages are now allocated as blank, stamped pages instead of blocks of
+  zeros. Heaps written by earlier releases carry no count and open unchanged;
+  they start recording one at their first checkpoint. The count lives in
+  bytes that earlier releases neither write nor read, so a heap that has one
+  still opens on them. Restoring an incremental backup chain clears the
+  count of any heap whose first page the increment did not ship, since that
+  page then comes from an earlier snapshot. See `docs/FORMAT.md`.
+- A stored row whose bytes did not match its table's column layout aborted
+  the server on every read of the table (ENG-9355). The row decoder sliced
+  its offsets without bounds checks, and the release profile turns that panic
+  into a process abort, so a supervised server restarted into the same abort.
+  Rows reach that state when the catalog and the heap disagree about a
+  table's columns, which the v0.31 durability gate produced two ways: a power
+  loss between an `alter` rewriting its rows and its log record reaching
+  disk, and recovery of a v0.30.0 log that holds a refused `add required`
+  column. Every decoder now returns a `CorruptData` error for such a row,
+  which reaches the client as a query error. The sort-with-limit fast paths
+  report the same error instead of leaving the row out of the result. Filters
+  compiled to raw byte comparisons still treat such a row as not matching.
 - A committed row could be missing after a crash, or after a later rollback
   in the same database (ENG-9339). An insert that did not fit on a page could
   compact that page without logging it. A later update then fit in place on

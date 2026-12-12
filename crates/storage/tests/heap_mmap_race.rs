@@ -46,7 +46,7 @@ fn race_schema() -> Schema {
 /// Decode a row's bytes and assert the (name, age) invariant holds.
 /// Returns the id parsed from the name so callers can sanity-check ranges.
 fn assert_row_invariant(schema: &Schema, data: &[u8]) {
-    let decoded = decode_row(schema, data);
+    let decoded = decode_row(schema, data).unwrap();
     let name = match &decoded[0] {
         Value::Str(s) => s.clone(),
         other => panic!("torn read: name column not a string: {other:?}"),
