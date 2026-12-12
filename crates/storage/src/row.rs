@@ -1435,9 +1435,10 @@ pub fn raw_stub(
     let fixed_start = ovf_start + layout.overflow_bitmap_size();
     let offsets_start = fixed_start + layout.fixed_region_size;
     let var_offset = offset_at(body, offsets_start + vi * 2)?;
+    let var_next = offset_at(body, offsets_start + (vi + 1) * 2)?;
     let var_data_start = offsets_start + (layout.n_var + 1) * 2;
     let start = var_data_start + var_offset;
-    OverflowStub::from_bytes(span(body, start, start + OVERFLOW_STUB_SIZE)?)
+    OverflowStub::from_bytes(span(body, start, var_data_start + var_next)?)
         .map(Some)
         .ok_or(RowLayoutMismatch)
 }
@@ -2285,6 +2286,24 @@ mod tests {
         let mut seen = Vec::new();
         for_each_stub(&schema, &layout, &v2, |ci, s| seen.push((ci, s))).unwrap();
         assert_eq!(seen, vec![(1usize, stub)]);
+
+        // The raw accessor must honor both offsets, even when there are
+        // enough bytes beyond the declared slot to parse a plausible stub.
+        let offsets = ROW_PREFIX_SIZE
+            + 2
+            + layout.bitmap_size
+            + layout.overflow_bitmap_size()
+            + layout.fixed_region_size;
+        let end = offsets + (email_vi + 1) * 2;
+        for len in [0, 5 + OVERFLOW_STUB_SIZE - 1, 5 + OVERFLOW_STUB_SIZE + 1] {
+            let mut damaged = v2.clone();
+            damaged.push(0);
+            damaged[end..end + 2].copy_from_slice(&(len as u16).to_le_bytes());
+            assert!(for_each_stub(&schema, &layout, &damaged, |_, _| {
+                panic!("malformed slot must not supply a chain to reclaim")
+            })
+            .is_err());
+        }
 
         // decode_row_v2 reassembles the value via the fetch closure.
         let big_bytes = big.clone().into_bytes();

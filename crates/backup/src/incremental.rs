@@ -363,7 +363,7 @@ fn apply_page_delta(
         let mut page0 = [0u8; PAGE_SIZE];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut page0)?;
-        if powdb_storage::heap::clear_written_pages_in_superblock(&mut page0) {
+        if powdb_storage::heap::clear_written_pages_in_superblock(&mut page0)? {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&page0)?;
         }

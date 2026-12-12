@@ -183,11 +183,17 @@ fn a_cleared_count_lets_an_assembled_heap_open_and_records_again() {
         .unwrap();
     let mut page0 = [0u8; PAGE_SIZE];
     f.read_exact_at(&mut page0, 0).unwrap();
-    assert!(powdb_storage::heap::clear_written_pages_in_superblock(
-        &mut page0
-    ));
+    // The incremental restore helper must not turn a damaged image into a
+    // valid one by clearing the count and recomputing its checksum.
+    let mut damaged = page0;
+    damaged[35] ^= 1;
+    let original = damaged;
+    let err = powdb_storage::heap::clear_written_pages_in_superblock(&mut damaged).unwrap_err();
+    assert_eq!(kind(&err), Some(StorageErrorKind::PageCorrupt));
+    assert_eq!(damaged, original);
+    assert!(powdb_storage::heap::clear_written_pages_in_superblock(&mut page0).unwrap());
     assert!(
-        !powdb_storage::heap::clear_written_pages_in_superblock(&mut page0),
+        !powdb_storage::heap::clear_written_pages_in_superblock(&mut page0).unwrap(),
         "clearing twice changes nothing"
     );
     f.write_all_at(&page0, 0).unwrap();
@@ -203,10 +209,26 @@ fn a_cleared_count_lets_an_assembled_heap_open_and_records_again() {
     let mut data_page = [0u8; PAGE_SIZE];
     f.read_exact_at(&mut data_page, PAGE_SIZE as u64).unwrap();
     let before = data_page;
-    assert!(!powdb_storage::heap::clear_written_pages_in_superblock(
-        &mut data_page
-    ));
+    assert!(!powdb_storage::heap::clear_written_pages_in_superblock(&mut data_page).unwrap());
     assert_eq!(data_page, before);
+}
+
+#[test]
+fn zeroed_written_count_does_not_disable_superblock_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("damaged.heap");
+    let victim = heap_rows(&p, 30)[0];
+    let file = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+    file.write_all_at(&[0; 4], 35).unwrap();
+    zero_page(&p, victim.page_id);
+    let before = std::fs::read(&p).unwrap();
+    for open in [HeapFile::open_read_only, HeapFile::open] {
+        let err = open(&p)
+            .err()
+            .expect("stale CRC must fail before page repair");
+        assert_eq!(kind(&err), Some(StorageErrorKind::PageCorrupt));
+        assert!(std::fs::read(&p).unwrap() == before);
+    }
 }
 
 /// A heap written before the count existed carries 0 there. It opens exactly
@@ -227,7 +249,9 @@ fn heap_without_a_recorded_count_opens_unchanged_and_starts_recording() {
         let mut page0 = [0u8; PAGE_SIZE];
         f.read_exact_at(&mut page0, 0).unwrap();
         page0[35..39].copy_from_slice(&0u32.to_le_bytes());
-        f.write_all_at(&page0, 0).unwrap();
+        let mut page = powdb_storage::page::Page::from_bytes(&page0).unwrap();
+        page.stamp_checksum();
+        f.write_all_at(page.as_bytes(), 0).unwrap();
     }
     // Pre-v0.31.0 directories can hold zero pages left by a crash; they open
     // as empty pages, as they always did.

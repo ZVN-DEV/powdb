@@ -68,6 +68,7 @@ struct SuperblockInfo {
 /// signals a legacy pre-superblock (v1) heap.
 fn read_superblock(buf: &[u8; PAGE_SIZE]) -> io::Result<SuperblockInfo> {
     if buf[4] != PageType::Meta as u8 {
+        Page::verify_bytes(buf).map_err(io::Error::from)?;
         // Legacy heap v1 (pre-v0.5.0 writers): no page-0 superblock, data
         // pages start at page 0. Superseded by the v2 superblock in v0.5.0;
         // removable since v0.9.0 per the docs/FORMAT.md support policy, kept
@@ -119,8 +120,10 @@ fn read_superblock(buf: &[u8; PAGE_SIZE]) -> io::Result<SuperblockInfo> {
             ))
             .into());
         }
-        Page::verify_bytes(buf).map_err(io::Error::from)?;
     }
+    // A damaged count can itself read as zero. Verify any existing stamp
+    // before treating this as a legacy heap without a recorded count.
+    Page::verify_bytes(buf).map_err(io::Error::from)?;
     Ok(SuperblockInfo {
         first_data_page,
         version,
@@ -147,22 +150,18 @@ fn superblock_written_pages(buf: &[u8; PAGE_SIZE]) -> u32 {
 /// earlier snapshot can claim pages the assembled file lacks or holds from
 /// another incarnation of the table. With no count the heap checks nothing
 /// and opens as before v0.31.0; its next checkpoint records a fresh count.
-pub fn clear_written_pages_in_superblock(page0: &mut [u8; PAGE_SIZE]) -> bool {
-    if page0[4] != PageType::Meta as u8
-        || &page0[HEAP_SUPERBLOCK_OFFSET..HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len()] != HEAP_MAGIC
-        || superblock_written_pages(page0) == 0
-    {
-        return false;
+pub fn clear_written_pages_in_superblock(page0: &mut [u8; PAGE_SIZE]) -> io::Result<bool> {
+    if read_superblock(page0)?.written_pages == 0 {
+        return Ok(false);
     }
     let mut cleared = *page0;
     cleared[HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET..HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET + 4]
         .copy_from_slice(&0u32.to_le_bytes());
-    let Some(mut page) = Page::from_bytes(&cleared) else {
-        return false;
-    };
+    let mut page = Page::from_bytes(&cleared)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt heap superblock"))?;
     page.stamp_checksum();
     page0.copy_from_slice(page.as_bytes());
-    true
+    Ok(true)
 }
 
 /// The refusal for a page below the heap's written-page count that does not
@@ -1330,6 +1329,7 @@ impl HeapFile {
         }
         self.remember_page_before_statement_write(0)?;
         let mut buf = self.disk.read_page(0)?;
+        Page::verify_bytes(&buf).map_err(io::Error::from)?;
         buf[HEAP_SUPERBLOCK_VERSION_OFFSET..HEAP_SUPERBLOCK_VERSION_OFFSET + 2]
             .copy_from_slice(&HEAP_FORMAT_VERSION_WITH_OVERFLOW.to_le_bytes());
         let mut page = Page::from_bytes(&buf)
@@ -3909,6 +3909,7 @@ impl HeapFile {
             return Ok(());
         }
         let mut buf = self.disk.read_page(0)?;
+        Page::verify_bytes(&buf).map_err(io::Error::from)?;
         if buf[4] != PageType::Meta as u8
             || &buf[HEAP_SUPERBLOCK_OFFSET..HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len()] != HEAP_MAGIC
         {
