@@ -2360,6 +2360,13 @@ impl Catalog {
     }
 
     fn flush_checkpoint_state(&mut self) -> io::Result<()> {
+        // WAL before data. Under group commit, and in `Normal` mode, the
+        // records behind these dirty pages may still wait on a deferred
+        // fsync. Settle them before any heap or index fsync below, or a power
+        // loss in between keeps pages whose records it loses, and recovery
+        // can neither redo nor undo that statement. `checkpoint` fsyncs the
+        // log in `truncate` anyway, so this moves that fsync earlier.
+        self.wal.sync_before_heap_flush()?;
         for tbl in &mut self.tables {
             tbl.heap.flush_all_dirty()?;
             tbl.heap.flush()?;
@@ -2492,7 +2499,7 @@ impl Catalog {
         // its history, and explicit transactions must retain their size bound.
         let pressure_pages = (self.dirty_budget.limit_bytes() / crate::page::PAGE_SIZE / 2).max(1);
         if self.dirty_budget.charged_pages() >= pressure_pages {
-            self.wal.sync_before_heap_flush()?;
+            // `flush_checkpoint_state` settles the WAL before any page.
             self.flush_checkpoint_state()?;
         }
         let start_len = self.wal.synced_len()?;
@@ -4510,6 +4517,12 @@ impl Catalog {
             }
         }
         self.invalidate_structure();
+        // The index is built from the heap as it stands, which can hold other
+        // connections' committed rows whose WAL fsync group commit has not
+        // run yet. The index file and the catalog are fsynced below, so make
+        // those records durable first, or a power loss can keep index keys
+        // for rows the heap no longer has.
+        self.wal.sync_before_heap_flush()?;
         let data_dir = self.data_dir.clone();
         self.by_name_mut(table)?
             .create_index_with_unique(column, &data_dir, unique)?;
@@ -4955,6 +4968,8 @@ impl Catalog {
             canonical_text,
             json_path,
         };
+        // Same WAL-before-index ordering as `create_index_unique`.
+        self.wal.sync_before_heap_flush()?;
         self.by_name_mut(table)?
             .install_expression_index(meta, &index_path)?;
         if let Err(error) = sync_directory(&self.data_dir) {

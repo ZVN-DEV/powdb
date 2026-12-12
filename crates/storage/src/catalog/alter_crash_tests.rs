@@ -727,3 +727,93 @@ fn a_power_loss_during_recovery_of_an_alter_keeps_its_record() {
         reopen_twice_expecting_new_schema(dir.path(), alter, &all_ids(), &ctx);
     }
 }
+
+// ─── WAL before data: checkpoint and create index ───────────────────────────
+
+/// Commit one more row under group commit, so its WAL records reach the OS
+/// but their fsync is still deferred, the state a server statement leaves
+/// until its ticket is settled.
+fn commit_a_row_with_its_fsync_deferred(dir: &Path, cat: &mut Catalog, ctx: &str) {
+    cat.set_wal_sync_deferred(true);
+    power_loss_model::assume_durable(wal_len(dir));
+    cat.insert("Churn", &churn_row(ROWS)).unwrap();
+    cat.commit_autocommit().unwrap();
+    assert!(
+        power_loss_model::durable_len() < wal_len(dir),
+        "{ctx}: precondition, the commit's fsync is still deferred"
+    );
+}
+
+/// A checkpoint fsyncs every dirty heap page and index before it truncates
+/// the log, and only the truncate settled the deferred fsync. A power loss
+/// during the heap fsync could keep pages whose records it lost, a statement
+/// recovery can neither redo nor undo. The log is now durable before any
+/// page is written.
+#[test]
+fn a_checkpoint_makes_the_log_durable_before_it_writes_pages() {
+    let ctx = "checkpoint under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    commit_a_row_with_its_fsync_deferred(dir.path(), &mut cat, ctx);
+    cat.flush_checkpoint_state().unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: heap pages were fsynced before the records behind them"
+    );
+}
+
+/// `create index` builds the index from the heap as it stands and fsyncs the
+/// index file and the catalog. Another statement's committed row can still
+/// be waiting on its deferred fsync, so a power loss could keep an index key
+/// for a row the heap does not have. The log is now durable first.
+#[test]
+fn create_index_makes_the_log_durable_before_it_writes_the_index() {
+    let ctx = "create index under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    commit_a_row_with_its_fsync_deferred(dir.path(), &mut cat, ctx);
+    cat.create_index("Churn", "tag").unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: the index was written before the records behind it"
+    );
+}
+
+/// The same ordering for an expression index.
+#[test]
+fn create_expression_index_makes_the_log_durable_before_it_writes_the_index() {
+    let ctx = "create expression index under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table(doc_schema()).unwrap();
+    cat.checkpoint().unwrap();
+    cat.set_wal_sync_deferred(true);
+    power_loss_model::assume_durable(wal_len(dir.path()));
+    let data = crate::pj1::parse_json_text(r#"{"author":"a1"}"#).unwrap();
+    let row = vec![
+        Value::Int(1),
+        Value::Json(data.into_boxed_slice()),
+        Value::Str("p1".into()),
+    ];
+    cat.insert("Doc", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    assert!(
+        power_loss_model::durable_len() < wal_len(dir.path()),
+        "{ctx}: precondition, the commit's fsync is still deferred"
+    );
+    let path = crate::stored_json_path::StoredJsonPathV1::new(
+        "data",
+        vec![crate::stored_json_path::StoredJsonPathSegmentV1::Key(
+            "author".into(),
+        )],
+    );
+    cat.create_expression_index_metadata("Doc", 1, path.canonical_text(), path, false)
+        .unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: the index was written before the records behind it"
+    );
+}
