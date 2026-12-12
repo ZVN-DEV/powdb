@@ -68,6 +68,37 @@ const WAL_POISONED_MSG: &str = "WAL poisoned by an earlier fsync failure; commit
 #[cfg(any(test, feature = "testing"))]
 static WAL_FSYNC_FAILPOINTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Test model of a power loss for the WAL: only bytes an fsync covered
+/// survive. Every successful WAL fsync on the calling thread records the file
+/// length it covered, and a test cuts `wal.log` back to the last such length
+/// to emulate the machine losing power at that moment. Thread-local, so the
+/// Normal-mode background flusher's fsyncs do not count: a test that relies
+/// on this runs its statements with fsyncs on its own thread.
+#[cfg(test)]
+pub(crate) mod power_loss_model {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FSYNCED_LEN: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn note_fsynced_len(len: u64) {
+        FSYNCED_LEN.with(|cell| cell.set(Some(len)));
+    }
+
+    /// Start a model run: `len` is the WAL length known to be durable now.
+    pub(crate) fn assume_durable(len: u64) {
+        note_fsynced_len(len);
+    }
+
+    /// The WAL length the last fsync on this thread covered.
+    pub(crate) fn durable_len() -> u64 {
+        FSYNCED_LEN
+            .with(Cell::get)
+            .expect("call assume_durable before relying on the power-loss model")
+    }
+}
+
 /// Run `sync_data` on `file`, recording its duration in the process-wide
 /// counters. Every WAL fsync goes through here so the accounting cannot drift
 /// from the actual calls.
@@ -324,7 +355,16 @@ impl WalSyncShared {
             FSYNC_FAILURES_TOTAL.fetch_add(1, Ordering::Relaxed);
             return Err(io::Error::other("injected WAL fsync failure"));
         }
-        timed_sync_data(file)
+        // Measured before the fsync: every byte already in the file is what
+        // the fsync makes durable.
+        #[cfg(test)]
+        let len = file.metadata().map(|meta| meta.len());
+        let synced = timed_sync_data(file);
+        #[cfg(test)]
+        if let (Ok(()), Ok(len)) = (&synced, len) {
+            power_loss_model::note_fsynced_len(len);
+        }
+        synced
     }
 
     fn new(sync_file: Option<File>) -> Self {
@@ -964,6 +1004,19 @@ impl Wal {
             }
         }
         Ok(())
+    }
+
+    /// Fsync the log file as it stands, including bytes an earlier process
+    /// wrote and never synced. [`Self::sync_before_heap_flush`] only covers
+    /// generations this handle registered, and a freshly opened handle has
+    /// none, so recovery calls this before it replays a log a crashed process
+    /// left behind (see `Catalog::replay_wal`).
+    pub(crate) fn sync_log_before_replay(&mut self) -> io::Result<()> {
+        self.flush_to_os()?;
+        // A fresh generation, so `sync_until` cannot take its "already
+        // covered" fast path and skip the fsync.
+        let gen = self.shared.dirty_gen.fetch_add(1, Ordering::Release) + 1;
+        self.shared.sync_until(gen)
     }
 
     /// Settle all written WAL generations before committed heap pages can be

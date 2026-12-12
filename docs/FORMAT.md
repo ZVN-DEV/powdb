@@ -87,6 +87,24 @@ than a block of zeros, so a page that is allocated and then never filled (a
 rolled-back statement, a gap WAL replay grows the file through) is a valid
 empty page on disk, not a zero page.
 
+### Schema-change rewrite file (`{table}.heap.rewrite`)
+
+`alter <T> add column` and `drop column` build the table's new heap in a
+transient file beside it, `{table}.heap.rewrite`, in the ordinary heap format.
+The ALTER's WAL record is fsynced before the file is created. The statement
+fsyncs the new heap once it is complete, renames it over `{table}.heap`, and
+fsyncs the directory, so the table's heap file is always either the old heap or
+the new one, after a crash or a power loss alike. `catalog.bin` is rewritten
+after the rename.
+
+The file exists only while an ALTER runs, or after a crash or failure stopped
+one before its rename. Nothing reads it: recovery replays the ALTER from the WAL
+and builds a fresh one. A read-write open removes it for every table the catalog
+names; a read-only open leaves the directory untouched. PowDB's own backups never
+copy it, because they take a table's file names from the catalog. A
+filesystem-level copy of a live data directory made during an ALTER can hold
+one. It is safe to delete, and the next read-write open deletes it anyway.
+
 ## Page checksums
 
 Every page flushed by the write path carries a CRC32 stamped into its header

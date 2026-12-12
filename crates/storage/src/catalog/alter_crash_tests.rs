@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::table::{fail_schema_rewrite_at, rewrite_heap_file_name, SchemaRewriteStage};
+use crate::wal::power_loss_model;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
@@ -658,4 +659,251 @@ fn a_crashed_drop_of_a_column_under_an_expression_index_replays() {
             "stopped at the {stop}: index file left"
         );
     }
+}
+
+// ─── ENG-9353: a power loss keeps only the WAL bytes an fsync covered ──────
+
+fn wal_len(dir: &Path) -> u64 {
+    fs::metadata(dir.join(WAL_FILE)).unwrap().len()
+}
+
+/// Emulate a power loss at this moment: `wal.log` keeps only the bytes the
+/// last fsync on this thread covered (see `power_loss_model`). Every other
+/// file is left as it is: the heap swap fsyncs the new heap and the directory
+/// before the rename can matter, and the catalog write never happened.
+fn lose_power(dir: &Path, ctx: &str) {
+    let durable = power_loss_model::durable_len();
+    let wal = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(WAL_FILE))
+        .unwrap();
+    let len = wal.metadata().unwrap().len();
+    assert!(len >= durable, "{ctx}: the model lost track of the WAL");
+    wal.set_len(durable).unwrap();
+}
+
+/// The record a live `run_alter` logs, as `(type, payload)`.
+fn alter_record(alter: Alter) -> (WalRecordType, Vec<u8>) {
+    match alter {
+        Alter::AddColumn => (
+            WalRecordType::DdlAddColumn,
+            encode_ddl_alter_add_column("Churn", &col("extra", TypeId::Int, false, 4)),
+        ),
+        Alter::DropTag => (
+            WalRecordType::DdlDropColumn,
+            encode_ddl_alter_drop_column("Churn", "tag"),
+        ),
+        Alter::DropNote => (
+            WalRecordType::DdlDropColumn,
+            encode_ddl_alter_drop_column("Churn", "note"),
+        ),
+    }
+}
+
+/// ENG-9353. The server runs every statement with its WAL fsync deferred to
+/// group commit, and `Normal` mode leaves it to a background thread. The
+/// ALTER's record was only handed to the OS when the rewritten heap, already
+/// fsynced, was renamed over the table's heap, so a power loss before the
+/// catalog write could keep the new heap and lose the record. Recovery then
+/// read every row with the old schema (add column) or refused to open (drop
+/// column). The record is now fsynced before the rewrite starts.
+#[test]
+fn a_power_loss_after_the_heap_swap_keeps_the_alter_record() {
+    for mode in ["group commit", "normal"] {
+        for alter in ALTERS {
+            let ctx = format!("{alter:?} under {mode}, power lost before the catalog write");
+            let dir = tempfile::tempdir().unwrap();
+            let mut cat = seed(dir.path());
+            if mode == "group commit" {
+                cat.set_wal_sync_deferred(true);
+            } else {
+                cat.set_wal_sync_mode(WalSyncMode::Normal);
+            }
+            power_loss_model::assume_durable(wal_len(dir.path()));
+            CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(1));
+            let stopped = run_alter(&mut cat, alter);
+            CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(0));
+            stopped.expect_err("the failpoint stops the catalog write");
+            // Stop the Normal-mode flusher thread instead of leaking it. Its
+            // fsyncs run on that thread, so the model ignores them.
+            cat.wal.set_sync_mode(WalSyncMode::Full);
+            std::mem::forget(cat);
+            lose_power(dir.path(), &ctx);
+            reopen_twice_expecting_new_schema(dir.path(), alter, &all_ids(), &ctx);
+        }
+    }
+}
+
+/// ENG-9353, recovery side. A process killed after an ALTER record reached
+/// the OS but before its fsync leaves the record in the page cache only.
+/// Recovery replays it, which renames recovery's own rewritten heap over the
+/// table's heap before the catalog write, so recovery makes the log durable
+/// before it replays anything.
+#[test]
+fn a_power_loss_during_recovery_of_an_alter_keeps_its_record() {
+    for alter in ALTERS {
+        let ctx = format!("{alter:?}, power lost during recovery's catalog write");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = seed(dir.path());
+        let durable = wal_len(dir.path());
+        // What a kill between the append and the fsync leaves behind: the
+        // record in the file, and nothing else changed.
+        cat.set_wal_sync_deferred(true);
+        let (record_type, payload) = alter_record(alter);
+        cat.wal.append(0, record_type, &payload).unwrap();
+        cat.wal.flush().unwrap();
+        std::mem::forget(cat);
+
+        power_loss_model::assume_durable(durable);
+        CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(1));
+        let refused = Catalog::open(dir.path());
+        CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(0));
+        if let Ok(cat) = refused {
+            std::mem::forget(cat);
+            panic!("{ctx}: the failpoint stops recovery");
+        }
+        lose_power(dir.path(), &ctx);
+        reopen_twice_expecting_new_schema(dir.path(), alter, &all_ids(), &ctx);
+    }
+}
+
+// ─── WAL before data: checkpoint and create index ───────────────────────────
+
+/// Commit one more row under group commit, so its WAL records reach the OS
+/// but their fsync is still deferred, the state a server statement leaves
+/// until its ticket is settled.
+fn commit_a_row_with_its_fsync_deferred(dir: &Path, cat: &mut Catalog, ctx: &str) {
+    cat.set_wal_sync_deferred(true);
+    power_loss_model::assume_durable(wal_len(dir));
+    cat.insert("Churn", &churn_row(ROWS)).unwrap();
+    cat.commit_autocommit().unwrap();
+    assert!(
+        power_loss_model::durable_len() < wal_len(dir),
+        "{ctx}: precondition, the commit's fsync is still deferred"
+    );
+}
+
+/// A checkpoint fsyncs every dirty heap page and index before it truncates
+/// the log, and only the truncate settled the deferred fsync. A power loss
+/// during the heap fsync could keep pages whose records it lost, a statement
+/// recovery can neither redo nor undo. The log is now durable before any
+/// page is written.
+#[test]
+fn a_checkpoint_makes_the_log_durable_before_it_writes_pages() {
+    let ctx = "checkpoint under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    commit_a_row_with_its_fsync_deferred(dir.path(), &mut cat, ctx);
+    cat.flush_checkpoint_state().unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: heap pages were fsynced before the records behind them"
+    );
+}
+
+#[test]
+fn failed_drop_wal_barrier_does_not_flush_dirty_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    let before = ["Churn.heap", "Churn_id.idx", "Churn_grp.idx"].map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    cat.set_wal_sync_deferred(true);
+    // An inline row fits an existing page, so a heap write here would come
+    // from the destructor, not allocation or an overflow chain.
+    cat.insert("Churn", &churn_row(ROWS + 1)).unwrap();
+    cat.commit_autocommit().unwrap();
+    let retained = wal_len(dir.path());
+    assert!(retained > 0);
+    cat.inject_next_fsync_failure_for_testing();
+    drop(cat);
+    assert_eq!(wal_len(dir.path()), retained);
+    for (path, bytes) in before {
+        assert!(
+            std::fs::read(&path).unwrap() == bytes,
+            "{} changed",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn failed_index_barrier_abandons_pages_even_when_sync_owns_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    let heap = dir.path().join("Churn.heap");
+    let before = std::fs::read(&heap).unwrap();
+    cat.set_wal_sync_deferred(true);
+    cat.insert("Churn", &churn_row(ROWS + 1)).unwrap();
+    cat.commit_autocommit().unwrap();
+    let retained = wal_len(dir.path());
+    // Drop cannot run a plain checkpoint in a sync-managed directory.
+    let sync = dir.path().join(SYNC_STATE_DIR);
+    std::fs::create_dir_all(&sync).unwrap();
+    std::fs::write(sync.join(SYNC_IDENTITY_FILE), b"{}").unwrap();
+    cat.inject_next_fsync_failure_for_testing();
+    cat.create_index("Churn", "tag").unwrap_err();
+    assert!(cat.is_sync_poisoned());
+    drop(cat);
+    assert_eq!(wal_len(dir.path()), retained);
+    assert!(std::fs::read(heap).unwrap() == before);
+    assert!(!dir.path().join("Churn_tag.idx").exists());
+}
+
+/// `create index` builds the index from the heap as it stands and fsyncs the
+/// index file and the catalog. Another statement's committed row can still
+/// be waiting on its deferred fsync, so a power loss could keep an index key
+/// for a row the heap does not have. The log is now durable first.
+#[test]
+fn create_index_makes_the_log_durable_before_it_writes_the_index() {
+    let ctx = "create index under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    commit_a_row_with_its_fsync_deferred(dir.path(), &mut cat, ctx);
+    cat.create_index("Churn", "tag").unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: the index was written before the records behind it"
+    );
+}
+
+/// The same ordering for an expression index.
+#[test]
+fn create_expression_index_makes_the_log_durable_before_it_writes_the_index() {
+    let ctx = "create expression index under group commit";
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table(doc_schema()).unwrap();
+    cat.checkpoint().unwrap();
+    cat.set_wal_sync_deferred(true);
+    power_loss_model::assume_durable(wal_len(dir.path()));
+    let data = crate::pj1::parse_json_text(r#"{"author":"a1"}"#).unwrap();
+    let row = vec![
+        Value::Int(1),
+        Value::Json(data.into_boxed_slice()),
+        Value::Str("p1".into()),
+    ];
+    cat.insert("Doc", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    assert!(
+        power_loss_model::durable_len() < wal_len(dir.path()),
+        "{ctx}: precondition, the commit's fsync is still deferred"
+    );
+    let path = crate::stored_json_path::StoredJsonPathV1::new(
+        "data",
+        vec![crate::stored_json_path::StoredJsonPathSegmentV1::Key(
+            "author".into(),
+        )],
+    );
+    cat.create_expression_index_metadata("Doc", 1, path.canonical_text(), path, false)
+        .unwrap();
+    assert_eq!(
+        power_loss_model::durable_len(),
+        wal_len(dir.path()),
+        "{ctx}: the index was written before the records behind it"
+    );
 }

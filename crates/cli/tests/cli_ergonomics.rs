@@ -91,23 +91,26 @@ fn password_stdin_is_accepted_wherever_password_is() {
 #[test]
 fn password_and_password_stdin_together_are_refused() {
     let dir = tmp("pwboth");
-    let out = run_with_stdin(
-        &[
-            "--data-dir",
-            dir.to_str().unwrap(),
-            "useradd",
-            "bob",
-            "--password",
-            "one",
-            "--password-stdin",
-        ],
-        "two\n",
-    );
+    // Argument validation exits before reading stdin. Writing to a pipe here
+    // races that exit, and empty stdin alone would also produce status 2.
+    let out = run(&[
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "useradd",
+        "bob",
+        "--password",
+        "one",
+        "--password-stdin",
+    ]);
+    let stderr = stderr_of(&out);
     assert_eq!(
         out.status.code(),
         Some(2),
-        "passing both must be a usage error: {}",
-        stderr_of(&out)
+        "passing both must be a usage error: {stderr}"
+    );
+    assert!(
+        stderr.contains("--password and --password-stdin are mutually exclusive"),
+        "expected the flag conflict before any stdin read: {stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
