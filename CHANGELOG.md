@@ -117,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `alter <T> add column` or `drop column` no longer makes the heap's last page the target of the next insert, whatever that page is. On a table that had never held a row it is the heap superblock: the insert overwrote it, and every later open failed with `bad heap superblock magic`, even after a clean shutdown (possible since v0.4.3). On a table whose last page held part of a large value, the insert overwrote that value, which then read back as `overflow chain corrupt` (possible since v0.11.0). Only data pages now take new rows, and replay refuses a logged insert that names the superblock (ENG-9347).
 - `powdb-server` graceful shutdown no longer waits out the full
   `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
   The connection loop now checks the shutdown signal before every frame, so
