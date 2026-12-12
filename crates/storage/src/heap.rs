@@ -24,6 +24,14 @@ pub const HEAP_FORMAT_VERSION_WITH_OVERFLOW: u16 = 3;
 const HEAP_SUPERBLOCK_OFFSET: usize = crate::page::PAGE_HEADER_SIZE;
 const HEAP_SUPERBLOCK_FIRST_DATA_PAGE: u32 = 1;
 const HEAP_SUPERBLOCK_VERSION_OFFSET: usize = HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len();
+/// Byte offset of the superblock's written-page count, right after the
+/// `first_data_page` word (magic 5 + version 2 + flags 2 + page size 2 +
+/// first data page 4). See [`HeapFile::written_pages`].
+///
+/// Builds before v0.31.0 never wrote these bytes, so they read as 0 there,
+/// which this build treats as "no count recorded". Those builds also never
+/// read them, so a heap carrying a count still opens on them unchanged.
+const HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET: usize = HEAP_SUPERBLOCK_VERSION_OFFSET + 2 + 2 + 2 + 4;
 
 fn heap_superblock_page_versioned(version: u16) -> Page {
     let page = Page::new(0, PageType::Meta);
@@ -47,15 +55,28 @@ fn heap_superblock_page() -> Page {
     heap_superblock_page_versioned(HEAP_FORMAT_VERSION)
 }
 
-/// Returns `(first_data_page, heap_version)`. New code accepts versions 2 and
-/// 3; a `first_data_page` of 0 signals a legacy pre-superblock (v1) heap.
-fn heap_first_data_page(buf: &[u8; PAGE_SIZE]) -> io::Result<(u32, u16)> {
+/// What page 0 of a heap file says about the file.
+struct SuperblockInfo {
+    /// 0 for a legacy pre-superblock (v1) heap.
+    first_data_page: u32,
+    version: u16,
+    /// See [`HeapFile::written_pages`]. 0 when none was recorded.
+    written_pages: u32,
+}
+
+/// Parse page 0. New code accepts versions 2 and 3; a `first_data_page` of 0
+/// signals a legacy pre-superblock (v1) heap.
+fn read_superblock(buf: &[u8; PAGE_SIZE]) -> io::Result<SuperblockInfo> {
     if buf[4] != PageType::Meta as u8 {
         // Legacy heap v1 (pre-v0.5.0 writers): no page-0 superblock, data
         // pages start at page 0. Superseded by the v2 superblock in v0.5.0;
         // removable since v0.9.0 per the docs/FORMAT.md support policy, kept
         // deliberately.
-        return Ok((0, 1));
+        return Ok(SuperblockInfo {
+            first_data_page: 0,
+            version: 1,
+            written_pages: 0,
+        });
     }
     let mut pos = HEAP_SUPERBLOCK_OFFSET;
     if &buf[pos..pos + HEAP_MAGIC.len()] != HEAP_MAGIC {
@@ -87,7 +108,93 @@ fn heap_first_data_page(buf: &[u8; PAGE_SIZE]) -> io::Result<(u32, u16)> {
             .try_into()
             .expect("4-byte first data page"),
     );
-    Ok((first_data_page, version))
+    let written_pages = superblock_written_pages(buf);
+    if written_pages != 0 {
+        // The count decides whether a page that reads back as zeros is a
+        // lost write, so it is only trusted from a superblock whose own
+        // checksum holds. Every build that records a count stamps the page.
+        if !crate::page::page_was_written(buf) || !crate::page::page_bytes_have_checksum(buf) {
+            return Err(StorageError::PageCorrupt(format!(
+                "heap superblock records {written_pages} written pages but carries no checksum"
+            ))
+            .into());
+        }
+        Page::verify_bytes(buf).map_err(io::Error::from)?;
+    }
+    Ok(SuperblockInfo {
+        first_data_page,
+        version,
+        written_pages,
+    })
+}
+
+#[inline]
+fn superblock_written_pages(buf: &[u8; PAGE_SIZE]) -> u32 {
+    u32::from_le_bytes(
+        buf[HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET..HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET + 4]
+            .try_into()
+            .expect("4-byte written page count"),
+    )
+}
+
+/// Clear the written-page count (see [`HeapFile::written_pages`]) in a heap
+/// superblock image, restamping its checksum. Returns whether `page0` changed:
+/// it is left alone unless it is a superblock that records a count.
+///
+/// For a tool that assembles a heap file from pages of different moments,
+/// which is what restoring an incremental backup chain does. The count only
+/// describes the file that recorded it, and a superblock carried over from an
+/// earlier snapshot can claim pages the assembled file lacks or holds from
+/// another incarnation of the table. With no count the heap checks nothing
+/// and opens as before v0.31.0; its next checkpoint records a fresh count.
+pub fn clear_written_pages_in_superblock(page0: &mut [u8; PAGE_SIZE]) -> bool {
+    if page0[4] != PageType::Meta as u8
+        || &page0[HEAP_SUPERBLOCK_OFFSET..HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len()] != HEAP_MAGIC
+        || superblock_written_pages(page0) == 0
+    {
+        return false;
+    }
+    let mut cleared = *page0;
+    cleared[HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET..HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET + 4]
+        .copy_from_slice(&0u32.to_le_bytes());
+    let Some(mut page) = Page::from_bytes(&cleared) else {
+        return false;
+    };
+    page.stamp_checksum();
+    page0.copy_from_slice(page.as_bytes());
+    true
+}
+
+/// The refusal for a page below the heap's written-page count that does not
+/// look like a page the write path produced. Kept out of line: no correct
+/// heap ever reaches it.
+#[cold]
+#[inline(never)]
+fn lost_page_error(page_id: u32, written_pages: u32, buf: &[u8]) -> StorageError {
+    if buf.iter().all(|&b| b == 0) {
+        StorageError::PageCorrupt(format!(
+            "heap page {page_id} reads back as all zeros, but the heap recorded {written_pages} \
+             written pages: a write to it was lost or the storage erased it"
+        ))
+    } else {
+        StorageError::PageCorrupt(format!(
+            "heap page {page_id} has page type 0, but the heap recorded {written_pages} written \
+             pages: its header was lost or erased"
+        ))
+    }
+}
+
+/// The written-page rule for a page read at run time, after its own
+/// verification passed: below the superblock's written-page count a page must
+/// carry a page type (see `HeapFile::written_pages`). A page of zeros passes
+/// [`Page::verify_bytes`], because it has no checksum flag and is read as a
+/// legacy page, and that is how a lost write reads back.
+#[inline(always)]
+fn check_written(buf: &[u8], page_id: u32, written_pages: u32) -> crate::error::Result<()> {
+    if page_id < written_pages && !crate::page::page_was_written(buf) {
+        return Err(lost_page_error(page_id, written_pages, buf));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -568,6 +675,30 @@ pub struct HeapFile {
     free_overflow_pages: Vec<u32>,
     heap_version: u16,
     statement_snapshot: Option<HeapStatementSnapshot>,
+    /// How many pages of this file are known to have reached disk, as
+    /// recorded in the superblock (ENG-9355).
+    ///
+    /// Every page below this count was written with a real page type and
+    /// then fsynced, so none of them can legitimately read back as zeros: a
+    /// crash cannot undo a write that was already durable. A page at or past
+    /// it can (one allocated after the last fsync, whose blocks never reached
+    /// disk), and WAL replay puts back any committed row it held. So a page
+    /// below the count with page type 0 is a lost write or storage damage,
+    /// and the heap refuses it with `PageCorrupt` instead of opening it as an
+    /// empty page.
+    ///
+    /// The rule asks for a page type, not for a checksum. This build stamps
+    /// every page it writes, but a page last written before checksums
+    /// (v0.4.1) can still sit below a count in a restored directory: the
+    /// open sweep stamps it without changing its LSN, so an incremental
+    /// backup taken afterwards does not ship the stamped image. Such a page
+    /// carries its type and stays readable under validate-if-present.
+    ///
+    /// Raised by [`Self::flush`] after its fsync, never lowered: the file
+    /// only shrinks when a statement rolls back, and no count is recorded
+    /// while one is open. 0 means no count was recorded (a heap written by a
+    /// build before v0.31.0, or one never flushed), which checks nothing.
+    written_pages: u32,
 }
 
 impl HeapFile {
@@ -593,11 +724,12 @@ impl HeapFile {
             free_overflow_pages: Vec::new(),
             heap_version: HEAP_FORMAT_VERSION,
             statement_snapshot: None,
+            written_pages: 0,
         })
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::open_disk(DiskManager::open(path)?)
+        Self::open_disk(path, DiskManager::open(path)?)
     }
 
     /// Reopen a heap file **read-only** for snapshot serving. The underlying
@@ -605,88 +737,124 @@ impl HeapFile {
     /// never reinitializes zero pages in place (that write path is skipped on a
     /// read-only handle), so opening never mutates the directory.
     pub fn open_read_only(path: &Path) -> io::Result<Self> {
-        Self::open_disk(DiskManager::open_read_only(path)?)
+        Self::open_disk(path, DiskManager::open_read_only(path)?)
     }
 
-    fn open_disk(mut disk: DiskManager) -> io::Result<Self> {
+    fn open_disk(path: &Path, mut disk: DiskManager) -> io::Result<Self> {
         let read_only = disk.is_read_only();
         let num_pages = disk.num_pages();
-        let (first_data_page, heap_version) = if num_pages == 0 {
-            (0, HEAP_FORMAT_VERSION)
+        let SuperblockInfo {
+            first_data_page,
+            version: heap_version,
+            written_pages,
+        } = if num_pages == 0 {
+            SuperblockInfo {
+                first_data_page: 0,
+                version: HEAP_FORMAT_VERSION,
+                written_pages: 0,
+            }
         } else {
             let page0 = disk.read_page(0)?;
-            heap_first_data_page(&page0)?
+            read_superblock(&page0)?
         };
+        // Pages below the recorded count were fsynced, and so was the file
+        // length that covers them. A shorter file lost pages that no crash
+        // can take back and no replay can restore.
+        if num_pages < written_pages {
+            return Err(StorageError::CorruptData(format!(
+                "{}: heap file has {num_pages} pages, but {written_pages} were recorded as written: \
+                 the file was truncated",
+                path.display()
+            ))
+            .into());
+        }
         let mut free_space_by_page: Vec<(u32, usize)> = Vec::new();
         for i in first_data_page..num_pages {
-            if let Ok(buf) = disk.read_page(i) {
-                // Overflow-chain pages are not data pages: they hold value
-                // payload behind a chunk header, never a slot directory, so
-                // they must never be offered to the row insert path nor
-                // validated as rows. Their reuse is driven by the in-memory
-                // free list (within a session) and by `sweep` (across
-                // restarts), not by this open-time free-space scan.
-                if buf[4] == PageType::Overflow as u8 {
-                    continue;
-                }
-                // Mission 2: a page whose `page_type` byte is 0 was
-                // allocated by [`DiskManager::allocate_page`] (which
-                // writes an all-zero 4KB block) but never populated with
-                // a real [`Page`] header. This happens when a crash
-                // occurs between `allocate_page` extending the file and
-                // the first `write_page` that lands actual row data —
-                // which is exactly the state a WAL-replay-driven recovery
-                // sees. Reinitialize these pages in place as fresh empty
-                // Data pages so the insert path can treat them as normal
-                // free-space candidates. Without this, `Page::insert`
-                // takes `free_start = 0` as the write offset and stomps
-                // on the page header with row bytes.
-                if buf[4] == 0 {
-                    // A read-only handle must never write. A quiescent
-                    // (restored/checkpointed) directory has no half-allocated
-                    // zero pages: those only appear after a crash mid-allocate,
-                    // which read-only serving refuses to open via the WAL check ,
-                    // so skipping the reinit here loses no reachable rows.
-                    if read_only {
-                        continue;
-                    }
-                    let mut fresh = Page::new(i, PageType::Data);
-                    // WS3: this is a direct write that bypasses the flush
-                    // path, so stamp the CRC here — otherwise the page's
-                    // checksum flag would be set with a zero CRC and the
-                    // next verified read would (correctly) reject it.
-                    fresh.stamp_checksum();
-                    let _ = disk.write_page(i, fresh.as_bytes());
-                    free_space_by_page.push((i, fresh.free_space()));
-                    continue;
-                }
-                // Verify the CRC here (validate-if-present) instead
-                // of trusting the bytes. The open path runs before WAL replay,
-                // so a corrupt page that slips through and later panics in a
-                // release build (`panic = "abort"`) would abort again on every
-                // supervisor restart: a permanent crash loop. A typed
-                // `PageCorrupt` error, by contrast, is reportable and
-                // recoverable from a backup.
-                let mut page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
-                for (_slot, row) in iter_page_slots(&buf) {
-                    validate_row_format(row)?;
-                }
-                // A page written before checksums shipped carries no CRC, so
-                // nothing would notice if its bytes rotted after this open and
-                // the garbage would reach a decoder. Stamp it now, while its
-                // rows have just been validated, so a live database never
-                // keeps a page outside the CRC. A read-only handle must not
-                // write, and the snapshot it serves is not mutated behind it.
-                if !read_only && !page.has_checksum() {
-                    page.stamp_checksum();
-                    disk.write_page(i, page.as_bytes())?;
-                }
-                // Deleted rows count here as well as untouched tail space:
-                // `insert` compacts a page it picks for the sake of the
-                // former. Without that, a table that is deleted from and
-                // reloaded grows forever.
-                free_space_by_page.push((i, page.free_space() + page.dead_space()));
+            // A page inside the file that cannot be read is not an empty page.
+            // Skipping it opened the heap without the rows it held.
+            let buf = disk.read_page(i)?;
+            // Below the recorded count every page was written and fsynced.
+            // One that reads back without a page type (as zeros) lost that
+            // write, and the rows it held are gone for good: the WAL that
+            // logged them was truncated by the checkpoint that recorded the
+            // count. Refuse it here, before the zero-page branch below would
+            // rewrite it as an empty page and hide the loss (ENG-9355).
+            if i < written_pages && !crate::page::page_was_written(&buf) {
+                return Err(io::Error::from(lost_page_error(i, written_pages, &buf)));
             }
+            // Overflow-chain pages are not data pages: they hold value
+            // payload behind a chunk header, never a slot directory, so
+            // they must never be offered to the row insert path nor
+            // validated as rows. Their reuse is driven by the in-memory
+            // free list (within a session) and by `sweep` (across
+            // restarts), not by this open-time free-space scan.
+            if buf[4] == PageType::Overflow as u8 {
+                continue;
+            }
+            // Mission 2: a page whose `page_type` byte is 0 was
+            // allocated but its first write never reached disk. Builds
+            // before v0.31.0 allocated with an all-zero block, so a crash
+            // anywhere between the allocation and the first flush of row
+            // data left one; this build allocates with a blank stamped
+            // page, so a crash has to lose that write as well (a page
+            // allocated after the last fsync, on a filesystem that
+            // exposes unwritten blocks as zeros). Either way it is
+            // exactly the state a WAL-replay-driven recovery sees, and
+            // replay restores any committed row the page held.
+            // Reinitialize these pages in place as fresh empty
+            // Data pages so the insert path can treat them as normal
+            // free-space candidates. Without this, `Page::insert`
+            // takes `free_start = 0` as the write offset and stomps
+            // on the page header with row bytes.
+            //
+            // Only a page at or past the written-page count reaches here
+            // (see the check above), so this never rewrites a page whose
+            // write was already durable.
+            if buf[4] == 0 {
+                // A read-only handle must never write. A quiescent
+                // (restored/checkpointed) directory has no half-allocated
+                // zero pages: those only appear after a crash mid-allocate,
+                // which read-only serving refuses to open via the WAL check ,
+                // so skipping the reinit here loses no reachable rows.
+                if read_only {
+                    continue;
+                }
+                let mut fresh = Page::new(i, PageType::Data);
+                // WS3: this is a direct write that bypasses the flush
+                // path, so stamp the CRC here — otherwise the page's
+                // checksum flag would be set with a zero CRC and the
+                // next verified read would (correctly) reject it.
+                fresh.stamp_checksum();
+                disk.write_page(i, fresh.as_bytes())?;
+                free_space_by_page.push((i, fresh.free_space()));
+                continue;
+            }
+            // Verify the CRC here (validate-if-present) instead
+            // of trusting the bytes. The open path runs before WAL replay,
+            // so a corrupt page that slips through and later panics in a
+            // release build (`panic = "abort"`) would abort again on every
+            // supervisor restart: a permanent crash loop. A typed
+            // `PageCorrupt` error, by contrast, is reportable and
+            // recoverable from a backup.
+            let mut page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
+            for (_slot, row) in iter_page_slots(&buf) {
+                validate_row_format(row)?;
+            }
+            // A page written before checksums shipped carries no CRC, so
+            // nothing would notice if its bytes rotted after this open and
+            // the garbage would reach a decoder. Stamp it now, while its
+            // rows have just been validated, so a live database never
+            // keeps a page outside the CRC. A read-only handle must not
+            // write, and the snapshot it serves is not mutated behind it.
+            if !read_only && !page.has_checksum() {
+                page.stamp_checksum();
+                disk.write_page(i, page.as_bytes())?;
+            }
+            // Deleted rows count here as well as untouched tail space:
+            // `insert` compacts a page it picks for the sake of the
+            // former. Without that, a table that is deleted from and
+            // reloaded grows forever.
+            free_space_by_page.push((i, page.free_space() + page.dead_space()));
         }
         let mut heap = HeapFile {
             disk,
@@ -703,6 +871,7 @@ impl HeapFile {
             free_overflow_pages: Vec::new(),
             heap_version,
             statement_snapshot: None,
+            written_pages,
         };
         for (page_id, free) in free_space_by_page {
             heap.note_free_bytes(page_id, free);
@@ -1017,6 +1186,7 @@ impl HeapFile {
         // checksum mismatch surfaces as `StorageError::PageCorrupt`, which
         // converts to an `io::Error` for this `io::Result` boundary.
         let page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
+        check_written(&buf, page_id, self.written_pages)?;
         self.hot_page = Some(HotPage {
             page_id,
             page,
@@ -1184,7 +1354,25 @@ impl HeapFile {
             return Ok(pid);
         }
         self.disable_mmap();
-        self.disk.allocate_page()
+        self.allocate_blank_page()
+    }
+
+    /// Extend the file by one page whose first image is a blank, checksummed
+    /// data page instead of zeros, and return its id.
+    ///
+    /// Every page the file grows by is meant to reach disk as a real page
+    /// before [`Self::flush`] counts it in the superblock's written-page
+    /// count (see [`Self::written_pages`]). A zero image did not: a page
+    /// allocated and then left unwritten (its rows rolled back, a chain write
+    /// that failed, a replay gap) sat on disk as zeros through the next
+    /// fsync, and below the count a zero page means a lost write. The blank
+    /// image costs one CRC per new page on top of the write the allocation
+    /// already made, and carries no row, so it is safe to reach disk ahead of
+    /// the WAL.
+    fn allocate_blank_page(&mut self) -> io::Result<u32> {
+        let mut blank = Page::new(self.disk.num_pages(), PageType::Data);
+        blank.stamp_checksum();
+        self.disk.allocate_page_with(blank.as_bytes())
     }
 
     /// Write one chunk of an overflow chain to `page_id` directly to disk
@@ -1203,11 +1391,12 @@ impl HeapFile {
         self.ensure_heap_v3()?;
         // A replay may target a page id past the current file end (the chain
         // page was allocated but never flushed before the crash). Grow the
-        // file with zero pages up to it, mirroring `insert_at`.
+        // file with blank pages up to it, mirroring `insert_at`: a page in
+        // between that no later record writes stays a valid empty page.
         if page_id >= self.disk.num_pages() {
             self.disable_mmap();
             while self.disk.num_pages() <= page_id {
-                self.disk.allocate_page()?;
+                self.allocate_blank_page()?;
             }
         }
         self.remember_page_before_statement_write(page_id)?;
@@ -1277,6 +1466,7 @@ impl HeapFile {
             // Verify the page CRC so on-disk bit-rot in a chain page is caught.
             // The chunk is taken from `buf`, so the check must not copy a Page.
             Page::verify_bytes(&buf)?;
+            check_written(&buf, pid, self.written_pages)?;
             if buf[4] != PageType::Overflow as u8 {
                 return Err(StorageError::OverflowCorrupt(format!(
                     "overflow chain page {pid} is not an Overflow page"
@@ -1366,13 +1556,16 @@ impl HeapFile {
         }
         self.disable_mmap();
         while self.disk.num_pages() < pages {
-            let page_id = self.disk.allocate_page()?;
+            // Allocate with the finished image in one write: a zero block
+            // followed by a failed second write would leave a page that a
+            // later recorded count presents as a lost write (ENG-9355).
+            let page_id = self.disk.num_pages();
             let mut page = Page::new(page_id, PageType::Data);
             if lsn > 0 {
                 page.set_lsn(lsn);
             }
             page.stamp_checksum();
-            write_page_flushing(&mut self.disk, page_id, page.as_bytes())?;
+            self.disk.allocate_page_with(page.as_bytes())?;
             self.note_free_bytes(page_id, page.free_space());
         }
         Ok(())
@@ -1530,7 +1723,9 @@ impl HeapFile {
                     return Err(error);
                 }
             };
-            match Page::from_bytes_verified(&buf) {
+            match Page::from_bytes_verified(&buf)
+                .and_then(|page| check_written(&buf, page_id, self.written_pages).map(|()| page))
+            {
                 Ok(page) => Ok(page),
                 Err(error) => {
                     self.dirty_budget.release(1);
@@ -1741,13 +1936,13 @@ impl HeapFile {
         // an `insert` extends the file, so it is the only place a `munmap`
         // is required (WS1: not on every insert).
         self.disable_mmap();
-        let page_id = self.disk.allocate_page()?;
-        // `allocate_page` zero-extends the file (no synchronous page write on
-        // the insert hot path). The on-disk zeros are immediately shadowed by
-        // this dirty hot page and overwritten on the next flush. The only
-        // reader that can ever see an unflushed zero page is WAL replay after
-        // a crash, and that path (`insert_at`) re-initialises a malformed
-        // page before use — so the hot path pays nothing here.
+        let page_id = self.allocate_blank_page()?;
+        // The allocation extends the file with a blank page (the same single
+        // write a zero-extend cost, plus one CRC). That image is immediately
+        // shadowed by this dirty hot page and overwritten on the next flush.
+        // If the hot page never reaches disk (a crash, a rollback that
+        // discards it), the file keeps a valid empty page there rather than
+        // zeros. WAL replay after a crash re-places any committed row.
         let mut page = Page::new(page_id, PageType::Data);
         // `check_row_size` at the top of `insert` guarantees this fits, but
         // keep a graceful error (never a panic) as defence in depth.
@@ -1822,10 +2017,7 @@ impl HeapFile {
         if rid.page_id >= self.disk.num_pages() {
             self.disable_mmap();
             while self.disk.num_pages() <= rid.page_id {
-                let pid = self.disk.allocate_page()?;
-                let mut empty = Page::new(pid, PageType::Data);
-                empty.stamp_checksum();
-                self.disk.write_page(pid, empty.as_bytes())?;
+                self.allocate_blank_page()?;
             }
         }
         self.ensure_hot(rid.page_id)?;
@@ -2002,6 +2194,7 @@ impl HeapFile {
         let mut aligned = AlignedPageBuf::uninit();
         let buf = self.disk.read_page_uninit(rid.page_id, &mut aligned)?;
         Page::verify_bytes_mut(buf)?;
+        check_written(buf, rid.page_id, self.written_pages)?;
         if rid.slot_index >= crate::page::slot_count_from_page(buf) {
             return Ok(None);
         }
@@ -2089,6 +2282,7 @@ impl HeapFile {
         // instead of yielding garbage or panicking. The row is copied out of
         // `buf`, so the check must not build a Page.
         Page::verify_bytes_mut(buf)?;
+        check_written(buf, rid.page_id, self.written_pages)?;
         // The CRC only covers pages this build (or a recent one) wrote. A
         // legacy page has none, so the row header is the last thing standing
         // between rotted bytes and a decoder that trusts the version.
@@ -2188,12 +2382,14 @@ impl HeapFile {
             let cold = started.is_some_and(|started| started.elapsed() > COLD_PAGE_READ)
                 || (may_go_parallel && testing::page_reads_look_cold());
             Page::verify_bytes_mut(page)?;
+            check_written(page, disk.pages[group], self.written_pages)?;
             disk.visit_page(group, page, &mut f)?;
             if cold {
                 // The device is serving this batch. Read the rest together.
                 let rest = group + 1;
                 let fetched = read_pages_verified(&self.disk, &disk.pages[rest..], depth)?;
                 for (offset, page) in fetched.iter().enumerate() {
+                    check_written(page, disk.pages[rest + offset], self.written_pages)?;
                     disk.visit_page(rest + offset, page, &mut f)?;
                 }
                 return Ok(());
@@ -2413,6 +2609,7 @@ impl HeapFile {
     {
         const CHUNK_PAGES: usize = 64;
         let num_pages = self.disk.num_pages();
+        let written_pages = self.written_pages;
         let start_page = self.first_data_page;
         if start_page >= num_pages {
             return Ok(0);
@@ -2483,6 +2680,7 @@ impl HeapFile {
             for (i, buf) in chunk_buf.iter().enumerate().take(run_len) {
                 let pid = run_start + i as u32;
                 Page::verify_bytes(buf).map_err(io::Error::from)?;
+                check_written(buf, pid, written_pages)?;
                 if buf[4] == crate::page::PageType::Overflow as u8 {
                     continue;
                 }
@@ -2607,6 +2805,7 @@ impl HeapFile {
     {
         const CHUNK_PAGES: usize = 64;
         let num_pages = self.disk.num_pages();
+        let written_pages = self.written_pages;
         let start_page = self.first_data_page;
         if start_page >= num_pages {
             return Ok((0, Vec::new()));
@@ -2685,6 +2884,7 @@ impl HeapFile {
             for (i, buf) in chunk_buf.iter().enumerate().take(run_len) {
                 let pid = run_start + i as u32;
                 Page::verify_bytes(buf).map_err(io::Error::from)?;
+                check_written(buf, pid, written_pages)?;
                 if buf[4] == crate::page::PageType::Overflow as u8 {
                     continue;
                 }
@@ -2886,6 +3086,7 @@ impl HeapFile {
     }
 
     pub fn scan(&self) -> impl Iterator<Item = io::Result<(RowId, Vec<u8>)>> + '_ {
+        let written_pages = self.written_pages;
         let hot_view = self
             .hot_page
             .as_ref()
@@ -2920,7 +3121,10 @@ impl HeapFile {
                     })
                     .collect(),
                 _ => match self.disk.read_page(page_id) {
-                    Ok(buf) => match Page::verify_bytes(&buf).map_err(io::Error::from) {
+                    Ok(buf) => match Page::verify_bytes(&buf)
+                        .and_then(|()| check_written(&buf, page_id, written_pages))
+                        .map_err(io::Error::from)
+                    {
                         Ok(()) => iter_page_slots(&buf)
                             .map(|(slot, data)| {
                                 Ok((
@@ -3171,6 +3375,7 @@ impl HeapFile {
                 // read or fails verification is an error, never a skip.
                 let buf = self.disk.read_page(page_id)?;
                 Page::verify_bytes(&buf).map_err(io::Error::from)?;
+                check_written(&buf, page_id, self.written_pages)?;
                 for (slot, data) in iter_page_slots(&buf) {
                     if let ControlFlow::Break(()) = f(
                         RowId {
@@ -3370,6 +3575,7 @@ impl HeapFile {
                 // be read or fails verification is an error, never a skip.
                 let buf = self.disk.read_page(page_id)?;
                 Page::verify_bytes(&buf).map_err(io::Error::from)?;
+                check_written(&buf, page_id, self.written_pages)?;
                 for (slot, data) in iter_page_slots(&buf) {
                     f(
                         RowId {
@@ -3516,6 +3722,7 @@ impl HeapFile {
             return Ok(());
         }
         let mut page = Page::from_bytes_verified(&buf).map_err(io::Error::from)?;
+        check_written(&buf, page_id, self.written_pages)?;
         self.remember_page_before_statement_write(page_id)?;
         page.set_lsn(lsn);
         page.stamp_checksum();
@@ -3623,8 +3830,19 @@ impl HeapFile {
     /// dirty buffer (those in-memory copies are trusted; corruption we care
     /// about here is on-disk bit-rot).
     pub fn verify_integrity(&self) -> crate::error::Result<()> {
-        for page_id in 0..self.disk.num_pages() {
+        let num_pages = self.disk.num_pages();
+        if num_pages < self.written_pages {
+            return Err(StorageError::CorruptData(format!(
+                "heap file has {num_pages} pages, but {} were recorded as written: the file was truncated",
+                self.written_pages
+            )));
+        }
+        for page_id in 0..num_pages {
             let buf = self.disk.read_page(page_id)?;
+            // A lost write below the written-page count reads back as zeros,
+            // which the layout check below would report only as an invalid
+            // page type. Name it for what it is first.
+            check_written(&buf, page_id, self.written_pages)?;
             // Returns PageCorrupt on a CRC mismatch for stamped pages;
             // legacy unstamped pages (flag clear) pass without verification.
             verify_page_layout_bytes(&buf)?;
@@ -3640,9 +3858,74 @@ impl HeapFile {
     /// Mission C Phase 1: flush the hot page (if dirty) before syncing the
     /// underlying file. A bare `disk.flush()` would otherwise miss the
     /// in-memory dirty buffer.
+    ///
+    /// Once the file is synced, every page it holds has reached disk with a
+    /// page type: allocation writes a blank page (see
+    /// [`Self::allocate_blank_page`]) and every later write is a whole page.
+    /// So this then records the page count in the superblock and syncs again.
+    /// See [`Self::written_pages`].
     pub fn flush(&mut self) -> io::Result<()> {
         self.flush_hot_page()?;
-        self.disk.flush()
+        self.disk.flush()?;
+        self.record_written_pages()
+    }
+
+    /// How many pages the superblock records as written (ENG-9355): every
+    /// page below this count reached disk with a page type and was fsynced,
+    /// so it can never legitimately read back as zeros. 0 when no count was
+    /// recorded. See the field of the same name.
+    pub fn written_pages(&self) -> u32 {
+        self.written_pages
+    }
+
+    /// Record the current page count as written, in the superblock, after a
+    /// sync made every page durable. Called only from [`Self::flush`], right
+    /// after its fsync.
+    ///
+    /// Two writes, in this order, make it crash-safe: the pages were synced
+    /// first, then the count is written and synced on its own. A crash
+    /// between the two leaves the old, smaller count, which is always safe
+    /// to trust. Writing the count before the first sync would not be: the
+    /// disk may persist it ahead of the pages it describes, and a crash would
+    /// then present a legitimately unwritten page as a lost one.
+    ///
+    /// Skipped, leaving the old count in place, when it cannot be recorded
+    /// safely:
+    /// - nothing grew since the last count (the common case: no extra write),
+    /// - a read-only handle, or a legacy heap with no superblock,
+    /// - a statement is open: its rollback truncates the file back to where
+    ///   the statement began, which must never cut below the count,
+    /// - page 0 has an in-memory copy, which a later flush would write back
+    ///   over this one.
+    fn record_written_pages(&mut self) -> io::Result<()> {
+        let pages = self.disk.num_pages();
+        if pages <= self.written_pages
+            || self.disk.is_read_only()
+            || self.first_data_page == 0
+            || self.statement_snapshot.is_some()
+            || self.hot_page.as_ref().is_some_and(|hot| hot.page_id == 0)
+            || self.dirty_buffer.contains_key(&0)
+        {
+            return Ok(());
+        }
+        let mut buf = self.disk.read_page(0)?;
+        if buf[4] != PageType::Meta as u8
+            || &buf[HEAP_SUPERBLOCK_OFFSET..HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len()] != HEAP_MAGIC
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad heap superblock magic",
+            ));
+        }
+        buf[HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET..HEAP_SUPERBLOCK_WRITTEN_PAGES_OFFSET + 4]
+            .copy_from_slice(&pages.to_le_bytes());
+        let mut page = Page::from_bytes(&buf)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt heap superblock"))?;
+        page.stamp_checksum();
+        self.disk.write_page(0, page.as_bytes())?;
+        self.disk.flush()?;
+        self.written_pages = pages;
+        Ok(())
     }
 
     /// Discard all in-memory dirty state (hot page + dirty buffer) WITHOUT
@@ -4166,6 +4449,45 @@ mod tests {
         );
     }
 
+    /// ENG-9355: a statement's rollback truncates the file back to where the
+    /// statement began, so a flush inside the statement must not record the
+    /// pages it allocated as written. Recording them left a heap shorter
+    /// than its own written-page count, which the next open refuses.
+    #[test]
+    fn flush_inside_a_statement_does_not_count_pages_its_rollback_removes() {
+        let (mut heap, path) = temp_heap("written_pages_statement_rollback");
+        let schema = user_schema();
+        let pad = "p".repeat(300);
+        for i in 0..20 {
+            let row = vec![Value::Str(format!("{pad}{i}")), Value::Int(i)];
+            heap.insert(&encode_row(&schema, &row)).unwrap();
+        }
+        heap.flush().unwrap();
+        let before = heap.num_pages();
+        assert_eq!(heap.written_pages(), before);
+
+        heap.begin_statement_snapshot();
+        for i in 20..400 {
+            let row = vec![Value::Str(format!("{pad}{i}")), Value::Int(i)];
+            heap.insert(&encode_row(&schema, &row)).unwrap();
+        }
+        assert!(heap.num_pages() > before + 10);
+        heap.flush().unwrap();
+        assert_eq!(heap.written_pages(), before, "no count inside a statement");
+        heap.rollback_statement_snapshot().unwrap();
+        assert_eq!(heap.num_pages(), before);
+        drop(heap);
+
+        let mut heap = HeapFile::open(&path).expect("the rollback kept the count valid");
+        assert_eq!(heap.written_pages(), before);
+        let row = vec![Value::Str("after".into()), Value::Int(1)];
+        heap.insert(&encode_row(&schema, &row)).unwrap();
+        heap.flush().unwrap();
+        assert_eq!(heap.written_pages(), heap.num_pages());
+        drop(heap);
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn zero_match_scan_patch_does_not_capture_pages() {
         let (mut heap, path) = temp_heap("zero_match_scan_patch_snapshot");
@@ -4435,7 +4757,7 @@ mod tests {
         heap.begin_statement_snapshot();
         let (patched, fallback) = heap
             .scan_patch_matching(
-                |bytes| decode_row(&schema, bytes)[1] == Value::Int(0),
+                |bytes| decode_row(&schema, bytes).unwrap()[1] == Value::Int(0),
                 |bytes| Some(bytes.len() as u16),
                 |_rid, _bytes| {},
             )
@@ -4457,7 +4779,7 @@ mod tests {
         heap.begin_statement_snapshot();
         let deleted = heap
             .scan_delete_matching(
-                |bytes| decode_row(&schema, bytes)[1] == Value::Int(1),
+                |bytes| decode_row(&schema, bytes).unwrap()[1] == Value::Int(1),
                 |_rid, _bytes| {},
             )
             .unwrap();
@@ -4495,7 +4817,7 @@ mod tests {
         let encoded = encode_row(&schema, &row);
         let rid = heap.insert(&encoded).unwrap();
         let data = heap.get(rid).unwrap().expect("row present");
-        let decoded = decode_row(&schema, &data);
+        let decoded = decode_row(&schema, &data).unwrap();
         assert_eq!(decoded[0], Value::Str("Alice".into()));
         assert_eq!(decoded[1], Value::Int(30));
         drop(heap);
@@ -4554,7 +4876,8 @@ mod tests {
         let rid = heap.insert(&encode_row(&schema, &row)).unwrap();
         let new_row = vec![Value::Str("Alice".into()), Value::Int(31)];
         let new_rid = heap.update(rid, &encode_row(&schema, &new_row)).unwrap();
-        let decoded = decode_row(&schema, &heap.get(new_rid).unwrap().expect("row present"));
+        let decoded =
+            decode_row(&schema, &heap.get(new_rid).unwrap().expect("row present")).unwrap();
         assert_eq!(decoded[1], Value::Int(31));
         drop(heap);
         std::fs::remove_file(&path).ok();
@@ -4578,12 +4901,14 @@ mod tests {
         let mut deleted_keys: Vec<i64> = Vec::new();
         let count = heap
             .scan_delete_matching(
-                |data| match crate::row::decode_column(&schema, &layout, data, 1) {
+                |data| match crate::row::decode_column(&schema, &layout, data, 1).unwrap() {
                     Value::Int(i) => i % 2 == 0,
                     _ => false,
                 },
                 |_rid, data| {
-                    if let Value::Int(i) = crate::row::decode_column(&schema, &layout, data, 1) {
+                    if let Value::Int(i) =
+                        crate::row::decode_column(&schema, &layout, data, 1).unwrap()
+                    {
                         deleted_keys.push(i);
                     }
                 },
@@ -4599,7 +4924,7 @@ mod tests {
         let remaining: Vec<_> = heap.scan().map(|r| r.unwrap()).collect();
         assert_eq!(remaining.len(), 250);
         for (_, data) in &remaining {
-            let row = decode_row(&schema, data);
+            let row = decode_row(&schema, data).unwrap();
             if let Value::Int(i) = &row[1] {
                 assert_eq!(i % 2, 1);
             }
@@ -4677,7 +5002,7 @@ mod tests {
                 .get(*rid)
                 .unwrap()
                 .unwrap_or_else(|| panic!("row {i} missing"));
-            let decoded = decode_row(&schema, &data);
+            let decoded = decode_row(&schema, &data).unwrap();
             assert_eq!(decoded[0], Value::Str(format!("seed_{i:04}")));
             assert_eq!(decoded[1], Value::Int(*i));
         }

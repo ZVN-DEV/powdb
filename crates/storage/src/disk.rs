@@ -177,13 +177,20 @@ impl DiskManager {
 
     /// Allocate a new page and extend the file. Returns the new page_id.
     pub fn allocate_page(&mut self) -> io::Result<u32> {
+        self.allocate_page_with(&[0u8; PAGE_SIZE])
+    }
+
+    /// Allocate a new page, extending the file with `image` as its first
+    /// contents instead of zeros. Returns the new page_id, which is the page
+    /// count before the call: a caller that needs the id inside `image` (a
+    /// page header carries it) reads [`Self::num_pages`] first.
+    pub fn allocate_page_with(&mut self, image: &[u8; PAGE_SIZE]) -> io::Result<u32> {
         if self.read_only {
             return Err(Self::read_only_write_error());
         }
         let id = self.num_pages;
-        let zeros = [0u8; PAGE_SIZE];
         let offset = id as u64 * PAGE_SIZE as u64;
-        write_all_at(&self.file, &zeros, offset)?;
+        write_all_at(&self.file, image, offset)?;
         self.num_pages += 1;
         Ok(id)
     }

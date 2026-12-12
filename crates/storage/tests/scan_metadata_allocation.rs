@@ -90,7 +90,7 @@ fn cached_scan_removes_per_row_metadata_allocation() {
         let mut count = 0;
         for item in table.heap.scan() {
             let (_, data) = item.unwrap();
-            let row = decode_row(&schema, &data);
+            let row = decode_row(&schema, &data).unwrap();
             if row[2] == Value::Int(42) {
                 count += 1;
             }

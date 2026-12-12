@@ -9,7 +9,7 @@ use crate::restore::{
 use powdb_storage::catalog::Catalog;
 use powdb_storage::page::{page_lsn, PAGE_SIZE};
 use std::io;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
@@ -349,6 +349,24 @@ fn apply_page_delta(
         file.seek(SeekFrom::Start(idx as u64 * PAGE_SIZE as u64))?;
         file.write_all(page)?;
         off += record_len;
+    }
+    // The heap superblock records how many of the file's pages were written
+    // (ENG-9355), and that count describes the file the superblock came from.
+    // An increment ships page 0 with every other page of a changed heap, so
+    // a shipped superblock describes this file. One that did not ship (an
+    // increment taken before ENG-9345, which shipped only pages above the
+    // base) is a copy from an earlier snapshot, possibly of a dropped table's
+    // longer heap, and its count would refuse this file as truncated. Clear
+    // it: the restored heap opens unchecked and records a fresh count at its
+    // first checkpoint.
+    if total_pages > 0 && !page_indices.contains(&0) {
+        let mut page0 = [0u8; PAGE_SIZE];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut page0)?;
+        if powdb_storage::heap::clear_written_pages_in_superblock(&mut page0) {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&page0)?;
+        }
     }
     file.flush()?;
     Ok(())

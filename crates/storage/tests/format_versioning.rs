@@ -173,7 +173,7 @@ fn legacy_heap_without_superblock_and_legacy_rows_still_opens() {
         .expect("read row")
         .expect("row present");
     assert_eq!(
-        powdb_storage::row::decode_row(&sch, &bytes)[0],
+        powdb_storage::row::decode_row(&sch, &bytes).unwrap()[0],
         Value::Str("legacy".into())
     );
     std::fs::remove_file(path).ok();
