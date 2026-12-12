@@ -23,7 +23,7 @@
 //! the queue when `TxGate` is immediately free and pay zero batching delay.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -53,266 +53,6 @@ const MAX_WRITE_BATCH: usize = 64;
 /// Maximum number of point-DML statements executed inline on the async worker
 /// before falling back to the blocking pool.
 const MAX_INLINE_WRITE_BATCH: usize = MAX_WRITE_BATCH;
-
-const SYNC_PHASE_IDLE: u64 = 0;
-const SYNC_PHASE_FSYNCING: u64 = 1;
-const SYNC_PHASE_NEXT_WAVE_EXEC: u64 = 2;
-
-const MIN_EST_FSYNC_NS: u64 = 40_000;
-const INIT_EST_FSYNC_NS: u64 = 100_000;
-const MAX_EST_FSYNC_NS: u64 = 50_000_000;
-const MAX_LANDING_PAUSE_NS: u64 = 400_000;
-const MAX_NEXT_WAVE_PAUSE_NS: u64 = 250_000;
-const LANDING_START_PCT: u64 = 115;
-
-/// Coordinates inline reader pacing around the `powdb-wal-sync` OS thread's
-/// wakeups so a saturated multi-worker server does not starve `fdatasync`
-/// wakeup/completion in the OS runqueue.
-///
-/// Two mechanisms work together:
-/// 1. Deferred `gate_busy` release: `WriteBatcher` hands ownership of
-///    `gate_busy` to `SyncSettler` so readers stay parked on `reader_wave_ready`
-///    during the short wake handoff until `begin_fsync` runs on `powdb-wal-sync`.
-/// 2. Adaptive tail landing window: once an in-flight `fdatasync` passes
-///    `LANDING_START_PCT` of the tracked median fsync duration, newly arriving
-///    inline readers pause on `handoff_done` (bounded by `MAX_LANDING_PAUSE_NS`)
-///    to yield a vCPU for `powdb-wal-sync` completion. When readers paused in
-///    the tail window and another write wave is already queued on `slot_free`,
-///    `gate_busy` is handed directly to that next wave (`SYNC_PHASE_NEXT_WAVE_EXEC`)
-///    so those readers wake once at the next wave's `begin_fsync` instead of
-///    double-parking on `reader_wave_ready`.
-struct SyncHandoffState {
-    epoch: Instant,
-    /// Packed `(wave_gen << 2) | phase`.
-    phase_and_gen: AtomicU64,
-    fsync_enter_ns: AtomicU64,
-    next_wave_enter_ns: AtomicU64,
-    est_fsync_ns: AtomicU64,
-    watchdog_armed_token: AtomicU64,
-    stall_bypass_token: AtomicU64,
-    tail_parked: AtomicBool,
-    handoff_done: Notify,
-    gate_busy: AtomicBool,
-    reader_wave_ready: Notify,
-    batch_waiting_slot: AtomicBool,
-    inherited_gate_busy: AtomicBool,
-}
-
-impl SyncHandoffState {
-    fn new() -> Self {
-        Self {
-            epoch: Instant::now(),
-            phase_and_gen: AtomicU64::new(SYNC_PHASE_IDLE),
-            fsync_enter_ns: AtomicU64::new(0),
-            next_wave_enter_ns: AtomicU64::new(0),
-            est_fsync_ns: AtomicU64::new(INIT_EST_FSYNC_NS),
-            watchdog_armed_token: AtomicU64::new(0),
-            stall_bypass_token: AtomicU64::new(0),
-            tail_parked: AtomicBool::new(false),
-            handoff_done: Notify::new(),
-            gate_busy: AtomicBool::new(false),
-            reader_wave_ready: Notify::new(),
-            batch_waiting_slot: AtomicBool::new(false),
-            inherited_gate_busy: AtomicBool::new(false),
-        }
-    }
-
-    #[inline]
-    fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
-    }
-
-    fn begin_fsync(&self, release_gate_busy: bool) -> u64 {
-        let now = self.now_ns();
-        self.fsync_enter_ns.store(now, Ordering::Relaxed);
-        self.tail_parked.store(false, Ordering::Relaxed);
-        let cur = self.phase_and_gen.load(Ordering::Acquire);
-        let next_gen = (cur >> 2).wrapping_add(1);
-        self.phase_and_gen
-            .store((next_gen << 2) | SYNC_PHASE_FSYNCING, Ordering::Release);
-        if release_gate_busy {
-            self.gate_busy.store(false, Ordering::Release);
-            self.reader_wave_ready.notify_waiters();
-        }
-        self.handoff_done.notify_waiters();
-        now
-    }
-
-    /// Advance the Robbins-Monro multiplicative median estimator (+/-3.125%
-    /// per wave). Because only the sign of `(wall_ns - prev)` enters the step,
-    /// right-skewed runqueue stalls and multi-ms disk spikes cannot pull the
-    /// threshold above the true disk median.
-    fn record_fsync_sample(&self, wall_ns: u64) -> u64 {
-        let prev = self.est_fsync_ns.load(Ordering::Relaxed);
-        let step = (prev >> 5).max(1_000);
-        let next = if wall_ns > prev {
-            prev.saturating_add(step)
-        } else if wall_ns < prev {
-            prev.saturating_sub(step)
-        } else {
-            prev
-        }
-        .clamp(MIN_EST_FSYNC_NS, MAX_EST_FSYNC_NS);
-        self.est_fsync_ns.store(next, Ordering::Relaxed);
-        next
-    }
-
-    /// Record the completed `fdatasync` wall duration and either:
-    /// - hand `gate_busy` directly to a waiting next write wave when readers
-    ///   parked in the tail landing window (so they wake once at the next
-    ///   wave's `begin_fsync` instead of double-parking), or
-    /// - transition to `IDLE` and return whether any tail readers need waking.
-    fn finish_fsync_and_maybe_inherit(&self, fsync_enter_ns: u64) -> bool {
-        let now = self.now_ns();
-        let wall_ns = now.saturating_sub(fsync_enter_ns);
-        self.record_fsync_sample(wall_ns);
-
-        let had_tail = self.tail_parked.swap(false, Ordering::SeqCst);
-        if had_tail && self.batch_waiting_slot.load(Ordering::SeqCst) {
-            self.gate_busy.store(true, Ordering::Release);
-            self.next_wave_enter_ns.store(now, Ordering::Relaxed);
-            let cur = self.phase_and_gen.load(Ordering::Acquire);
-            let next_gen = (cur >> 2).wrapping_add(1);
-            self.phase_and_gen.store(
-                (next_gen << 2) | SYNC_PHASE_NEXT_WAVE_EXEC,
-                Ordering::SeqCst,
-            );
-            self.inherited_gate_busy.store(true, Ordering::SeqCst);
-            // Dekker re-check: if the batch loop exited `slot_free` wait
-            // before observing `inherited_gate_busy`, release it here.
-            if !self.batch_waiting_slot.load(Ordering::SeqCst)
-                && self.inherited_gate_busy.swap(false, Ordering::SeqCst)
-            {
-                self.release_gate_and_clear_next_wave();
-            }
-            return false;
-        }
-
-        let cur = self.phase_and_gen.load(Ordering::Acquire);
-        self.phase_and_gen
-            .store((cur & !3) | SYNC_PHASE_IDLE, Ordering::SeqCst);
-        // Dekker catch: wake any reader that observed `FSYNCING` and set
-        // `tail_parked` concurrently with our `IDLE` store.
-        had_tail || self.tail_parked.swap(false, Ordering::SeqCst)
-    }
-
-    fn release_gate_and_clear_next_wave(&self) {
-        self.gate_busy.store(false, Ordering::Release);
-        let cur = self.phase_and_gen.load(Ordering::Acquire);
-        if (cur & 3) == SYNC_PHASE_NEXT_WAVE_EXEC {
-            let _ = self.phase_and_gen.compare_exchange(
-                cur,
-                (cur & !3) | SYNC_PHASE_IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-        self.reader_wave_ready.notify_waiters();
-        self.handoff_done.notify_waiters();
-    }
-
-    #[inline]
-    fn should_pause(&self) -> Option<(u64, u64)> {
-        let tok = self.phase_and_gen.load(Ordering::SeqCst);
-        let phase = tok & 3;
-        if phase == SYNC_PHASE_IDLE {
-            return None;
-        }
-        if self.stall_bypass_token.load(Ordering::Acquire) >= tok {
-            return None;
-        }
-        let now = self.now_ns();
-        if phase == SYNC_PHASE_NEXT_WAVE_EXEC {
-            let start = self.next_wave_enter_ns.load(Ordering::Relaxed);
-            let elapsed = now.saturating_sub(start);
-            if elapsed >= MAX_NEXT_WAVE_PAUSE_NS {
-                return None;
-            }
-            Some((tok, MAX_NEXT_WAVE_PAUSE_NS - elapsed))
-        } else {
-            let start = self.fsync_enter_ns.load(Ordering::Relaxed);
-            let est = self.est_fsync_ns.load(Ordering::Relaxed);
-            let elapsed = now.saturating_sub(start);
-            let landing_start = (est * LANDING_START_PCT) / 100;
-            let landing_end = landing_start.saturating_add(MAX_LANDING_PAUSE_NS);
-            if elapsed < landing_start || elapsed >= landing_end {
-                return None;
-            }
-            Some((tok, landing_end - elapsed))
-        }
-    }
-}
-
-/// Ensures that cancelling or dropping the single watchdog reader for a token
-/// releases all sibling readers parked on the same handoff window.
-struct WatchdogDropGuard<'a> {
-    handoff: &'a SyncHandoffState,
-    token: u64,
-    disarmed: bool,
-}
-
-impl Drop for WatchdogDropGuard<'_> {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            self.handoff
-                .stall_bypass_token
-                .fetch_max(self.token, Ordering::Release);
-            self.handoff.handoff_done.notify_waiters();
-        }
-    }
-}
-
-/// Marks `run_write_batch_loop` as waiting for `sync_slot_free` so
-/// `SyncSettler` may hand `gate_busy` directly to the next wave. If the batch
-/// loop exits or is cancelled before transferring into a [`GateBusyGuard`],
-/// `Drop` pairs with `SyncHandoffState::finish_fsync_and_maybe_inherit` via
-/// `SeqCst` Dekker checks to release any inherited gate immediately.
-struct SlotWaitGuard<'a> {
-    handoff: &'a SyncHandoffState,
-    transferred: bool,
-}
-
-impl<'a> SlotWaitGuard<'a> {
-    fn enter(handoff: &'a SyncHandoffState) -> Self {
-        handoff.batch_waiting_slot.store(true, Ordering::SeqCst);
-        Self {
-            handoff,
-            transferred: false,
-        }
-    }
-
-    fn into_gate_guard(mut self, batcher: &'a WriteBatcher) -> GateBusyGuard<'a> {
-        self.transferred = true;
-        self.handoff
-            .batch_waiting_slot
-            .store(false, Ordering::SeqCst);
-        self.handoff
-            .inherited_gate_busy
-            .store(false, Ordering::SeqCst);
-        self.handoff.gate_busy.store(true, Ordering::Release);
-        GateBusyGuard {
-            batcher,
-            disarmed: false,
-        }
-    }
-}
-
-impl Drop for SlotWaitGuard<'_> {
-    fn drop(&mut self) {
-        if !self.transferred {
-            self.handoff
-                .batch_waiting_slot
-                .store(false, Ordering::SeqCst);
-            if self
-                .handoff
-                .inherited_gate_busy
-                .swap(false, Ordering::SeqCst)
-            {
-                self.handoff.release_gate_and_clear_next_wave();
-            }
-        }
-    }
-}
 
 const STATE_QUEUED: u8 = 0;
 const STATE_CLAIMED: u8 = 1;
@@ -425,7 +165,6 @@ type WriteOutcomes = Vec<(
 struct SyncBatch {
     outcomes: WriteOutcomes,
     ticket: Option<WalDurabilityTicket>,
-    release_gate_busy: bool,
 }
 
 struct SyncSettler {
@@ -433,19 +172,12 @@ struct SyncSettler {
     handle: Option<JoinHandle<()>>,
 }
 
-fn settle_sync_batch_list(
-    pending: &mut Vec<SyncBatch>,
-    sync_in_flight: &AtomicBool,
-    slot_free: &Notify,
-    handoff: &SyncHandoffState,
-) {
+fn settle_sync_batch_list(pending: &mut Vec<SyncBatch>) {
     // Settle tickets in reverse order: WAL generations on the same engine are
     // cumulative, so the newest ticket performs ONE covering `fdatasync` and
     // earlier tickets on the same WAL return immediately via the lock-free
     // `synced_gen >= gen` fast path. Distinct engines (if any) each settle
     // their own newest ticket safely.
-    let release_gate_busy = pending.iter().any(|b| b.release_gate_busy);
-    let fsync_enter_ns = handoff.begin_fsync(release_gate_busy);
     let mut failed = vec![false; pending.len()];
     for idx in (0..pending.len()).rev() {
         if let Some(ticket) = pending[idx].ticket.take() {
@@ -454,15 +186,6 @@ fn settle_sync_batch_list(
             }
         }
     }
-    let wake_tail_readers = handoff.finish_fsync_and_maybe_inherit(fsync_enter_ns);
-
-    // Clear `sync_in_flight` AFTER `fdatasync` completes so the next write
-    // wave's WAL `write(2)` never contends on the kernel inode lock
-    // (`i_rwsem`/`vnode_lock`) while holding `TxGate` and `engine.write()`.
-    // Send settled writer replies ahead of waking `slot_free` so this wave's
-    // client acks land at the front of Tokio's global queue before Wave N+1
-    // acquires `engine.write()`.
-    sync_in_flight.store(false, Ordering::Release);
     for (idx, batch) in pending.drain(..).enumerate() {
         let sync_failed = failed[idx];
         for (reply_tx, res) in batch.outcomes {
@@ -474,16 +197,11 @@ fn settle_sync_batch_list(
             let _ = reply_tx.send(BatchWriteOutcome::Settled(final_res));
         }
     }
-    slot_free.notify_one();
-    if wake_tail_readers {
-        handoff.handoff_done.notify_waiters();
-    }
 }
 
 fn spawn_sync_settler(
     sync_in_flight: Arc<AtomicBool>,
     slot_free: Arc<Notify>,
-    handoff: Arc<SyncHandoffState>,
 ) -> std::io::Result<SyncSettler> {
     let (tx, rx) = mpsc::channel::<SyncBatch>();
     let handle = std::thread::Builder::new()
@@ -496,7 +214,14 @@ fn spawn_sync_settler(
                 while let Ok(more) = rx.try_recv() {
                     pending.push(more);
                 }
-                settle_sync_batch_list(&mut pending, &sync_in_flight, &slot_free, &handoff);
+                settle_sync_batch_list(&mut pending);
+
+                // Clear `sync_in_flight` AFTER `fdatasync` completes so the
+                // next write wave's WAL `write(2)` never contends on the
+                // kernel inode lock (`i_rwsem`/`vnode_lock`) while holding
+                // `TxGate` and `engine.write()`.
+                sync_in_flight.store(false, Ordering::Release);
+                slot_free.notify_one();
             }
         })?;
     Ok(SyncSettler {
@@ -511,20 +236,19 @@ fn spawn_sync_settler(
 /// next write wave drains at most the readers actively executing on CPU cores.
 struct GateBusyGuard<'a> {
     batcher: &'a WriteBatcher,
-    disarmed: bool,
 }
 
-impl GateBusyGuard<'_> {
-    fn disarm(&mut self) {
-        self.disarmed = true;
+impl<'a> GateBusyGuard<'a> {
+    fn enter(batcher: &'a WriteBatcher) -> Self {
+        batcher.gate_busy.store(true, Ordering::Release);
+        Self { batcher }
     }
 }
 
 impl Drop for GateBusyGuard<'_> {
     fn drop(&mut self) {
-        if !self.disarmed {
-            self.batcher.handoff.release_gate_and_clear_next_wave();
-        }
+        self.batcher.gate_busy.store(false, Ordering::Release);
+        self.batcher.reader_wave_ready.notify_waiters();
     }
 }
 
@@ -559,7 +283,8 @@ pub(super) struct WriteBatcher {
     sync_settler: Mutex<Option<SyncSettler>>,
     sync_in_flight: Arc<AtomicBool>,
     sync_slot_free: Arc<Notify>,
-    handoff: Arc<SyncHandoffState>,
+    gate_busy: AtomicBool,
+    reader_wave_ready: Notify,
 }
 
 impl Drop for WriteBatcher {
@@ -587,118 +312,47 @@ impl WriteBatcher {
             sync_settler: Mutex::new(None),
             sync_in_flight: Arc::new(AtomicBool::new(false)),
             sync_slot_free: Arc::new(Notify::new()),
-            handoff: Arc::new(SyncHandoffState::new()),
+            gate_busy: AtomicBool::new(false),
+            reader_wave_ready: Notify::new(),
         }
     }
 
     #[inline]
     pub(super) fn is_gate_busy(&self) -> bool {
-        self.handoff.gate_busy.load(Ordering::Acquire)
+        self.gate_busy.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(super) fn reader_wave_notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.handoff.reader_wave_ready.notified()
+        self.reader_wave_ready.notified()
     }
 
-    /// Brief adaptive tail pause before a slow `fdatasync` wakes on
-    /// `powdb-wal-sync`. Skipped immediately on short transaction wait
-    /// budgets (< 5ms) or outside the tail window.
-    pub(super) async fn wait_if_in_sync_handoff(&self, tx_wait_timeout: Duration) {
-        if tx_wait_timeout < Duration::from_millis(5) {
-            return;
-        }
-        if self.handoff.should_pause().is_none() {
-            return;
-        }
-        loop {
-            let notified = self.handoff.handoff_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            self.handoff.tail_parked.store(true, Ordering::SeqCst);
-            let Some((cur_tok, cur_rem_ns)) = self.handoff.should_pause() else {
-                break;
-            };
-            let am_watchdog = self
-                .handoff
-                .watchdog_armed_token
-                .compare_exchange(
-                    self.handoff
-                        .watchdog_armed_token
-                        .load(Ordering::Relaxed)
-                        .min(cur_tok.saturating_sub(1)),
-                    cur_tok,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok();
-            if am_watchdog {
-                let mut guard = WatchdogDropGuard {
-                    handoff: &self.handoff,
-                    token: cur_tok,
-                    disarmed: false,
-                };
-                tokio::select! {
-                    biased;
-                    _ = &mut notified => {
-                        guard.disarmed = true;
-                    }
-                    _ = tokio::time::sleep(Duration::from_nanos(cur_rem_ns)) => {
-                        self.handoff
-                            .stall_bypass_token
-                            .fetch_max(cur_tok, Ordering::Release);
-                        self.handoff.handoff_done.notify_waiters();
-                        guard.disarmed = true;
-                        break;
-                    }
-                }
-            } else {
-                notified.await;
-            }
-            if self.handoff.should_pause().is_none() {
-                break;
-            }
-        }
-    }
-
-    fn submit_sync_batch(
-        &self,
-        outcomes: WriteOutcomes,
-        ticket: Option<WalDurabilityTicket>,
-        release_gate_busy: bool,
-    ) {
+    fn submit_sync_batch(&self, outcomes: WriteOutcomes, ticket: Option<WalDurabilityTicket>) {
         if ticket.is_none() {
-            if release_gate_busy {
-                self.handoff.release_gate_and_clear_next_wave();
-            }
             for (reply_tx, res) in outcomes {
                 let _ = reply_tx.send(BatchWriteOutcome::Settled(res));
             }
             return;
         }
-        let batch = SyncBatch {
-            outcomes,
-            ticket,
-            release_gate_busy,
-        };
+        let batch = SyncBatch { outcomes, ticket };
         let tx = {
             let mut slot = self.sync_settler.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 match spawn_sync_settler(
                     Arc::clone(&self.sync_in_flight),
                     Arc::clone(&self.sync_slot_free),
-                    Arc::clone(&self.handoff),
                 ) {
                     Ok(settler) => *slot = Some(settler),
                     Err(_) => {
                         drop(slot);
                         let in_flight = Arc::clone(&self.sync_in_flight);
                         let slot_free = Arc::clone(&self.sync_slot_free);
-                        let handoff = Arc::clone(&self.handoff);
                         in_flight.store(true, Ordering::Release);
                         tokio::task::spawn_blocking(move || {
                             let mut one = vec![batch];
-                            settle_sync_batch_list(&mut one, &in_flight, &slot_free, &handoff);
+                            settle_sync_batch_list(&mut one);
+                            in_flight.store(false, Ordering::Release);
+                            slot_free.notify_one();
                         });
                         return;
                     }
@@ -711,19 +365,21 @@ impl WriteBatcher {
             if let Err(mpsc::SendError(returned)) = tx.send(batch) {
                 let in_flight = Arc::clone(&self.sync_in_flight);
                 let slot_free = Arc::clone(&self.sync_slot_free);
-                let handoff = Arc::clone(&self.handoff);
                 tokio::task::spawn_blocking(move || {
                     let mut one = vec![returned];
-                    settle_sync_batch_list(&mut one, &in_flight, &slot_free, &handoff);
+                    settle_sync_batch_list(&mut one);
+                    in_flight.store(false, Ordering::Release);
+                    slot_free.notify_one();
                 });
             }
         } else {
             let in_flight = Arc::clone(&self.sync_in_flight);
             let slot_free = Arc::clone(&self.sync_slot_free);
-            let handoff = Arc::clone(&self.handoff);
             tokio::task::spawn_blocking(move || {
                 let mut one = vec![batch];
-                settle_sync_batch_list(&mut one, &in_flight, &slot_free, &handoff);
+                settle_sync_batch_list(&mut one);
+                in_flight.store(false, Ordering::Release);
+                slot_free.notify_one();
             });
         }
     }
@@ -817,7 +473,7 @@ impl WriteBatcher {
                 // Mark `sync_in_flight` BEFORE dropping `permit` so the next
                 // writer waits for `fdatasync` instead of colliding on the
                 // WAL inode lock.
-                self.submit_sync_batch(vec![(reply_tx, res)], Some(ticket), false);
+                self.submit_sync_batch(vec![(reply_tx, res)], Some(ticket));
                 drop(permit);
 
                 let query_tok_deadline = tokio::time::Instant::from_std(query_deadline);
@@ -1212,7 +868,6 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
         // disk sync, lets arriving writes coalesce into one wave, and ensures
         // the next wave's WAL `write(2)` never blocks on the kernel inode lock
         // (`i_rwsem`/`vnode_lock`) while holding `TxGate` and `engine.write()`.
-        let slot_wait_guard = SlotWaitGuard::enter(&batcher.handoff);
         while batcher.sync_in_flight.load(Ordering::Acquire) {
             let slot_notified = batcher.sync_slot_free.notified();
             tokio::pin!(slot_notified);
@@ -1243,7 +898,7 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
             }
         }
 
-        let mut gate_guard = slot_wait_guard.into_gate_guard(&batcher);
+        let gate_guard = GateBusyGuard::enter(&batcher);
         let permit = if let Ok(p) = tx_gate.try_acquire_many_owned(tx_gate.permit_count()) {
             p
         } else {
@@ -1347,15 +1002,9 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
                         out
                     });
                     drop(eng);
-                    let handed_to_settler = ticket.is_some();
-                    if handed_to_settler {
-                        gate_guard.disarm();
-                    }
-                    batcher.submit_sync_batch(outcomes, ticket, handed_to_settler);
+                    batcher.submit_sync_batch(outcomes, ticket);
                     drop(permit);
-                    if !handed_to_settler {
-                        drop(gate_guard);
-                    }
+                    drop(gate_guard);
                     continue;
                 }
                 Ok(eng) => drop(eng),
@@ -1455,205 +1104,5 @@ fn execute_write_batch_blocking(
     if will_sync {
         sync_in_flight.store(false, Ordering::Release);
         sync_slot_free.notify_one();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sync_handoff_median_tracker_is_outlier_immune_and_converges() {
-        let handoff = SyncHandoffState::new();
-        assert_eq!(
-            handoff.est_fsync_ns.load(Ordering::Relaxed),
-            INIT_EST_FSYNC_NS
-        );
-
-        // A single 100 ms stall moves the quantile estimate by one step (+3.125%),
-        // never dragging the threshold into the milliseconds.
-        let after_spike = handoff.record_fsync_sample(100_000_000);
-        assert_eq!(after_spike, INIT_EST_FSYNC_NS + (INIT_EST_FSYNC_NS >> 5));
-
-        // Repeated 400 us samples converge to ~400 us without overshoot.
-        for _ in 0..80 {
-            handoff.record_fsync_sample(400_000);
-        }
-        let est = handoff.est_fsync_ns.load(Ordering::Relaxed);
-        assert!(
-            (370_000..=430_000).contains(&est),
-            "expected convergence near 400 us, got {est} ns"
-        );
-
-        // Repeated sub-floor samples clamp at MIN_EST_FSYNC_NS.
-        for _ in 0..200 {
-            handoff.record_fsync_sample(1_000);
-        }
-        assert_eq!(
-            handoff.est_fsync_ns.load(Ordering::Relaxed),
-            MIN_EST_FSYNC_NS
-        );
-    }
-
-    #[test]
-    fn sync_handoff_fast_wave_does_not_inherit_next_wave() {
-        let handoff = SyncHandoffState::new();
-        let _slot = SlotWaitGuard::enter(&handoff);
-        let enter_ns = handoff.begin_fsync(true);
-        assert!(!handoff.gate_busy.load(Ordering::Acquire));
-
-        // No reader parked in the tail landing window: finishing fsync returns
-        // to IDLE and does not pre-set gate_busy for the waiting batch loop.
-        let wake_tail = handoff.finish_fsync_and_maybe_inherit(enter_ns);
-        assert!(!wake_tail);
-        assert_eq!(
-            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
-            SYNC_PHASE_IDLE
-        );
-        assert!(!handoff.gate_busy.load(Ordering::Acquire));
-        assert!(!handoff.inherited_gate_busy.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn sync_handoff_conditional_single_wake_and_slot_guard_drop_safety() {
-        let handoff = SyncHandoffState::new();
-        let slot = SlotWaitGuard::enter(&handoff);
-        let enter_ns = handoff.begin_fsync(false);
-        handoff.tail_parked.store(true, Ordering::SeqCst);
-
-        // With a tail-parked reader and active SlotWaitGuard, fsync hands
-        // gate_busy directly to Wave N+1 instead of waking readers into a
-        // double-park.
-        let wake_now = handoff.finish_fsync_and_maybe_inherit(enter_ns);
-        assert!(!wake_now);
-        assert!(handoff.gate_busy.load(Ordering::Acquire));
-        assert!(handoff.inherited_gate_busy.load(Ordering::Acquire));
-        assert_eq!(
-            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
-            SYNC_PHASE_NEXT_WAVE_EXEC
-        );
-
-        // Register a waiter on handoff_done and drop SlotWaitGuard without
-        // transferring to GateBusyGuard (simulating abandoned queue / cancel).
-        let notified = handoff.handoff_done.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        drop(slot);
-
-        tokio::time::timeout(Duration::from_millis(50), notified)
-            .await
-            .expect("dropping SlotWaitGuard must wake parked handoff readers");
-        assert!(!handoff.gate_busy.load(Ordering::Acquire));
-        assert!(!handoff.inherited_gate_busy.load(Ordering::Acquire));
-        assert_eq!(
-            handoff.phase_and_gen.load(Ordering::Acquire) & 3,
-            SYNC_PHASE_IDLE
-        );
-    }
-
-    #[tokio::test]
-    async fn sync_handoff_deferred_gate_busy_wakes_once_at_begin_fsync() {
-        let batcher = WriteBatcher::new();
-        let slot = SlotWaitGuard::enter(&batcher.handoff);
-        let mut gate_guard = slot.into_gate_guard(&batcher);
-        assert!(batcher.is_gate_busy());
-
-        let reader_wait = batcher.reader_wave_notified();
-        tokio::pin!(reader_wait);
-        reader_wait.as_mut().enable();
-
-        // Disarming hands gate_busy ownership to SyncSettler: dropping
-        // gate_guard must leave gate_busy set until begin_fsync(true) runs.
-        gate_guard.disarm();
-        drop(gate_guard);
-        assert!(batcher.is_gate_busy());
-
-        batcher.handoff.begin_fsync(true);
-        assert!(!batcher.is_gate_busy());
-        tokio::time::timeout(Duration::from_millis(50), reader_wait)
-            .await
-            .expect("begin_fsync(true) must release gate_busy and wake waiting readers");
-    }
-
-    #[tokio::test]
-    async fn sync_handoff_watchdog_drop_guard_unblocks_sibling_readers() {
-        let batcher = Arc::new(WriteBatcher::new());
-        // Advance past 1ms so `now_ns()` has plenty of headroom to backdate
-        // `fsync_enter_ns` right into the start of the tail landing window.
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        batcher
-            .handoff
-            .est_fsync_ns
-            .store(INIT_EST_FSYNC_NS, Ordering::Relaxed);
-        let enter_ns = batcher.handoff.begin_fsync(false);
-        let landing_start = (INIT_EST_FSYNC_NS * LANDING_START_PCT) / 100;
-        let now = batcher.handoff.now_ns().max(enter_ns);
-        batcher
-            .handoff
-            .fsync_enter_ns
-            .store(now.saturating_sub(landing_start + 5_000), Ordering::Relaxed);
-
-        let (tok, rem_ns) = batcher
-            .handoff
-            .should_pause()
-            .expect("test setup must enter tail landing window");
-        assert!(rem_ns > 0 && rem_ns <= MAX_LANDING_PAUSE_NS);
-
-        // Short tx_wait_timeout (< 5ms) must bypass immediately without parking
-        // or setting `tail_parked`.
-        batcher.handoff.tail_parked.store(false, Ordering::SeqCst);
-        batcher
-            .wait_if_in_sync_handoff(Duration::from_millis(2))
-            .await;
-        assert!(
-            !batcher.handoff.tail_parked.load(Ordering::SeqCst),
-            "short tx_wait_timeout must bypass sync handoff before parking"
-        );
-
-        // Dropping an armed WatchdogDropGuard (simulating task abort/cancel)
-        // must immediately set stall_bypass_token and wake sibling waiters.
-        let sibling_wait = batcher.handoff.handoff_done.notified();
-        tokio::pin!(sibling_wait);
-        sibling_wait.as_mut().enable();
-        {
-            let _guard = WatchdogDropGuard {
-                handoff: &batcher.handoff,
-                token: tok,
-                disarmed: false,
-            };
-        }
-        assert!(batcher.handoff.stall_bypass_token.load(Ordering::Acquire) >= tok);
-        assert!(
-            batcher.handoff.should_pause().is_none(),
-            "bypassed token must stop pausing readers"
-        );
-        tokio::time::timeout(Duration::from_millis(50), sibling_wait)
-            .await
-            .expect("dropping WatchdogDropGuard must wake sibling readers");
-
-        // End-to-end abort test: spawning watchdog + sibling and aborting the
-        // watchdog must never leave the sibling hung.
-        let enter2 = batcher.handoff.begin_fsync(false);
-        let now2 = batcher.handoff.now_ns().max(enter2);
-        batcher.handoff.fsync_enter_ns.store(
-            now2.saturating_sub(landing_start + 5_000),
-            Ordering::Relaxed,
-        );
-        let b1 = Arc::clone(&batcher);
-        let watchdog_task = tokio::spawn(async move {
-            b1.wait_if_in_sync_handoff(Duration::from_secs(5)).await;
-        });
-        let b2 = Arc::clone(&batcher);
-        let sibling_task = tokio::spawn(async move {
-            b2.wait_if_in_sync_handoff(Duration::from_secs(5)).await;
-        });
-        tokio::task::yield_now().await;
-        watchdog_task.abort();
-        let _ = watchdog_task.await;
-
-        tokio::time::timeout(Duration::from_millis(100), sibling_task)
-            .await
-            .expect("aborting watchdog must release sibling reader")
-            .expect("sibling task must not panic");
     }
 }
