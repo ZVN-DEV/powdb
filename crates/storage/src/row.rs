@@ -609,8 +609,8 @@ impl RowLayout {
         }
         let values = &body[values_start..];
         let mut start = 0;
-        for (vi, pair) in offsets[2..].chunks_exact(2).enumerate() {
-            let end = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+        for (vi, &pair) in offsets[2..].as_chunks::<2>().0.iter().enumerate() {
+            let end = usize::from(u16::from_le_bytes(pair));
             let Some(slot) = values.get(start..end) else {
                 return false;
             };
