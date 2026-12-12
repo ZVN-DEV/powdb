@@ -3,6 +3,7 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CLI_BIN: &str = env!("CARGO_BIN_EXE_powdb-cli");
@@ -39,9 +40,12 @@ impl Drop for ServerGuard {
 /// Let the OS assign a port and read it back from the server. Probing a free
 /// port and re-binding it would race other concurrently running tests.
 pub fn spawn_server(mut cmd: Command, publish_timeout: Duration) -> (ServerGuard, u16) {
+    // Parallel tests in one process can observe the same clock tick.
+    static NEXT_PORT_FILE: AtomicUsize = AtomicUsize::new(0);
     let port_file = std::env::temp_dir().join(format!(
-        "powdb_cli_ports_{}_{}",
+        "powdb_cli_ports_{}_{}_{}",
         std::process::id(),
+        NEXT_PORT_FILE.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
