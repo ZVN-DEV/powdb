@@ -7,6 +7,7 @@
   <meta name="description" content="PowQL language reference: data types, CRUD operations, filtering, aggregation, joins, indexes, and more.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script defer src="little-friend.js"></script>
+  <script defer src="navigation.js"></script>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css">
 </head>
@@ -16,8 +17,8 @@
 <nav class="nav">
   <div class="nav-inner">
     <a href="index.html" class="nav-brand">Pow<span>DB</span></a>
-    <button class="nav-toggle" onclick="document.querySelector('.nav-links').classList.toggle('open')" aria-label="Toggle menu">&#9776;</button>
-    <div class="nav-links">
+    <button class="nav-toggle" aria-controls="navigation" aria-expanded="false" hidden>Menu</button>
+    <div class="nav-links" id="navigation">
       <a href="getting-started.html">Getting Started</a>
       <a href="powql.html" class="active">PowQL Reference</a>
       <a href="index.html#benchmarks">Benchmarks</a>

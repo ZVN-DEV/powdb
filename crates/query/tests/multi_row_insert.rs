@@ -235,3 +235,148 @@ fn multi_row_survives_crash_recovery() {
     );
     assert_eq!(count(&mut e, "count(Item filter .qty > 2)"), 2);
 }
+
+#[test]
+fn indexed_batch_keeps_exact_rows_through_failure_rollback_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = Engine::new(dir.path()).unwrap();
+    exec(
+        &mut e,
+        "type Stock { required unique id: int, depot: int, note: str }",
+    );
+    exec(&mut e, "alter Stock add index .depot");
+    let batch = |start: i64| {
+        let blocks: Vec<_> = (start..start + 400)
+            .map(|i| {
+                format!(
+                    r#"{{ id := {i}, depot := {}, note := "{i}-{}" }}"#,
+                    i % 5,
+                    "x".repeat(400)
+                )
+            })
+            .collect();
+        format!("insert Stock {}", blocks.join(", "))
+    };
+    let check = |e: &mut Engine| {
+        let QueryResult::Rows { rows, .. } = exec(e, "Stock order .id") else {
+            panic!("expected Stock rows");
+        };
+        assert_eq!(rows.len(), 400);
+        for (i, row) in (0..400).zip(rows) {
+            assert_eq!(
+                row,
+                vec![
+                    Value::Int(i),
+                    Value::Int(i % 5),
+                    Value::Str(format!("{i}-{}", "x".repeat(400))),
+                ]
+            );
+        }
+        assert_eq!(count(e, "count(Stock filter .depot = 3)"), 80);
+        assert_eq!(count(e, "count(Stock filter .id = 523)"), 0);
+    };
+    let before = e.wal_fsync_count();
+    assert_eq!(affected(exec(&mut e, &batch(0))), 400);
+    assert_eq!(e.wal_fsync_count() - before, 1);
+
+    let failed = format!("{}, {{ id := 0, depot := 3 }}", batch(400));
+    let error = e.execute_powql(&failed).unwrap_err();
+    assert!(error.to_string().contains("unique constraint"), "{error}");
+    check(&mut e);
+    exec(&mut e, "begin");
+    assert_eq!(affected(exec(&mut e, &batch(400))), 400);
+    exec(&mut e, "rollback");
+    check(&mut e);
+
+    // A successful append after the failed and rolled-back prefixes must
+    // remain visible via both indexes after recovery without a checkpoint.
+    assert_eq!(affected(exec(&mut e, &batch(400))), 400);
+    std::mem::forget(e);
+    let mut e = Engine::new(dir.path()).unwrap();
+    assert_eq!(count(&mut e, "count(Stock)"), 800);
+    assert_eq!(count(&mut e, "count(Stock filter .depot = 3)"), 160);
+    assert_eq!(count(&mut e, "count(Stock filter .id = 523)"), 1);
+}
+
+// Compare identical test sources across revisions with:
+// cargo test --release -p powdb-query --test multi_row_insert durable_batch_timing -- --ignored --nocapture
+// Setup, statement generation and full read-back are outside the timer.
+#[test]
+#[ignore = "manual paired release measurement, not a timing gate"]
+fn durable_batch_timing() {
+    use std::time::Instant;
+    const N: i64 = 10_000;
+    let blocks: Vec<_> = (0..N)
+        .map(|i| {
+            format!(
+                r#"{{ id := {i}, sku := "item-{i}", depot := {}, qty := {}, price := {i}.25, active := {}, note := "stock record {i}" }}"#,
+                i % 97, i - 5000, i % 2 == 0
+            )
+        })
+        .collect();
+    for (indexed, parsed, size, statements) in [
+        (false, false, 10_000, 1),
+        (true, false, 10_000, 1),
+        (true, true, 10_000, 1),
+        (true, false, 32, 32),
+        (true, false, 1, 32),
+    ] {
+        let queries: Vec<_> = blocks
+            .chunks(size)
+            .take(statements)
+            .map(|chunk| format!("insert Item {}", chunk.join(", ")))
+            .collect();
+        let expected = (size * statements) as i64;
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new(dir.path()).unwrap();
+        exec(&mut e, "type Item { required id: int, sku: str, depot: int, qty: int, price: float, active: bool, note: str }");
+        if indexed {
+            exec(&mut e, "alter Item add unique .id");
+            exec(&mut e, "alter Item add index .depot");
+        }
+        let before = e.wal_fsync_count();
+        let start = Instant::now();
+        let (written, elapsed) = if parsed {
+            let stmt = powdb_query::parser::parse(&queries[0]).unwrap();
+            println!("parse_us={}", start.elapsed().as_micros());
+            let start = Instant::now();
+            let result = affected(e.execute_statement(stmt).unwrap());
+            (result, start.elapsed())
+        } else {
+            let total: u64 = queries.iter().map(|q| affected(exec(&mut e, q))).sum();
+            (total, start.elapsed())
+        };
+        let syncs = e.wal_fsync_count() - before;
+        assert_eq!(syncs, statements as u64);
+        assert_eq!(written, expected as u64);
+        let pages = e.catalog().get_table("Item").unwrap().heap.num_pages();
+        assert_eq!(
+            std::fs::metadata(dir.path().join("Item.heap"))
+                .unwrap()
+                .len(),
+            pages as u64 * powdb_storage::page::PAGE_SIZE as u64
+        );
+        let QueryResult::Rows { rows, .. } = exec(&mut e, "Item") else {
+            panic!("expected Item rows");
+        };
+        assert_eq!(rows.len(), expected as usize);
+        for (i, row) in (0..expected).zip(rows) {
+            assert_eq!(
+                row,
+                vec![
+                    Value::Int(i),
+                    Value::Str(format!("item-{i}")),
+                    Value::Int(i % 97),
+                    Value::Int(i - 5000),
+                    Value::Float(i as f64 + 0.25),
+                    Value::Bool(i % 2 == 0),
+                    Value::Str(format!("stock record {i}")),
+                ]
+            );
+        }
+        println!(
+            "indexed={indexed} parsed={parsed} us={} rows={expected} fsyncs={syncs} pages={pages}",
+            elapsed.as_micros()
+        );
+    }
+}

@@ -3,39 +3,40 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PowDB: Pure-Rust embedded database for shaped typed results</title>
-  <meta name="description" content="PowDB is a pure-Rust embedded database for shaped typed results: native nested children, named links, JSON-path indexes, and Rust/Node embedding. See workload-specific benchmarks and limitations.">
+  <title>PowDB — Embedded Rust database | Step through PowQL</title>
+  <meta name="description" content="Follow a PowQL query from five requests to two results. Run it locally with PowDB, an embedded Rust database for shaped, typed data.">
   <link rel="canonical" href="https://zvn-dev.github.io/powdb/">
 
   <!-- Open Graph -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="PowDB">
-  <meta property="og:title" content="PowDB: Pure-Rust embedded database for shaped typed results">
+  <meta property="og:title" content="PowDB — Embedded Rust database | Step through PowQL">
   <meta property="og:description" content="PowQL returns correlated children as native nested values, traverses declared entity links, and indexes JSON paths. Rust/Node embedding with workload-specific benchmarks and explicit limitations.">
   <meta property="og:url" content="https://zvn-dev.github.io/powdb/">
   <meta property="og:image" content="https://zvn-dev.github.io/powdb/favicon.svg">
 
   <!-- Twitter -->
   <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="PowDB: Pure-Rust embedded database for shaped typed results">
+  <meta name="twitter:title" content="PowDB — Embedded Rust database | Step through PowQL">
   <meta name="twitter:description" content="PowQL returns correlated children as native nested values, traverses declared entity links by name, and indexes JSON paths. Rust/Node embedding with honest workload-specific benchmarks.">
   <meta name="twitter:image" content="https://zvn-dev.github.io/powdb/favicon.svg">
 
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <script defer src="little-friend.js"></script>
+  <script defer src="navigation.js"></script>
   <link rel="stylesheet" href="style.css">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css"
-        integrity="sha384-wFjoQjtV1y5jVHbt0p35Ui8aV8GVpEZkyF99OXWqP/eNJDU93D3Ugxkoyh6Y2I4A"
-        crossorigin="anonymous" referrerpolicy="no-referrer">
+  <link rel="stylesheet" href="home.css">
+  <script defer src="walkthrough.js"></script>
 </head>
-<body>
+<body class="home">
+<a class="skip" href="#walkthrough">Skip to query</a>
 
 <!-- Navigation -->
 <nav class="nav">
   <div class="nav-inner">
     <a href="index.html" class="nav-brand">Pow<span>DB</span></a>
-    <button class="nav-toggle" onclick="document.querySelector('.nav-links').classList.toggle('open')" aria-label="Toggle menu">&#9776;</button>
-    <div class="nav-links">
+    <button class="nav-toggle" aria-controls="navigation" aria-expanded="false" hidden>Menu</button>
+    <div class="nav-links" id="navigation">
       <a href="getting-started.html">Getting Started</a>
       <a href="powql.html">PowQL Reference</a>
       <a href="#shaped-results">Shaped Results</a>
@@ -51,506 +52,170 @@
   </div>
 </nav>
 
-<!-- Hero -->
-<section class="hero">
-  <div class="container">
-    <h1>The embedded database for<br><span class="highlight">shaped typed results</span></h1>
-    <p class="subtitle">
-      Query relational data in the shape your application needs. PowQL returns parents with
-      native typed children, traverses named relationships, and indexes JSON paths. Embed the
-      pure-Rust engine in Rust or Node, or connect over TCP/TLS.
-    </p>
-    <div class="hero-actions">
-      <a href="getting-started.html" class="btn btn-primary" data-lf="cta.get_started">Get Started</a>
-      <a href="https://github.com/ZVN-DEV/powdb" class="btn btn-secondary" target="_blank" rel="noopener" data-lf="cta.github">View on GitHub</a>
-    </div>
-    <div class="install-block" data-install="cargo">
-      <span class="prompt">$</span> cargo install powdb-cli
-    </div>
-    <p class="hero-version">Latest release: <a href="https://github.com/ZVN-DEV/powdb/releases/latest" target="_blank" rel="noopener">v0.30.0</a></p>
-  </div>
-</section>
+<svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24">
+    <rect x="8" y="7" width="12" height="14" rx="2"/>
+    <path d="M15 4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2"/>
+  </symbol>
+</svg>
 
-<!-- What PowQL does differently from SQL -->
-<section class="compare-section" id="shaped-results">
-  <div class="container">
-    <h2>What PowQL does differently from SQL</h2>
-    <p class="section-subtitle">
-      PowDB is most interesting when the result shape matters: native nested values, named links,
-      JSON-path indexes, and aggregate semantics that avoid join fan-out mistakes. The benchmarks
-      below stay workload-specific and do not replace that product fit.
-    </p>
-
-    <!-- Symmetric aggregates -->
-    <div class="compare-example">
-      <p class="compare-label">Symmetric aggregates: a join cannot inflate an average</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">SELECT a.tier, AVG(a.balance)
-FROM Account a JOIN Ord o ON a.id = o.account_id
-GROUP BY a.tier;
--- 15.0. The join repeats each account once per
--- order, so the account with 4 orders is counted
--- four times. The true average is 20.0.</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>Account as a join Ord as o on a.id = o.account_id
-  group a.tier { a.tier, avg_bal: avg(a.balance) }
-# 20.0. Each account contributes once.
-
-# Opt back in to the joined-row number explicitly:
-avg(raw a.balance)   # 15.0</code></pre>
-        </div>
+<main>
+  <section class="intro">
+    <h1>Read a query<br><span>in the order it runs.</span></h1>
+    <div>
+      <p>PowDB is an embedded Rust database. Step through a PowQL query to find the two slowest successful requests.</p>
+      <div class="actions">
+        <a class="primary" href="#quickstart">Run it locally <svg class="icon down" aria-hidden="true"><use href="#arrow"/></svg></a>
+        <a href="getting-started.html" data-lf="cta.get_started">Read the guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
       </div>
-      <p class="section-subtitle" style="margin-top: 16px;">
-        Balances 10, 10 and 40 with 4, 1 and 1 orders. Both numbers are legitimate answers to different
-        questions, and SQL gives you the inflated one unless you know to write a <code>DISTINCT</code>
-        subquery. PowQL makes the safe one the default and the other one explicit. PowDB's own SQL
-        frontend keeps SQL's semantics on purpose, so SQL results stay SQL-compatible.
-      </p>
+    </div>
+  </section>
+
+  <section class="workbench" id="walkthrough" aria-label="PowQL example walkthrough" tabindex="-1" hidden>
+    <div>
+      <header>
+        <h2>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 7 7-7 7m10 0h8"/></svg>
+          PowQL
+        </h2>
+        <button class="copy" data-copy="query"><svg class="icon" aria-hidden="true"><use href="#copy"/></svg> <span aria-live="polite">Copy query</span></button>
+      </header>
+      <ol class="pipeline" aria-label="Select a query step">
+        <li><button>Request</button></li>
+        <li><button><b>filter</b> .status = <em>200</em></button></li>
+        <li><button><b>order</b> .ms <b>desc</b></button></li>
+        <li><button><b>limit</b> <em>2</em></button></li>
+        <li><button>{ .path, .ms }</button></li>
+      </ol>
     </div>
 
-    <!-- Nested projections -->
-    <div class="compare-example">
-      <p class="compare-label">Nested projections: one row per parent, children nested inside it</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">SELECT u.name, o.total, o.product_id
-FROM User u
-LEFT JOIN "Order" o ON o.user_id = u.id;
--- Alice repeats once per order.
--- Cara (no orders) comes back as a row of NULLs.
--- The client regroups by hand.
---
--- A correlated subquery with json_group_array
--- gets the same shape as PowQL, as text.</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>User as u {
+    <div>
+      <header>
+        <h2 id="example">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20M9 9v12m6-12v12"/>
+          </svg>
+          Example rows
+        </h2>
+        <span id="row-count"></span>
+      </header>
+      <div class="result">
+        <table aria-labelledby="example">
+          <thead><tr><th>path</th><th id="status">status</th><th>ms</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="controls">
+      <p role="status" aria-atomic="true">
+        <span id="progress"></span> <strong id="operation"></strong> <span id="explanation"></span>
+      </p>
+      <div class="actions">
+        <button id="previous" aria-label="Previous step"><svg class="icon back" aria-hidden="true"><use href="#arrow"/></svg></button>
+        <button id="next" class="primary"><span>Next step</span> <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <noscript>See the <a href="getting-started.html#walkthrough">five steps and their results</a> in the guide.</noscript>
+
+  <section class="band" id="quickstart">
+    <div>
+      <h2>Run it locally</h2>
+      <p>On macOS or Linux, install the CLI with Rust 1.93+, a C toolchain and CMake. No server needed.</p>
+      <p>Run this in a fresh directory. The example creates a database in <code>./powdb-demo</code>.</p>
+      <a href="getting-started.html#install">Installation guide <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+    <div class="listing">
+      <header>Shell
+        <button class="copy" data-copy="shell" hidden><svg class="icon" aria-hidden="true"><use href="#copy"/></svg> <span aria-live="polite">Copy</span></button>
+      </header>
+      <pre data-install="cargo"><code id="shell">cargo install powdb-cli <span class="token">--locked</span>
+powdb-cli --data-dir <span class="token">./powdb-demo</span> <span class="token">--exec</span> '
+type Request { path: str, status: int, ms: int };
+insert Request
+  { path := <b>"/search"</b>,  status := <em>200</em>, ms := <em>86</em> },
+  { path := <b>"/health"</b>,  status := <em>200</em>, ms := <em>12</em> },
+  { path := <b>"/upload"</b>,  status := <em>503</em>, ms := <em>240</em> },
+  { path := <b>"/reports"</b>, status := <em>200</em>, ms := <em>175</em> },
+  { path := <b>"/login"</b>,   status := <em>200</em>, ms := <em>48</em> };
+<span id="query">Request filter .status = <em>200</em> order .ms desc limit <em>2</em> { .path, .ms }</span>'</code></pre>
+      <pre class="expected"><code><span>Expected result</span>
+ path     | ms
+----------+-----
+ /reports | <em>175</em>
+ /search  | <em>86</em></code></pre>
+    </div>
+  </section>
+
+  <section class="band" id="shaped-results">
+    <div>
+      <h2>Shaped results</h2>
+      <p>Return one row per user, with their orders nested inside it. A user with no orders gets an empty array.</p>
+      <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#nested-projections-shaped-results">Explore PowQL <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+    <div class="listing">
+      <pre><code>User <b>as</b> u {
   u.name,
-  orders: Order as o filter o.user_id = u.id
-    { o.total, o.product_id }
-}
-# Alice, [{"product_id":101,"total":9.5},
-#         {"product_id":102,"total":20.25}]
-# Bob,   [{"product_id":null,"total":5.5}]
-# Cara,  []</code></pre>
-        </div>
-      </div>
-      <p class="section-subtitle" style="margin-top: 16px;">
-        Every parent appears exactly once, so there is no fan-out to undo. A parent with no children gets
-        an empty array, never NULL and never a dropped row. Children take their own <code>order</code>,
-        <code>limit</code>, and <code>offset</code>, and nesting goes more than one level deep.
-      </p>
+  orders: Order <b>as</b> o <b>filter</b> o.user_id = u.id { o.total }
+}</code></pre>
+      <pre class="expected"><code><span>Example rows</span>
+ u.name | orders
+--------+--------------------
+ Ada    | [{"total":<em>129</em>}]
+ Linus  | []</code></pre>
     </div>
+  </section>
 
-    <!-- Entity links -->
-    <div class="compare-example">
-      <p class="compare-label">Entity links: declare the relationship once, then traverse it by name</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">-- Rewrite the join condition every time
-SELECT o.total, u.name
-FROM "Order" o
-JOIN User u ON o.user_id = u.id;</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>link Order.user -> User on user_id = id
-link User.orders -> Order on id = user_id
-
-Order as o { o.total, o.user.name }
-User  as u { u.name, orders: u.orders { total } }</code></pre>
-        </div>
-      </div>
-      <p class="section-subtitle" style="margin-top: 16px;">
-        A scalar hop through a non-unique key is refused as a hard error rather than silently multiplying
-        your rows. That is the failure mode a join gives you quietly and a link gives you loudly.
-      </p>
+  <section class="band" id="integrations">
+    <h2>Integrations</h2>
+    <div class="integrations">
+      <span>Embed in</span>
+      <a href="https://docs.rs/powdb/">Rust <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      <a href="https://github.com/ZVN-DEV/powdb/tree/main/bindings/node" id="embedded">Node <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      <span>or connect over TCP with</span>
+      <a href="https://github.com/ZVN-DEV/powdb/tree/main/clients/ts">TypeScript <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
     </div>
+  </section>
 
-    <!-- JSON -->
-    <div class="compare-example">
-      <p class="compare-label">Native JSON: a real binary type, and paths you can index</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>-- Filter, group, aggregate and order on a path
-Post group .data->category {
-  .data->category,
-  total: sum(.data->amount)
-}
-
-# Index a scalar JSON path like any other column
-alter Post add index (.data->published_at)</code></pre>
-        </div>
-      </div>
-      <p class="section-subtitle" style="margin-top: 16px;">
-        JSON is stored as PJ1, a binary document type, not as text that gets re-parsed on every read.
-        Paths can be filtered, grouped, aggregated, ordered, and indexed.
-      </p>
-    </div>
-
-    <p class="section-subtitle" style="margin-top: 32px;">
-      <strong>Native shape, without claiming false uniqueness.</strong> SQLite can reproduce the same
-      nested output, empty array for a childless parent included, with a correlated subquery and
-      <code>json_group_array(json_object(...))</code>. PowDB's advantage is that PowQL expresses the
-      shape directly, links can be declared once and traversed by name, and native typed clients receive
-      the nested value as PJ1 binary rather than JSON text to parse back into objects. The aggregate
-      example above is the place this section changes the answer, not just the ergonomics.
-    </p>
-    <p class="section-subtitle" style="margin-top: 12px;">
-      Full detail: <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#grouped-aggregates-over-joins-symmetric-and-raw-semantics" target="_blank" rel="noopener">Symmetric aggregates</a>,
-      <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#nested-projections-shaped-results" target="_blank" rel="noopener">nested projections</a>,
-      <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md#entity-links-relationship-traversal" target="_blank" rel="noopener">entity links</a>,
-      and <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/POWQL.md" target="_blank" rel="noopener">the PowQL reference</a>.
-    </p>
-  </div>
-</section>
-
-<!-- Where PowDB fits -->
-<section class="compare-section" id="fit">
-  <div class="container">
+  <section class="band fit" id="fit">
     <h2>Where PowDB fits</h2>
-    <p class="section-subtitle">PowDB is a single-writer embedded engine with truly parallel reads. Every writer takes the whole write-admission gate, and there is no MVCC. That shape decides where it shines.</p>
-    <div class="compare-grid">
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header powql">Reach for PowDB when</div>
-        <ul style="padding-left: 20px; line-height: 1.8; margin: 12px 0 0;">
-          <li>Single-writer embedded app state in Rust or Node (in-process, typed results, injection-inert params)</li>
-          <li>Local agent or tool memory: local-first, single-process, refreshed by swapping in a new snapshot in seconds</li>
-          <li>Read-only edge snapshot serving from N processes, with no write gate at all</li>
-          <li>Per-tenant, process-isolated databases (one writer per tenant)</li>
-          <li>Fast, disposable CI and test databases</li>
-          <li>Bulk ingest feeding read-heavy internal tools and dashboards</li>
-        </ul>
-      </div>
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header sql">Use something else when</div>
-        <ul style="padding-left: 20px; line-height: 1.8; margin: 12px 0 0;">
-          <li>Many concurrent clients share one read-write database -- that is Postgres's home turf; PowDB serializes writers through one gate, so shared read-write concurrency amplifies read latency</li>
-          <li>You need live replication or sync across nodes -- reach for Turso</li>
-          <li>Your workload is analytical column-crunching over one big dataset -- reach for DuckDB</li>
-        </ul>
-      </div>
+    <div>
+      <h3>Good fit</h3>
+      <p>One process owns the writes and many readers share the data. Think local app state, a read-only snapshot, or a dashboard that scans recent events and returns nested results.</p>
     </div>
-  </div>
-</section>
-
-<!-- Benchmarks -->
-<section class="bench-section" id="benchmarks">
-  <div class="container">
-    <h2>Benchmarks</h2>
-    <p class="section-subtitle">Measure the query shape you will run. Native read gates compare fixed PowDB revisions on the same machine, check exact answers, and retain raw samples. Cross-engine comparisons use a separate paired harness.</p>
-
-    <div class="compare-grid" style="margin-top: 24px;">
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header powql">Native read validation</div>
-        <h3>Bounded integer membership</h3>
-        <p>Eligible unindexed PowQL <code>IN</code> and <code>NOT IN</code> filters compile their key set once. The gate checks 100K and one-million-row fixtures on mutable and read-only engines with Full durability and the default memory allowance.</p>
-        <p><a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/unindexed-membership.md" target="_blank" rel="noopener">Query scope and reproduction</a></p>
-      </div>
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header powql">Read recovery</div>
-        <h3>Selective indexes and streaming aggregates</h3>
-        <p>Separate gates check eligible indexed membership and constant-group multiaggregate queries, including exact result IDs and reports that must fit the existing memory allowance.</p>
-        <p><a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/query-recovery.md" target="_blank" rel="noopener">Workloads, results and limits</a></p>
-      </div>
+    <div>
+      <h3>Look elsewhere</h3>
+      <p>PowDB serializes writes. Choose another engine for concurrent writers, live replication, online backups, or PostgreSQL drivers. PowDB supports a <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/SQL.md">subset of SQL</a> over its own protocol.</p>
     </div>
-    <p class="section-subtitle" style="margin-top: 24px;">These are engine-local read measurements. They do not establish competitor rankings or durable-write throughput. Unindexed membership still visits every input row, and the SQL frontend does not support SQL <code>IN</code> lists.</p>
+  </section>
 
-    <figure style="margin: 24px 0;">
+  <section class="band benchmarks" id="benchmarks">
+    <div>
+      <h2>Benchmarks</h2>
+      <p>On November 6, 2026, the same machine ran five alternating pairs of PowDB builds. Across four unindexed <code>IN</code> and <code>NOT IN</code> counts over one million rows, median time fell from 297–303 ms to 91–93 ms.</p>
+      <p>These are read timings for one optimization, not a competitor ranking or a write benchmark. Earlier point lookup and update ratios were <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-09-19-benchmark-corrections.md">withdrawn</a>.</p>
+      <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/unindexed-membership.md#reproduce">Reproduce this measurement <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+      <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/paired-value-harness.md">Compare engines <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+    <figure>
       <a href="assets/unindexed-membership.svg" aria-label="Open the full-size membership benchmark chart">
-        <img src="assets/unindexed-membership.svg" width="900" height="450" style="display: block; width: 100%; height: auto;" loading="lazy" alt="One-million-row membership medians: the frozen control takes 297 to 303 ms; the patch candidate takes 91 to 93 ms across mutable and read-only IN and NOT IN queries.">
+        <img src="assets/unindexed-membership.svg" width="900" height="450" loading="lazy"
+             alt="Mutable and read-only engines both returned exact counts for IN and NOT IN. All four candidate medians were below 93 ms.">
       </a>
-      <figcaption class="section-subtitle" style="margin-top: 12px;">November 6 release-candidate measurement: 3.23&ndash;3.31x speedup across these four one-million-row cases, with exact counts in every round. Same runner, five alternating pairs, Full mode. <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/unindexed-membership.md#release-validation" target="_blank" rel="noopener">Raw samples, provenance and release checks</a>.</figcaption>
+      <figcaption>Full durability, 20 keys, no index. Both builds scan every row. <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/unindexed-membership.md#release-validation">Raw samples and build details</a></figcaption>
     </figure>
+  </section>
+</main>
 
-    <div class="compare-grid" style="margin-top: 24px;">
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header powql">Publishable profile</div>
-        <h3>Full / file-backed SQLite WAL+FULL</h3>
-        <p>PowDB durable writes are compared against file-backed SQLite with WAL and <code>synchronous=FULL</code>. Use this profile for any new write or point-read value claim.</p>
-      </div>
-      <div class="compare-card" style="padding: 24px;">
-        <div class="compare-card-header sql">Diagnostic profile</div>
-        <h3>Off / SQLite <code>:memory:</code></h3>
-        <p>PowDB WAL-off against SQLite <code>:memory:</code> is useful for engineering diagnostics. It is explicitly not a durability comparison and should not become a headline ratio.</p>
-      </div>
-    </div>
-
-    <p class="section-subtitle" style="margin-top: 24px;">The paired harness alternates baseline/candidate order, checks correctness outside timing, records raw samples and provenance, and reports medians plus spread without inventing percentiles from five means.</p>
-    <div class="install-block" style="margin-bottom: 24px;">
-      <span class="prompt">$</span> scripts/paired-bench.sh --baseline-bin ./baseline/powdb-compare-paired --candidate-bin ./candidate/powdb-compare-paired --mode full --runs 5 --output paired-full.json
-    </div>
-    <p class="section-subtitle">Reproduction guide: <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/paired-value-harness.md" target="_blank" rel="noopener">paired value harness</a>. Historical context: <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-07-24-wide-bench-snapshot.md" target="_blank" rel="noopener">July 2026 snapshot</a> and <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-09-19-benchmark-corrections.md" target="_blank" rel="noopener">September correction record</a>. No replacement point-lookup or update ratios are claimed here until fresh paired evidence is integrated.</p>
-    <p class="section-subtitle">A new <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/2026-11-06-competitive-100k.md" target="_blank" rel="noopener">cross-engine read baseline</a> records query correctness, latency, delivery and sampled memory across SQLite, DuckDB, PostgreSQL and MySQL. The complete 100K collections pass native query checks; timing noise withholds aggregate latency rankings. Sampled resident-memory results retain their configuration and accounting limits.</p>
-  </div>
-</section>
-
-<!-- PowQL vs SQL -->
-<section class="compare-section">
-  <div class="container">
-    <h2>PowQL vs SQL</h2>
-    <p class="section-subtitle">PowQL reads left to right like a pipeline. No <code>SELECT ... FROM ... WHERE</code> juggling.</p>
-
-    <!-- Example 1: Filter + Project -->
-    <div class="compare-example">
-      <p class="compare-label">Filter and project</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">SELECT name, price
-FROM Product
-WHERE price > 10
-ORDER BY name;</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>Product filter .price > 10
-order .name
-{ .name, .price }</code></pre>
-        </div>
-      </div>
-    </div>
-
-    <!-- Example 2: Aggregate -->
-    <div class="compare-example">
-      <p class="compare-label">Aggregate with filter</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">SELECT AVG(age)
-FROM User
-WHERE city = 'NYC';</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>avg(User filter .city = "NYC"
-{ .age })</code></pre>
-        </div>
-      </div>
-    </div>
-
-    <!-- Example 3: Group By + Having -->
-    <div class="compare-example">
-      <p class="compare-label">Group by with having</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">SELECT status, COUNT(*)
-FROM User
-GROUP BY status
-HAVING COUNT(*) > 5;</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>User group .status
-having count(*) > 5
-{ .status, count(*) }</code></pre>
-        </div>
-      </div>
-    </div>
-
-    <!-- Example 4: Insert -->
-    <div class="compare-example">
-      <p class="compare-label">Insert a row</p>
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header sql">SQL</div>
-          <pre><code class="language-sql">INSERT INTO User (name, email, age)
-VALUES ('Alice', 'alice@example.com', 30);</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">PowQL</div>
-          <pre><code>insert User {
-  name := "Alice",
-  email := "alice@example.com",
-  age := 30
-}</code></pre>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- Embed or connect -->
-<section class="compare-section" id="integrations">
-  <div class="container">
-    <h2>Embed or connect</h2>
-    <p class="section-subtitle">Use the same engine three ways: embedded Rust, embedded Node, or a remote TypeScript client. PowQL parameters are token-level bindings, so an injection-shaped string stays data and cannot change the query shape.</p>
-
-    <div class="install-block" style="margin-bottom: 24px;" data-install="npm">
-      <span class="prompt">$</span> npm install @zvndev/powdb-embedded @zvndev/powdb-client
-    </div>
-
-    <div class="compare-example">
-      <div class="compare-grid">
-        <div class="compare-card">
-          <div class="compare-card-header powql">Rust embedded</div>
-          <pre><code class="language-rust">use powdb::{Database, QueryResult, Value};
-
-let mut db = Database::open("./data")?;
-db.query("type User { required name: str, age: int }")?;
-db.query(r#"insert User { name := "Ada", age := 36 }"#)?;
-
-match db.query("count(User)")? {
-    QueryResult::Scalar(Value::Int(n)) => assert_eq!(n, 1),
-    other => panic!("unexpected: {other:?}"),
-}</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">Node embedded</div>
-          <pre><code class="language-typescript">import { Database } from "@zvndev/powdb-embedded";
-
-const db = Database.open("./data"); // Full durability by default.
-
-db.query('type User { required name: str, required email: str, age: int }');
-db.query('insert User { name := "Alice", email := "alice@example.com", age := 30 }');
-
-const rows = db.queryWithParams(
-  "User filter .age >= $1 { .name, .age }",
-  [21],
-);
-db.close();</code></pre>
-        </div>
-        <div class="compare-card">
-          <div class="compare-card-header powql">Remote TypeScript</div>
-          <pre><code class="language-typescript">import { Client } from "@zvndev/powdb-client";
-
-const client = await Client.connect({
-  host: "localhost",
-  port: 5433,
-});
-
-await client.query(
-  "insert User { name := $1, email := $2, age := $3 }",
-  [name, email, age],
-);
-
-const r = await client.queryNative(
-  "User filter .email = $1 { .name, .age }",
-  [email],
-);
-await client.close();</code></pre>
-        </div>
-      </div>
-    </div>
-    <p class="section-subtitle" style="margin-top: 20px;">Durability is a knob, not a fork: <code>"full"</code> fsyncs every commit (safest, the default), <code>"normal"</code> moves the fsync off the write lock for a bounded crash-loss window, and batching writes in a <code>begin</code>/<code>commit</code> transaction drops the cost from one fsync per row to one fsync at commit. That is how single-row insert throughput stops being fsync-bound.</p>
-  </div>
-</section>
-
-<!-- Features -->
-<section class="features-section">
-  <div class="container">
-    <h2>Built for shaped local data</h2>
-    <p class="section-subtitle">Every layer of PowDB is written in Rust, from the storage engine to the query executor. The differentiator is not only speed; it is the result shape and typed values the engine can hand your app directly.</p>
-
-    <div class="features-grid">
-      <div class="feature-card">
-        <h3>Compiled Predicates</h3>
-        <p>Filter expressions compile into byte-level operations that skip full row decoding. Historical aggregate and scan measurements show where this path helps; point-lookup and update ratios are withdrawn until corrected paired measurements are published with the <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/benchmarks/paired-value-harness.md" target="_blank" rel="noopener">paired value harness</a>.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Nested Projections</h3>
-        <p>PowQL, not PowDB's SQL subset. One row per parent with correlated children assembled into a native JSON array, with per-parent <code>order</code> and <code>limit</code> and multi-level nesting. No join fan-out to undo.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Entity Links</h3>
-        <p>PowQL, not PowDB's SQL subset. Declare a relationship once with <code>link Order.user -&gt; User on user_id = id</code>, then traverse it by name. A scalar hop through a non-unique key is a hard error, never a silent fan-out.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Native JSON (PJ1)</h3>
-        <p>JSON is a first-class binary document type, not text. Filter, group, aggregate, and order on <code>-&gt;</code> paths, and build B+tree indexes over scalar JSON paths.</p>
-      </div>
-      <div class="feature-card">
-        <h3>EXPLAIN</h3>
-        <p>Inspect the plan PowDB chose, including link paths and index selection, so a slow query is diagnosable instead of mysterious.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Prometheus Metrics</h3>
-        <p>Opt-in <code>/metrics</code> endpoint (<code>POWDB_METRICS_ADDR</code>) exposing connection, query, and auth-failure counts. Unauthenticated by design, so keep it on a private network.</p>
-      </div>
-      <div class="feature-card">
-        <h3>B+ Tree Indexes</h3>
-        <p>Disk-persisted B+ tree indexes in a custom BIDX binary format, including scalar JSON-path indexes. Indexes survive restarts and are chosen automatically using collected statistics.</p>
-      </div>
-      <div class="feature-card">
-        <h3>WAL + Crash Recovery</h3>
-        <p>Write-ahead log with statement-boundary group commit. Full crash recovery via WAL replay, page-zero recovery, and automatic index rebuild.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Offline Verification</h3>
-        <p>Source/unreleased operations add JSON reports for quiescent directory verification and backup restore drills: <code>powdb-cli verify --data-dir DIR --format json</code> and <code>powdb-cli verify-backup BACKUP --restore-drill-dir FRESH_DEST --compare-source SOURCE --format json</code>. Verification fails closed and does not repair data.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Plan Cache</h3>
-        <p>FNV-1a hashed plan cache with literal substitution. Parse and plan once, execute thousands of times. Prepared queries skip the entire front-end pipeline.</p>
-      </div>
-      <div class="feature-card">
-        <h3>SQL Frontend</h3>
-        <p>A SQL parser lowers a supported subset — <code>SELECT</code>/<code>JOIN</code>/<code>GROUP BY</code>, <code>INSERT ... RETURNING</code>, <code>AUTOINCREMENT</code>, DDL, transactions — to the same PowQL AST and plan cache. One engine, two languages, no second execution path.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Embedded in Node</h3>
-        <p>Native in-process addon (<code>@zvndev/powdb-embedded</code>): <code>Database.open</code>, then PowQL or SQL with no server. Full durability is the default. Selecting <code>setSyncMode("normal")</code> explicitly allows an OS crash or power loss to lose recently acknowledged writes.</p>
-      </div>
-      <div class="feature-card">
-        <h3>TypeScript Client</h3>
-        <p>First-class TypeScript client (<code>@zvndev/powdb-client</code>) with a clean async API, token-level <code>$1..$N</code> PowQL parameters, and native typed results over TCP/TLS.</p>
-      </div>
-      <div class="feature-card">
-        <h3>TLS + Authentication</h3>
-        <p>TLS encryption plus two auth modes: a shared password (<code>POWDB_PASSWORD</code>) or named users with roles (admin / readwrite / readonly, argon2id-hashed).</p>
-      </div>
-      <div class="feature-card">
-        <h3>Pure-Rust Engine</h3>
-        <p>The engine libraries are pure Rust: no C FFI, no <code>libsqlite3-sys</code>, no bindgen, and nothing to install beside a built binary. Building <code>powdb-server</code> or <code>powdb-cli</code> from source does need a C toolchain and <code>cmake</code>, because their TLS stack compiles <code>aws-lc-sys</code>. Windows is not supported: the mmap scan path is Unix-only.</p>
-      </div>
-      <div class="feature-card">
-        <h3>Pipeline Query Language</h3>
-        <p>PowQL reads left to right: table, filter, order, limit, project. No inside-out clause structure. Queries read like sentences.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- When PowDB is not the right fit -->
-<section class="compare-section">
-  <div class="container">
-    <h2>When PowDB is not the right fit</h2>
-    <p class="section-subtitle">PowDB is pre-1.0 and deliberately scoped. Be honest with yourself before adopting it:</p>
-    <ul style="max-width: 720px; margin: 0 auto; padding-left: 24px; line-height: 1.8;">
-      <li><strong>Pre-1.0 format stability</strong> -- new on-disk format versions appear across minor versions. An older data directory always opens on a newer release (and upgrades lazily, without a rewrite). The reverse is not guaranteed: a directory written by a newer release opens on an older binary only while no format bump has fired, and once one has, the older binary refuses it. Pin versions, and read <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/STABILITY.md" target="_blank" rel="noopener">the stability policy</a> before upgrading.</li>
-      <li><strong>No wire-protocol compatibility</strong> -- PowDB speaks a SQL subset (<a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/SQL.md" target="_blank" rel="noopener">docs/SQL.md</a>) through its own binary protocol and embedded API, not the Postgres or MySQL wire format. Off-the-shelf ORMs, BI dashboards, JDBC drivers, and DB browsers won't connect over the wire.</li>
-      <li><strong>Effectively single-node</strong> -- no sharding, no consensus, and no live replica tailing. Freshness across processes comes from snapshot refresh (restore a newer snapshot and swap, in seconds), not streaming replication. If you need live replication or sync across nodes, use <a href="https://turso.tech" target="_blank" rel="noopener">Turso</a>.</li>
-      <li><strong>No MVCC, no online backup</strong> -- a single writer takes the whole write-admission gate while parallel readers run; many concurrent clients sharing one read-write database is Postgres's territory. Backups (full, incremental, PITR) are offline-only today.</li>
-      <li><strong>No full SQL compatibility</strong> -- the SQL frontend is a supported subset lowered to the same engine, not a drop-in replacement for SQLite/Postgres SQL.</li>
-    </ul>
-    <p class="section-subtitle" style="margin-top: 24px;">If any of those are dealbreakers, use SQLite -- and we say so plainly in <a href="https://github.com/ZVN-DEV/powdb/blob/main/docs/powdb-vs-sqlite.md" target="_blank" rel="noopener">PowDB vs SQLite: when to use which</a>.</p>
-  </div>
-</section>
-
-<!-- Footer -->
-<footer class="footer">
-  <div class="container">
-    <p>PowDB is MIT licensed. Built by <a href="https://github.com/zvndev" target="_blank" rel="noopener">ZVN</a>.</p>
+<footer>
+  <p><strong>PowDB</strong> MIT licensed.</p>
+  <div>
+    <a href="https://github.com/zvndev">ZVN</a>
+    <a href="https://github.com/ZVN-DEV/powdb" data-lf="cta.github">GitHub</a>
   </div>
 </footer>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"
-        integrity="sha384-06z5D//U/xpvxZHuUz92xBvq3DqBBFi7Up53HRrbV7Jlv7Yvh/MZ7oenfUe9iCEt"
-        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-sql.min.js"
-        integrity="sha384-/MKWdycCDliku23mP5sYXbZNuXrzgmQO/jsVxwPFn99dVOaXRyKsqDjarqpueGAp"
-        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-typescript.min.js"
-        integrity="sha384-PeOqKNW/piETaCg8rqKFy+Pm6KEk7e36/5YZE5XO/OaFdO+/Aw3O8qZ9qDPKVUgx"
-        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 </body>
 </html>

@@ -365,7 +365,7 @@ fn f2c_datetime_index_offset_after_delete() {
 }
 
 #[test]
-fn f2_non_unique_datetime_index_declines_but_unique_one_still_walks() {
+fn f2_both_datetime_indexes_walk_after_updates_and_deletes() {
     let (_d, mut e) = fresh();
     ex(&mut e, "type E { required id: int, required ts: datetime }");
     ex(&mut e, "alter E add index .ts");
@@ -402,11 +402,10 @@ fn f2_non_unique_datetime_index_declines_but_unique_one_still_walks() {
     );
 
     let (res, work) = capture_query_work(|| e.execute_powql("E order .ts desc limit 2 { .id }"));
-    res.unwrap();
-    assert_eq!(
-        work.index_entries, 0,
-        "a non-unique datetime index must not serve ORDER BY: {work:?}"
-    );
+    assert_eq!(first_ints(&rows(res.unwrap())), vec![Some(3), Some(5)]);
+    assert_eq!(work.seq_rows, 0);
+    assert_eq!(work.index_entries, 3);
+    assert_eq!(work.heap_fetches, 2);
     let (res, work) = capture_query_work(|| e.execute_powql("U order .ts desc limit 2 { .id }"));
     assert_eq!(first_ints(&rows(res.unwrap())), vec![Some(3), Some(5)]);
     assert_eq!(work.seq_rows, 0, "unique datetime index walk: {work:?}");

@@ -185,6 +185,16 @@ They must never silently reinterpret a recognized magic with an unknown version.
 Any new durable structure must add its magic/version constants and tests before
 it is used by production code.
 
+### Datetime index compatibility (unreleased)
+
+Earlier writers could put integer and datetime tags in the same non-unique
+timestamp index. The **heap** still contains the correct microseconds. On
+open, PowDB detects the legacy integer prefix and rebuilds that index from
+live rows, removing stale entries as well as correcting sort order. A writable
+open saves the rebuilt index; a read-only open rebuilds in memory without
+changing the snapshot. Allow for one table scan per affected index on upgrade.
+The BIDX version and row encoding are unchanged.
+
 ## Format version support policy
 
 What the current release (v0.30.0) supports:

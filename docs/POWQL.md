@@ -1743,11 +1743,19 @@ with `1752000000` returns `1970`.
 Because a timestamp literal is written as that plain integer, a comparison
 against a `datetime` column compares the underlying microseconds:
 `Event filter .ts > 1752000000` means what it reads as, and agrees with the same
-comparison on an `int` column. One consequence to know about: a `datetime`
-column's index cannot be probed by an integer literal (index keys are stored
-behind a type tag), so a predicate on an indexed `datetime` column runs as a
-compiled sequential scan rather than an index lookup. The answer is the same
-either way; only the access path differs.
+comparison on an `int` column. In the development build, an index on a
+`datetime` column can serve integer equality and range predicates as well as
+ordered pages. For example:
+
+```powql
+alter Event add index .ts
+Event filter .ts >= 1767225600000000 order .ts desc limit 10
+```
+
+This asks for the latest ten events since 2026-01-01 00:00 UTC. Write epoch
+**microseconds**, not milliseconds. Without the index, the engine can still
+compare timestamps directly in encoded rows. Releases through v0.30.0 use
+that scan for integer timestamp predicates even when an index exists.
 
 #### extract
 

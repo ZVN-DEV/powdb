@@ -1379,9 +1379,7 @@ impl HeapFile {
     /// already made, and carries no row, so it is safe to reach disk ahead of
     /// the WAL.
     fn allocate_blank_page(&mut self) -> io::Result<u32> {
-        let mut blank = Page::new(self.disk.num_pages(), PageType::Data);
-        blank.stamp_checksum();
-        self.disk.allocate_page_with(blank.as_bytes())
+        self.disk.allocate_blank_data_page()
     }
 
     /// Write one chunk of an overflow chain to `page_id` directly to disk
@@ -1605,6 +1603,14 @@ impl HeapFile {
     /// Total page count (including the superblock and any overflow pages).
     pub fn num_pages(&self) -> u32 {
         self.disk.num_pages()
+    }
+
+    pub(crate) fn begin_insert_batch(&mut self) {
+        self.disk.begin_insert_batch();
+    }
+
+    pub(crate) fn finish_insert_batch(&mut self) -> io::Result<()> {
+        self.disk.finish_insert_batch()
     }
 
     pub(crate) fn begin_statement_snapshot(&mut self) {

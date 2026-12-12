@@ -3,97 +3,10 @@
 //! not break a statement, and `--exec-file` must load a whole PowQL dump.
 
 use std::io::Write;
-use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_powdb-cli")
-}
-
-/// Locate the `powdb-server` binary. It is not in this crate, so
-/// `CARGO_BIN_EXE_powdb-server` is unavailable; instead derive it from the CLI
-/// binary's directory, which workspace binaries share.
-///
-/// A missing binary is a hard failure, not a skip. These tests are the only
-/// coverage the remote CLI path has, and skipping them printed one line to a
-/// stderr nobody reads while the run went green: a broken remote client would
-/// have shipped with a full-looking test report. `cargo test --workspace`
-/// builds every binary, so the failure only fires when this crate was built on
-/// its own.
-fn server_bin() -> std::path::PathBuf {
-    let cli = std::path::Path::new(bin());
-    let dir = cli
-        .parent()
-        .expect("the test binary has a parent directory");
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let candidate = dir.join(format!("powdb-server{ext}"));
-    assert!(
-        candidate.exists(),
-        "powdb-server is not built, so the remote half of this test would not run at all. \
-         Build it with `cargo build -p powdb-server`, or run `cargo test --workspace`, \
-         which builds every binary. Looked for {}",
-        candidate.display()
-    );
-    candidate
-}
-
-/// Spawn `powdb-server` on an OS-assigned port (`--port 0` + `--port-file`)
-/// and return the child with the port it actually bound. Probing a free port
-/// and re-binding it races every other concurrently spawned server on the
-/// machine; asking the server to report its port does not.
-fn spawn_server_bound(mut cmd: Command) -> (Child, u16) {
-    let port_file = std::env::temp_dir().join(format!(
-        "powdb_cli_ports_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    cmd.args(["--port", "0", "--port-file", port_file.to_str().unwrap()]);
-    let mut child = cmd.spawn().expect("failed to spawn powdb-server");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&port_file) {
-            if let Some(port) = text
-                .lines()
-                .find_map(|l| l.strip_prefix("port=")?.parse::<u16>().ok())
-            {
-                let _ = std::fs::remove_file(&port_file);
-                return (child, port);
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&port_file);
-            panic!("powdb-server exited before publishing its bound port: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "powdb-server did not publish its bound port within 30s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("server did not start listening on port {port}");
-}
-
-struct ServerGuard(Child);
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+mod common;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -109,7 +22,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(bin())
+    Command::new(common::CLI_BIN)
         .args(args)
         .output()
         .expect("failed to run powdb-cli")
@@ -230,7 +143,7 @@ fn exec_file_stdin() {
     let data = tmp("stdin");
     let data_s = data.to_str().unwrap();
 
-    let mut child = Command::new(bin())
+    let mut child = Command::new(common::CLI_BIN)
         .args(["--data-dir", data_s, "--exec-file", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -443,16 +356,11 @@ fn genuine_syntax_error_still_exits_nonzero() {
 /// CLI's statement splitter, not to one transport.
 #[test]
 fn remote_exec_ending_in_a_comment_exits_zero() {
-    let server = server_bin();
     let data = tmp("remotecomment");
     std::fs::create_dir_all(&data).unwrap();
-    let mut cmd = Command::new(server);
-    cmd.args(["--data-dir", data.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let (child, port) = spawn_server_bound(cmd);
-    let _guard = ServerGuard(child);
-    wait_for_port(port);
+    let mut cmd = common::server_command(&data);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let (_server, port) = common::spawn_server(cmd, Duration::from_secs(30));
     let addr = format!("127.0.0.1:{port}");
 
     let out = run(&[
@@ -514,7 +422,7 @@ fn repl_engine_open_failure_exits_cleanly() {
     std::fs::write(&file, b"x").unwrap();
     let data_dir = file.join("sub");
 
-    let child = Command::new(bin())
+    let child = Command::new(common::CLI_BIN)
         .args(["--data-dir", data_dir.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -537,16 +445,11 @@ fn repl_engine_open_failure_exits_cleanly() {
 /// wire, and a bad statement stops the run before later statements execute.
 #[test]
 fn remote_exec_multi_statement_and_stop_on_error() {
-    let server = server_bin();
     let data = tmp("remote");
     std::fs::create_dir_all(&data).unwrap();
-    let mut cmd = Command::new(server);
-    cmd.args(["--data-dir", data.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let (child, port) = spawn_server_bound(cmd);
-    let _guard = ServerGuard(child);
-    wait_for_port(port);
+    let mut cmd = common::server_command(&data);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let (_server, port) = common::spawn_server(cmd, Duration::from_secs(30));
     let addr = format!("127.0.0.1:{port}");
 
     let out = run(&[

@@ -44,19 +44,11 @@ struct ResidualSpec<'a> {
 /// length-prefixed (length-first, not lexicographic) and pre-v3 `Str` keys did
 /// not NUL-escape.
 ///
-/// A non-unique `DateTime` index is not trusted either. A PowQL datetime
-/// literal is written as `Value::Int`, so its composite key carries the `Int`
-/// type tag, while `now()`, `alter ... add index` and the storage API write
-/// `DateTime`-tagged keys. Every `Int`-tagged key sorts before every
-/// `DateTime`-tagged one whatever the timestamps, and update / delete remove
-/// the old key by the heap's `DateTime` value, so they leave the `Int`-tagged
-/// entry behind. Walking such an index misorders rows, returns a row twice
-/// and miscounts an `offset`. A unique index stores raw values, and
-/// `Value::cmp` orders `Int` and `DateTime` numerically, so it stays eligible.
+/// Storage normalizes datetime composite keys on write and rebuilds mixed
+/// legacy indexes before exposing them to a reader (ENG-9337).
 fn index_order_matches_value_ord(col_type: TypeId, is_unique: bool, format_version: u16) -> bool {
     match col_type {
-        TypeId::Int | TypeId::Float | TypeId::Bool | TypeId::Uuid => true,
-        TypeId::DateTime => is_unique,
+        TypeId::Int | TypeId::DateTime | TypeId::Float | TypeId::Bool | TypeId::Uuid => true,
         TypeId::Str => is_unique || format_version >= BTREE_VERSION,
         TypeId::Bytes => is_unique,
         TypeId::Json | TypeId::Empty => false,

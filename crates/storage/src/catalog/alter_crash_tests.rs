@@ -304,6 +304,45 @@ fn an_alter_stopped_before_the_catalog_write_reopens_with_the_new_schema() {
     }
 }
 
+#[test]
+fn drop_replay_precedes_legacy_datetime_index_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table(Schema {
+        table_name: "Event".into(),
+        columns: vec![
+            col("ts", TypeId::DateTime, true, 0),
+            col("old", TypeId::Int, true, 1),
+        ],
+    })
+    .unwrap();
+    cat.create_index("Event", "ts").unwrap();
+    let rid = cat
+        .insert("Event", &vec![Value::DateTime(42), Value::Int(7)])
+        .unwrap();
+    cat.commit_autocommit().unwrap();
+    cat.checkpoint().unwrap();
+    CATALOG_PERSIST_FAILPOINT.with(|fp| fp.set(1));
+    let stopped = cat.alter_table_drop_column("Event", "old");
+    CATALOG_PERSIST_FAILPOINT.with(|fp| fp.set(0));
+    stopped.expect_err("stop after the heap swap");
+    std::mem::forget(cat);
+    // Reproduce the previous binary's index still present beside the
+    // shorter heap. Reading that heap with the catalog layout must fail.
+    let path = dir.path().join("Event_ts.idx");
+    let mut old = crate::btree::BTree::create_non_unique(&path).unwrap();
+    old.insert_non_unique(Value::Int(42), rid);
+    old.save().unwrap();
+    for _ in 0..2 {
+        let cat = Catalog::open(dir.path()).unwrap();
+        let table = cat.get_table("Event").unwrap();
+        assert_eq!(table.schema().columns.len(), 1);
+        let ids = table.index_lookup_all("ts", &Value::DateTime(42));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(table.get(ids[0]).unwrap().unwrap(), [Value::DateTime(42)]);
+    }
+}
+
 /// Mechanism 2. Recovery's own rewrite of the ALTER fails partway. A failed
 /// open must leave the directory exactly as recoverable as it found it:
 /// rewriting in place, the failed attempt had already reused overflow pages
