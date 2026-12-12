@@ -7,90 +7,10 @@
 //! when the socket closed and said nothing. Either way a deploy script under
 //! `set -e` carried on as though its inserts had landed.
 
-use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_powdb-cli")
-}
-
-/// Locate the `powdb-server` binary next to the CLI's. A missing binary is a
-/// hard failure: skipping would report a green run for a remote path that was
-/// never exercised.
-fn server_bin() -> std::path::PathBuf {
-    let dir = std::path::Path::new(bin())
-        .parent()
-        .expect("the test binary has a parent directory");
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let candidate = dir.join(format!("powdb-server{ext}"));
-    assert!(
-        candidate.exists(),
-        "powdb-server is not built, so the remote half of this test would not run at all. \
-         Build it with `cargo build -p powdb-server`, or run `cargo test --workspace`, \
-         which builds every binary. Looked for {}",
-        candidate.display()
-    );
-    candidate
-}
-
-/// Spawn `powdb-server` on an OS-assigned port and return it with the port it
-/// bound. Probing a free port and re-binding it races every other server on
-/// the machine; asking the server to report its port does not.
-fn spawn_server_bound(mut cmd: Command) -> (Child, u16) {
-    let port_file = std::env::temp_dir().join(format!(
-        "powdb_open_tx_port_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    cmd.args(["--port", "0", "--port-file", port_file.to_str().unwrap()]);
-    let mut child = cmd.spawn().expect("failed to spawn powdb-server");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let port = loop {
-        if let Some(port) = std::fs::read_to_string(&port_file).ok().and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("port=")?.parse::<u16>().ok())
-        }) {
-            break port;
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&port_file);
-            panic!("powdb-server exited before publishing its bound port: {status}");
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&port_file);
-            panic!("powdb-server did not publish its bound port within 60s");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let _ = std::fs::remove_file(&port_file);
-    (child, port)
-}
-
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("server did not start listening on port {port}");
-}
-
-struct ServerGuard(Child);
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+mod common;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -106,7 +26,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 }
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(bin())
+    Command::new(common::CLI_BIN)
         .args(args)
         .output()
         .expect("failed to run powdb-cli")
@@ -228,13 +148,11 @@ fn an_explicit_rollback_is_not_reported_as_an_open_transaction() {
 fn a_remote_script_that_ends_inside_a_transaction_also_fails() {
     let dir = tmp("remote");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cmd = Command::new(server_bin());
-    cmd.args(["--data-dir", dir.to_str().unwrap(), "--bind", "127.0.0.1"])
+    let mut cmd = common::server_command(&dir);
+    cmd.args(["--bind", "127.0.0.1"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let (child, port) = spawn_server_bound(cmd);
-    let _guard = ServerGuard(child);
-    wait_for_port(port);
+    let (_server, port) = common::spawn_server(cmd, Duration::from_secs(60));
     let addr = format!("127.0.0.1:{port}");
 
     assert!(run(&["-r", &addr, "-c", "type T { required id: int }"])
