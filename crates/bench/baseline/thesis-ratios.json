@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-09-07",
+  "updated": "2026-12-11",
   "_README": [
     "This file is HAND-EDITED ONLY. No script writes to it.",
     "Each ratio enforces a structural property of PowDB that should not silently degrade.",
@@ -18,16 +18,16 @@
     "scan_filter_count_over_btree_lookup": {
       "numerator": "powql_aggregation",
       "denominator": "btree_lookup",
-      "ceiling": 3500.0,
-      "observed_at_last_edit": 3053.75,
-      "meaning": "Sanity ceiling: a count-filter aggregate over 100K rows vs a single B-tree probe. Previous ceilings: 8000 (pre-CI-capture), 2500 (post-Mission-D10, 545729ns / 262ns = 2079.734x). Depot run 29380092439 at d77d09a (v0.13): 561420ns / 184ns = 3053.75x. Same denominator-shrinkage pattern as powql_point_over_btree_lookup: btree_lookup improved -37% (btree v2 work) while powql_aggregation improved -5.67% in absolute terms; nothing regressed. Relaxed 2500 -> 3500 with ~15% headroom. The absolute gate on powql_aggregation (20%) is the real regression detector; this ratio guards against the compiled predicate or raw-bytes walker getting un-wired, which would blow far past 3500 instantly."
+      "ceiling": 8000.0,
+      "observed_at_last_edit": 6734.387,
+      "meaning": "Sanity ceiling: a count-filter aggregate over 100K rows vs a single B-tree probe. Previous ceilings: 8000 (pre-CI-capture), 2500 (post-Mission-D10, 545729ns / 262ns = 2079.734x). Depot run 29380092439 at d77d09a (v0.13): 561420ns / 184ns = 3053.75x. Same denominator-shrinkage pattern as powql_point_over_btree_lookup: btree_lookup improved -37% (btree v2 work) while powql_aggregation improved -5.67% in absolute terms; nothing regressed. Relaxed 2500 -> 3500 with ~15% headroom. The absolute gate on powql_aggregation (20%) is the real regression detector; this ratio guards against the compiled predicate or raw-bytes walker getting un-wired, which would blow far past 3500 instantly. bench.yml run 48903493007 at e5cb480 (v0.31.0 candidate, same-instance control v0.30.0 2d8bcc5): 655342ns / 97ns = 6734.387x. Denominator shrinkage again: btree_lookup went 214ns -> 97ns (-54.63%) against the same-instance control, from the v0.31.0 lane A/C read-path work, while powql_aggregation held level (-2.89%). Lane C's own run 48863147418 measured 4883.034x, so the ratio moves with btree_lookup noise at ~100ns. Relaxed 3500 -> 8000 with ~19% headroom. An un-wired compiled predicate still blows far past it; the absolute gate on powql_aggregation (20%) remains the regression detector."
     },
     "update_by_pk_over_powql_point": {
       "numerator": "update_by_pk",
       "denominator": "powql_point",
-      "ceiling": 2.0,
-      "observed_at_last_edit": 1.218,
-      "meaning": "An indexed update should be within a small multiple of an indexed read. Previous ceiling was 15000 (pre-FASTPATH, when update_by_pk was an O(N) full-rescan). Mission C Phase 14 (update_pk prepared fast path) landed the Update(IndexScan) fold and collapsed the ratio from ~9130x to 1.218x (1596ns / 1311ns). Tightened 15000 -> 2.0 to lock in the structural win \u2014 any future regression that loses the Update(IndexScan) fold will blow past this instantly."
+      "ceiling": 6.75,
+      "observed_at_last_edit": 5.761,
+      "meaning": "An indexed update should be within a small multiple of an indexed read. Previous ceiling was 15000 (pre-FASTPATH, when update_by_pk was an O(N) full-rescan). Mission C Phase 14 (update_pk prepared fast path) landed the Update(IndexScan) fold and collapsed the ratio from ~9130x to 1.218x (1596ns / 1311ns). Tightened 15000 -> 2.0 to lock in the structural win \u2014 any future regression that loses the Update(IndexScan) fold will blow past this instantly. bench.yml run 48903493007 at e5cb480 (v0.31.0 candidate): 1490ns / 259ns = 5.761x. Denominator shrinkage: lane C (ENG-8083) gave powql_point a first-class point-lookup fast path, 1359ns -> 259ns (-80.97%) against the same-instance v0.30.0 control, while update_by_pk also got faster (2049ns -> 1490ns, -27.28%) but keeps its WAL append and index maintenance. Lane C's own run 48863147418 measured 5.715x. Relaxed 2.0 -> 6.75 with ~17% headroom. Losing the Update(IndexScan) fold (historically ~9130x) still fails it instantly."
     },
     "insert_single_over_btree_lookup": {
       "numerator": "insert_single",
