@@ -106,9 +106,8 @@ fn setup_user_fixture_n(n: usize) -> (Engine, TempDir) {
     // wide-bench harness uses `:memory:` (zero fsync), so to keep the
     // criterion regression gate measuring the same thing it has always
     // measured — execute_powql throughput minus durability cost — we
-    // disable WAL fsync inside the bench. The WAL is still appended +
-    // recovered on process crash; only the machine-crash guarantee is
-    // dropped. Production code uses the default Full mode.
+    // disable both WAL append and sync inside this fixture. Use lane-bench
+    // lane D for write measurements with production's default Full mode.
     engine.catalog_mut().set_wal_sync_mode(WalSyncMode::Off);
 
     engine
