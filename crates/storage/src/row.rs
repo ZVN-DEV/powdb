@@ -539,12 +539,6 @@ pub fn try_encode_row_into_with_layout(
     Ok(())
 }
 
-/// Precomputed layout information for fast selective column decoding.
-///
-/// Computing offsets requires iterating through schema columns every time,
-/// which is wasteful when decoding thousands of rows. This struct caches the
-/// layout once so that `decode_column` can jump directly to the right byte
-/// offset.
 /// Precomputed per-column decode descriptor for inline (v0/v1) rows.
 /// Offsets are pre-added relative to the start of `body` (past the optional
 /// 6-byte `PROW` prefix), eliminating per-column schema/layout indexing and
@@ -561,6 +555,12 @@ enum InlineColPlan {
     Json(usize),
 }
 
+/// Precomputed layout information for fast selective column decoding.
+///
+/// Computing offsets requires iterating through schema columns every time,
+/// which is wasteful when decoding thousands of rows. This struct caches the
+/// layout once so that `decode_column` can jump directly to the right byte
+/// offset.
 pub struct RowLayout {
     /// Byte offset within the fixed-column region for each fixed column.
     /// Variable-length columns have `None`.

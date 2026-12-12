@@ -2276,12 +2276,10 @@ impl Engine {
                 ReadonlyCacheLookup::Miss | ReadonlyCacheLookup::Collision => {
                     let (raw, plan) = self.plan_and_lower_cacheable(parsed.statement)?;
                     let lit_count = form.literal_count();
-                    let single_span = form.single_literal_span();
                     let point_fast = build_point_index_fast(&self.catalog, &raw, lit_count);
-                    let template_fast = point_fast
-                        .as_ref()
-                        .filter(|f| f.unique && single_span.is_some())
-                        .cloned();
+                    // No point-lookup text template here: `form` spans the
+                    // lowered PowQL, not the SQL `input`, and only the PowQL
+                    // entry points read the template.
                     let mut cache = self.plan_cache.lock().map_err(|e| {
                         QueryError::Execution(format!("plan cache lock poisoned: {e}"))
                     })?;
@@ -2296,9 +2294,6 @@ impl Engine {
                         point_fast,
                         struct_gen,
                     );
-                    if let (Some(span), Some(fast)) = (single_span, template_fast.as_ref()) {
-                        cache.record_point_fast_template(input, span, fast);
-                    }
                     drop(cache);
                     return self.execute_plan_readonly(&plan);
                 }
