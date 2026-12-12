@@ -180,6 +180,15 @@ async fn try_execute_inline_unique_read(
     start: Instant,
     wait_sleep: &mut ReusableSleep,
 ) -> InlineReadOutcome {
+    if !tx_gate
+        .reader_bypass
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        tx_gate
+            .write_batcher
+            .wait_if_in_sync_handoff(tx_wait_timeout)
+            .await;
+    }
     let permit =
         match acquire_inline_reader_permit(tx_gate, tx_wait_timeout, metrics, wait_sleep).await {
             Ok(permit) => permit,
