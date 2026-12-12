@@ -2625,6 +2625,17 @@ impl Catalog {
         Ok(())
     }
 
+    /// Once a WAL barrier fails no destructor may write the pages it
+    /// protected. A sync-managed directory may refuse a drop-time checkpoint
+    /// before it reaches this barrier, so abandon at the point of failure.
+    fn sync_before_data_flush(&mut self) -> io::Result<()> {
+        if let Err(error) = self.wal.sync_before_heap_flush() {
+            self.abandon_untrusted_state();
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn flush_checkpoint_state(&mut self) -> io::Result<()> {
         // WAL before data. Under group commit, and in `Normal` mode, the
         // records behind these dirty pages may still wait on a deferred
@@ -2632,12 +2643,7 @@ impl Catalog {
         // loss in between keeps pages whose records it loses, and recovery
         // can neither redo nor undo that statement. `checkpoint` fsyncs the
         // log in `truncate` anyway, so this moves that fsync earlier.
-        if let Err(error) = self.wal.sync_before_heap_flush() {
-            // This barrier can first fail inside Catalog::drop. Do not let
-            // the following HeapFile destructors flush unprotected pages.
-            self.abandon_untrusted_state();
-            return Err(error);
-        }
+        self.sync_before_data_flush()?;
         for tbl in &mut self.tables {
             tbl.heap.flush_all_dirty()?;
             tbl.heap.flush()?;
@@ -4793,7 +4799,7 @@ impl Catalog {
         // run yet. The index file and the catalog are fsynced below, so make
         // those records durable first, or a power loss can keep index keys
         // for rows the heap no longer has.
-        self.wal.sync_before_heap_flush()?;
+        self.sync_before_data_flush()?;
         let data_dir = self.data_dir.clone();
         self.by_name_mut(table)?
             .create_index_with_unique(column, &data_dir, unique)?;
@@ -5240,7 +5246,7 @@ impl Catalog {
             json_path,
         };
         // Same WAL-before-index ordering as `create_index_unique`.
-        self.wal.sync_before_heap_flush()?;
+        self.sync_before_data_flush()?;
         self.by_name_mut(table)?
             .install_expression_index(meta, &index_path)?;
         if let Err(error) = sync_directory(&self.data_dir) {

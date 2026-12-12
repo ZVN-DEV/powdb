@@ -791,6 +791,29 @@ fn failed_drop_wal_barrier_does_not_flush_dirty_tables() {
     }
 }
 
+#[test]
+fn failed_index_barrier_abandons_pages_even_when_sync_owns_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    let heap = dir.path().join("Churn.heap");
+    let before = std::fs::read(&heap).unwrap();
+    cat.set_wal_sync_deferred(true);
+    cat.insert("Churn", &churn_row(ROWS + 1)).unwrap();
+    cat.commit_autocommit().unwrap();
+    let retained = wal_len(dir.path());
+    // Drop cannot run a plain checkpoint in a sync-managed directory.
+    let sync = dir.path().join(SYNC_STATE_DIR);
+    std::fs::create_dir_all(&sync).unwrap();
+    std::fs::write(sync.join(SYNC_IDENTITY_FILE), b"{}").unwrap();
+    cat.inject_next_fsync_failure_for_testing();
+    cat.create_index("Churn", "tag").unwrap_err();
+    assert!(cat.is_sync_poisoned());
+    drop(cat);
+    assert_eq!(wal_len(dir.path()), retained);
+    assert!(std::fs::read(heap).unwrap() == before);
+    assert!(!dir.path().join("Churn_tag.idx").exists());
+}
+
 /// `create index` builds the index from the heap as it stands and fsyncs the
 /// index file and the catalog. Another statement's committed row can still
 /// be waiting on its deferred fsync, so a power loss could keep an index key
