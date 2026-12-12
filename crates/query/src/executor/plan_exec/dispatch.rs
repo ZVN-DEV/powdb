@@ -2032,34 +2032,29 @@ impl Engine {
                     columns,
                 };
                 refuse_schema_with_no_room_for_a_row(&schema)?;
-                // The implicit unique indexes below are refused when their
-                // `<table>_<column>.idx` file is already another table's
-                // index (ENG-9349). Check them all before the table exists,
-                // so a refusal never leaves a type without its uniqueness.
-                for f in fields.iter().filter(|f| f.unique) {
-                    if let Some((other_table, other_col)) =
-                        self.catalog.column_index_file_conflict(name, &f.name)
-                    {
-                        return Err(QueryError::Execution(
-                            powdb_storage::catalog::column_index_file_conflict_message(
-                                name,
-                                &f.name,
-                                &other_table,
-                                &other_col,
-                            ),
-                        ));
-                    }
+                // Declaring a field `unique` auto-creates a unique B+tree
+                // index, which is where uniqueness is enforced on writes. The
+                // table and these indexes are one catalog change, so a crash
+                // never leaves the type without its uniqueness (ENG-9346),
+                // and an index whose `<table>_<column>.idx` file another
+                // index already uses refuses the whole type before anything
+                // exists (ENG-9349).
+                let unique_indexes: Vec<(&str, bool)> = fields
+                    .iter()
+                    .filter(|f| f.unique)
+                    .map(|f| (f.name.as_str(), true))
+                    .collect();
+                let unique_columns: Vec<&str> =
+                    unique_indexes.iter().map(|(column, _)| *column).collect();
+                if let Some(message) = self
+                    .catalog
+                    .declared_index_file_conflict(name, &unique_columns)
+                {
+                    return Err(QueryError::Execution(message));
                 }
                 self.catalog
-                    .create_table_full(schema, defaults, auto_cols)
+                    .create_table_with_indexes(schema, defaults, auto_cols, &unique_indexes)
                     .map_err(QueryError::from_storage_io)?;
-                // Declaring a field `unique` auto-creates a unique B+tree
-                // index, which is where uniqueness is enforced on writes.
-                for f in fields.iter().filter(|f| f.unique) {
-                    self.catalog
-                        .create_index_unique(name, &f.name, true)
-                        .map_err(QueryError::from_storage_io)?;
-                }
                 Ok(QueryResult::Created(name.clone()))
             }
 
