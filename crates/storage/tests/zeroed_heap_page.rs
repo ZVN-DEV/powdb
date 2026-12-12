@@ -20,8 +20,9 @@
 use powdb_storage::catalog::Catalog;
 use powdb_storage::error::{StorageError, StorageErrorKind};
 use powdb_storage::heap::HeapFile;
-use powdb_storage::page::PAGE_SIZE;
+use powdb_storage::page::{OVERFLOW_CHAIN_END, PAGE_SIZE};
 use powdb_storage::types::{ColumnDef, RowId, Schema, TypeId, Value};
+use std::ops::ControlFlow;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,145 @@ fn zeroed_heap_page_under_an_open_heap_is_refused_by_reads() {
     assert!(scanned.is_err(), "a scan must not skip the lost page");
 }
 
+#[track_caller]
+fn assert_lost_page<T>(result: std::io::Result<T>, page_id: u32) {
+    let err = result
+        .err()
+        .expect("a durable page disappeared without an error");
+    assert_eq!(kind(&err), Some(StorageErrorKind::PageCorrupt), "{err}");
+    assert!(
+        err.to_string().contains(&format!("heap page {page_id} ")),
+        "{err}"
+    );
+}
+
+fn zeroed_after_open(persistent: bool) -> (tempfile::TempDir, HeapFile, RowId) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("mapped.heap");
+    let victim = heap_rows(&p, 60)[30];
+    let mut heap = HeapFile::open(&p).unwrap();
+    assert!(heap.first_data_page() < victim.page_id && victim.page_id < heap.written_pages());
+    // Inject after open, before mapping: MAP_PRIVATE can retain the old
+    // image if we overwrite the file after the mapping is established.
+    zero_page(&p, victim.page_id);
+    if persistent {
+        heap.enable_mmap();
+    }
+    (dir, heap, victim)
+}
+
+#[test]
+fn mapped_point_and_gather_reads_refuse_a_lost_page() {
+    let (_dir, heap, victim) = zeroed_after_open(true);
+    assert_lost_page(heap.get(victim), victim.page_id);
+    assert_lost_page(heap.with_row_bytes_ref(victim, |_| Ok(())), victim.page_id);
+    assert_lost_page(heap.get_many(&[victim, victim], 4), victim.page_id);
+}
+
+#[test]
+fn mapped_promotion_never_caches_a_lost_page_as_empty() {
+    let (_dir, mut heap, victim) = zeroed_after_open(true);
+    assert_lost_page(heap.with_row_bytes(victim, |_| ()), victim.page_id);
+    assert_lost_page(heap.get(victim), victim.page_id);
+}
+
+#[test]
+fn mapped_mutation_scans_refuse_a_lost_page_even_without_matches() {
+    let (_dir, mut heap, victim) = zeroed_after_open(true);
+    assert_lost_page(
+        heap.scan_delete_matching(|_| false, |_, _| {}),
+        victim.page_id,
+    );
+    assert_lost_page(
+        heap.scan_patch_matching(|_| false, |_| None, |_, _| {}),
+        victim.page_id,
+    );
+}
+
+fn check_mapped_scans(persistent: bool) {
+    let (_dir, heap, victim) = zeroed_after_open(persistent);
+    // An early break must not inspect the later, damaged page.
+    heap.try_for_each_row(|_, _| ControlFlow::Break(()))
+        .unwrap();
+    assert_lost_page(
+        heap.try_for_each_row(|_, _| ControlFlow::Continue(())),
+        victim.page_id,
+    );
+    assert_lost_page(heap.for_each_row(|_, _| {}), victim.page_id);
+}
+
+#[test]
+fn persistent_mapped_scans_refuse_a_lost_page() {
+    check_mapped_scans(true);
+}
+
+#[test]
+fn per_call_mapped_scans_refuse_a_lost_page() {
+    check_mapped_scans(false);
+}
+
+#[test]
+fn mapped_reads_accept_an_unwritten_tail_on_a_read_only_heap() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("tail.heap");
+    let mut tail = heap_rows(&p, 1)[0];
+    tail.page_id += 1;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(u64::from(tail.page_id + 1) * PAGE_SIZE as u64)
+        .unwrap();
+    // A read-only open leaves the newly allocated zero page untouched.
+    let mut heap = HeapFile::open_read_only(&p).unwrap();
+    assert_eq!(tail.page_id, heap.written_pages());
+    for persistent in [false, true] {
+        if persistent {
+            heap.enable_mmap();
+        }
+        let mut seen = 0;
+        heap.for_each_row(|_, _| seen += 1).unwrap();
+        assert_eq!(seen, 1);
+        assert_eq!(heap.get(tail).unwrap(), None);
+    }
+}
+
+#[test]
+fn a_lost_superblock_is_not_restamped_by_a_version_or_count_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("metadata.heap");
+    heap_rows(&p, 1);
+    let mut heap = HeapFile::open(&p).unwrap();
+    let overflow = heap.allocate_overflow_page().unwrap();
+    zero_page(&p, 0);
+    heap.enable_mmap();
+    let before = std::fs::read(&p).unwrap();
+    assert_lost_page(
+        heap.write_overflow_page(overflow, OVERFLOW_CHAIN_END, b"new", 1),
+        0,
+    );
+    assert_lost_page(heap.flush(), 0);
+    assert_lost_page(heap.for_each_row(|_, _| {}), 0);
+    assert!(std::fs::read(&p).unwrap() == before);
+}
+
+#[test]
+fn overflow_metadata_walks_refuse_a_lost_chain_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("chain.heap");
+    let mut heap = HeapFile::create(&p).unwrap();
+    let overflow = heap.allocate_overflow_page().unwrap();
+    heap.write_overflow_page(overflow, OVERFLOW_CHAIN_END, b"value", 1)
+        .unwrap();
+    heap.flush().unwrap();
+    zero_page(&p, overflow);
+    assert_lost_page(heap.overflow_chain_pages(overflow), overflow);
+    assert_lost_page(
+        heap.sweep_unreferenced_overflow(&Default::default()),
+        overflow,
+    );
+}
+
 /// The rule asks for a page type, not a checksum. A page last written before
 /// checksums (v0.4.1) can sit below a recorded count in a restored directory:
 /// the open sweep stamps it in place without changing its LSN, so an
@@ -127,9 +267,11 @@ fn legacy_unchecksummed_page_below_the_written_count_still_opens() {
     f.write_all_at(&[flags[0] & !1], flag_at).unwrap();
     f.sync_all().unwrap();
 
-    let read_only = HeapFile::open_read_only(&p).expect("a legacy page below the count opens");
+    let mut read_only = HeapFile::open_read_only(&p).expect("a legacy page below the count opens");
     let row = read_only.get(victim).unwrap().expect("its row reads back");
     assert!(row.starts_with(b"row-0005-"));
+    read_only.enable_mmap();
+    assert_eq!(read_only.get(victim).unwrap(), Some(row));
     drop(read_only);
     let heap = HeapFile::open(&p).expect("a writable open accepts it too");
     assert!(heap.get(victim).unwrap().is_some());
