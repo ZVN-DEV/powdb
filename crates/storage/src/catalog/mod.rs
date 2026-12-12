@@ -109,21 +109,59 @@ pub(crate) fn column_index_file_name(table: &str, column: &str) -> String {
     format!("{table}_{column}.idx")
 }
 
-/// The refusal for an index whose file another table's index already uses.
-/// Public so the PowQL executor can refuse a `type` declaration with the same
-/// words before it creates anything.
+/// Whether two data-directory file names can name one file: they are equal,
+/// or differ only in ASCII letter case, which is the same file on a
+/// case-insensitive file system (the macOS and Windows default). Table and
+/// column names are ASCII (`validate_identifier`), so ASCII folding is the
+/// whole story. Creation refuses a table or index whose file name matches an
+/// existing one this way on every platform, so a data directory written on
+/// Linux still opens correctly on macOS (ENG-9351).
+fn same_file_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The refusal for an index whose file another index already uses, exactly
+/// or in another letter case. Public so the PowQL executor can refuse a
+/// `type` declaration with the same words before it creates anything.
 pub fn column_index_file_conflict_message(
     table: &str,
     column: &str,
     other_table: &str,
     other_column: &str,
 ) -> String {
+    let file = column_index_file_name(table, column);
+    let other_file = column_index_file_name(other_table, other_column);
+    if file == other_file {
+        format!(
+            "cannot create an index on '{table}.{column}': its file '{file}' is already used \
+             by the index on '{other_table}.{other_column}'. Index files are named \
+             '<table>_<column>.idx', so these two names collide; use a table or column name \
+             that does not produce the same file name"
+        )
+    } else {
+        format!(
+            "cannot create an index on '{table}.{column}': its file '{file}' is the same file \
+             as '{other_file}', which the index on '{other_table}.{other_column}' uses, on a \
+             case-insensitive file system (the macOS and Windows default). Index files are \
+             named '<table>_<column>.idx', and names that differ only in letter case are \
+             refused on every platform so a data directory stays portable; use a table or \
+             column name that does not produce the same file name"
+        )
+    }
+}
+
+/// The refusal for a table whose heap file is the file of an existing table
+/// on a case-insensitive file system: `T.heap` and `t.heap` are one file on
+/// macOS and Windows, and creating `t` there truncated `T`'s heap (ENG-9351).
+/// `kind` is the noun the caller's language uses, `table` or `type`.
+pub fn table_file_conflict_message(kind: &str, table: &str, other_table: &str) -> String {
     format!(
-        "cannot create an index on '{table}.{column}': its file '{}' is already used by \
-         the index on '{other_table}.{other_column}'. Index files are named \
-         '<table>_<column>.idx', so these two names collide; use a table or column name \
-         that does not produce the same file name",
-        column_index_file_name(table, column)
+        "cannot create {kind} '{table}': its file '{table}.heap' is the same file as \
+         '{other_table}.heap', which {kind} '{other_table}' uses, on a case-insensitive file \
+         system (the macOS and Windows default), where creating it would wipe out \
+         '{other_table}'. Names that differ only in letter case are refused on every platform \
+         so a data directory stays portable; choose a name that differs from '{other_table}' \
+         by more than letter case"
     )
 }
 
@@ -431,7 +469,7 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 ///   in the log removes is moot: the drop discards that heap whatever it
 ///   holds. This holds for recovery and for an applied stream alike.
 ///
-/// The other two rules hold on recovery only (`catalog_is_current`). Both
+/// The other rules hold on recovery only (`catalog_is_current`). All three
 /// rest on one precondition: every DDL statement whose record is followed by
 /// another DDL record in the log finished, heap flush and catalog write
 /// included. A DDL statement logs its record first, then changes the heap and
@@ -467,11 +505,23 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 ///   the schema before it or the schema after it, and the column tells the
 ///   two apart. When it holds the schema before it, the heap may already be
 ///   rewritten; `alter_rewrite_reached_disk` tells.
+/// - A create record that is the last record naming its table, follows the
+///   table's last drop, and whose table the catalog does not name is an
+///   unfinished create: the statement logged it and then crashed or failed
+///   before its catalog rewrite, which is its commit point. It was never
+///   acknowledged. Replay rolls it back: the record is moot, and
+///   [`MootRecords::unfinished_creates`] names it so the files it may have
+///   written go too. Replaying it instead built the table from the record
+///   alone, which carries no indexes, so `type X { unique id ... }` came back
+///   as a table without its unique index (ENG-9346). The precondition says
+///   nothing follows such a record; a log from a build that kept a handle
+///   usable after a failed create can hold rows for the table after it, and
+///   then the create replays as before so those rows keep their table.
 fn moot_table_records(
     records: &[WalRecord],
     catalog_is_current: bool,
     catalog_tables: &FxHashMap<String, usize>,
-) -> Option<Vec<bool>> {
+) -> Option<MootRecords> {
     let mut last_drop: FxHashMap<&str, usize> = FxHashMap::default();
     let mut last_create: FxHashMap<&str, usize> = FxHashMap::default();
     let mut last_alter: FxHashMap<&str, usize> = FxHashMap::default();
@@ -488,12 +538,30 @@ fn moot_table_records(
             lasts.insert(name, index);
         }
     }
+    // A table's last create, when no drop follows it, is either in the
+    // catalog already or an unfinished create (see above).
+    last_create.retain(|name, created| last_drop.get(name).is_none_or(|dropped| dropped < created));
+    let mut unfinished: FxHashMap<&str, usize> = last_create
+        .iter()
+        .filter(|(name, _)| !catalog_tables.contains_key(**name))
+        .map(|(name, created)| (*name, *created))
+        .collect();
+    if let Some(first) = unfinished.values().min().copied() {
+        for (index, rec) in records.iter().enumerate().skip(first + 1) {
+            if let Some(name) = wal_record_table_name(rec) {
+                if unfinished.get(name).is_some_and(|&created| created < index) {
+                    unfinished.remove(name);
+                }
+            }
+        }
+    }
     // The tables the catalog already holds as their last created instance.
-    last_create.retain(|name, created| {
-        catalog_tables.contains_key(*name)
-            && last_drop.get(name).is_none_or(|dropped| dropped < created)
-    });
-    if last_drop.is_empty() && last_create.is_empty() && last_alter.is_empty() {
+    last_create.retain(|name, _| catalog_tables.contains_key(*name));
+    if last_drop.is_empty()
+        && last_create.is_empty()
+        && last_alter.is_empty()
+        && unfinished.is_empty()
+    {
         return None;
     }
     let mut moot = vec![false; records.len()];
@@ -504,7 +572,7 @@ fn moot_table_records(
         let dropped_later = last_drop.get(name).is_some_and(|&dropped| dropped > index);
         moot[index] = match rec.record_type {
             WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable => {
-                last_create.contains_key(name)
+                last_create.contains_key(name) || unfinished.get(name) == Some(&index)
             }
             WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn => {
                 dropped_later || last_alter.get(name).is_some_and(|&last| last > index)
@@ -512,7 +580,22 @@ fn moot_table_records(
             _ => dropped_later,
         };
     }
-    Some(moot)
+    let mut unfinished_creates: Vec<usize> = unfinished.into_values().collect();
+    unfinished_creates.sort_unstable();
+    Some(MootRecords {
+        moot,
+        unfinished_creates,
+    })
+}
+
+/// What [`moot_table_records`] decided for one replayed log.
+struct MootRecords {
+    /// Per record: replay passes over it.
+    moot: Vec<bool>,
+    /// The create records among them that replay rolls back, in log order.
+    /// Each one's table is absent after replay, so the heap and index files
+    /// its statement may have written before the crash are removed.
+    unfinished_creates: Vec<usize>,
 }
 
 /// Whether an ALTER record that the catalog does not reflect yet already
@@ -684,6 +767,29 @@ fn take_catalog_persist_failpoint(stage: u8) -> bool {
     CATALOG_PERSIST_FAILPOINT.with(|failpoint| {
         if failpoint.get() == stage {
             failpoint.set(0);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the step at which `create_table_with_indexes` stops as a
+    /// crash would. 1 is right after the create record, 2 after the heap
+    /// file, 3 after the first index file, 4 after every index file and
+    /// before the catalog rewrite. The statement poisons the handle,
+    /// whose drop then writes nothing, so a reopen sees the directory exactly
+    /// as that step left it.
+    static CREATE_TABLE_CRASH_POINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_create_table_crash_point(step: u8) -> bool {
+    CREATE_TABLE_CRASH_POINT.with(|point| {
+        if point.get() == step {
+            point.set(0);
             true
         } else {
             false
@@ -1029,7 +1135,7 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
-        cat.report_column_index_file_conflicts();
+        cat.report_file_name_conflicts();
         if let Err(error) = cat.replay_wal(archive) {
             // A refused or failed replay must leave the directory exactly as
             // recoverable as it found it. Dropping `cat` normally would run
@@ -1170,7 +1276,7 @@ impl Catalog {
             pending_wal_sync_mode: None,
             wal_encode_scratch: Vec::new(),
         };
-        cat.report_column_index_file_conflicts();
+        cat.report_file_name_conflicts();
         Ok(cat)
     }
 
@@ -1425,7 +1531,7 @@ impl Catalog {
         // Files of tables a drop record removed. See the DdlDropTable arm.
         let mut unlink_after_persist: Vec<PathBuf> = Vec::new();
         for (index, rec) in records.iter().enumerate() {
-            if moot.as_ref().is_some_and(|moot| moot[index]) {
+            if moot.as_ref().is_some_and(|moot| moot.moot[index]) {
                 saw_ddl |= matches!(
                     rec.record_type,
                     WalRecordType::DdlCreateTable
@@ -1926,6 +2032,11 @@ impl Catalog {
                 let _ = fs::remove_file(path);
             }
         }
+        if let Some(moot) = &moot {
+            for &index in &moot.unfinished_creates {
+                self.remove_unfinished_create_files(&records[index]);
+            }
+        }
         // Persist the replayed changes to disk before truncating the WAL,
         // otherwise a crash between here and the next checkpoint would lose
         // the replayed records. `flush_all_dirty` on every heap moves every
@@ -1954,6 +2065,52 @@ impl Catalog {
             self.wal.set_next_lsn_at_least(max_lsn.saturating_add(1));
         }
         Ok(())
+    }
+
+    /// Remove the files an unfinished create (see `moot_table_records`) may
+    /// have written before the crash: its heap and an index file for any of
+    /// its columns. Replay rolled the create back and the catalog on disk
+    /// does not name the table, so nothing reads them, and a retried create
+    /// would overwrite them anyway. A file whose name another table's heap or
+    /// index file also has, exactly or in another letter case, stays: on a
+    /// case-insensitive file system it is that table's file.
+    fn remove_unfinished_create_files(&self, rec: &WalRecord) {
+        let Some((schema, _, _)) = decode_ddl_create_table(&rec.data) else {
+            return;
+        };
+        let table = &schema.table_name;
+        warn!(
+            table = %table,
+            lsn = rec.lsn,
+            "rolled back a create table that never reached its catalog write: the statement \
+             was logged, then crashed or failed before it committed, and was never acknowledged"
+        );
+        let mut in_use: Vec<String> = Vec::new();
+        for tbl in &self.tables {
+            in_use.push(format!("{}.heap", tbl.schema.table_name));
+            for col in tbl.indexed_column_names() {
+                in_use.push(column_index_file_name(&tbl.schema.table_name, &col));
+            }
+        }
+        let candidates = std::iter::once(format!("{table}.heap")).chain(
+            schema
+                .columns
+                .iter()
+                .map(|col| column_index_file_name(table, &col.name)),
+        );
+        for file in candidates {
+            if in_use.iter().any(|used| same_file_name(used, &file)) {
+                continue;
+            }
+            let path = self.data_dir.join(&file);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(path = %path.display(), error = %error, "failed to remove a file of a rolled-back create table");
+                }
+            }
+        }
     }
 
     /// Hand the catalog a WAL archive hook it can keep, so the automatic
@@ -2872,6 +3029,34 @@ impl Catalog {
         defaults: Vec<Option<Value>>,
         auto_cols: Vec<bool>,
     ) -> io::Result<()> {
+        self.create_table_with_indexes(schema, defaults, auto_cols, &[])
+    }
+
+    /// Create a table together with the column indexes declared with it, as
+    /// one catalog change: `indexes` lists `(column, unique)` pairs, and a
+    /// `type` with `unique` fields passes one unique index per field.
+    ///
+    /// The table and every index land in the same `catalog.bin` rewrite, so
+    /// there is no point at which the table exists without them. Creating the
+    /// table and then each index used to be one catalog write per object: a
+    /// crash between them left the table without its unique index, and a
+    /// client that retried the statement got "already exists" and carried on
+    /// with no uniqueness (ENG-9346).
+    ///
+    /// Every refusal runs before the create record is logged, including a
+    /// declared index whose file another index already uses, so a refused
+    /// statement creates nothing. After the record is logged, the catalog
+    /// rewrite is the statement's commit point. A crash or failure before it
+    /// leaves the record as the last one naming the table, and recovery
+    /// rolls such a create back instead of building the table from the
+    /// record alone, which carries no indexes (see `moot_table_records`).
+    pub fn create_table_with_indexes(
+        &mut self,
+        schema: Schema,
+        defaults: Vec<Option<Value>>,
+        auto_cols: Vec<bool>,
+        indexes: &[(&str, bool)],
+    ) -> io::Result<()> {
         self.ensure_no_active_transaction_for_ddl("create table")?;
         self.invalidate_structure();
         validate_table_name(&schema.table_name)?;
@@ -2885,19 +3070,73 @@ impl Catalog {
                 format!("table '{name}' already exists"),
             ));
         }
+        if let Some(other) = self.table_file_conflict(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                table_file_conflict_message("table", &name, other),
+            ));
+        }
+        let mut declared: Vec<(&str, bool)> = Vec::with_capacity(indexes.len());
+        for &(column, unique) in indexes {
+            if schema.column_index(column).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "cannot create an index on '{name}.{column}': '{name}' has no column \
+                         '{column}'"
+                    ),
+                ));
+            }
+            // A repeated column is a no-op, as `create_index_unique` treats
+            // an index that already exists.
+            if !declared.iter().any(|(other, _)| *other == column) {
+                declared.push((column, unique));
+            }
+        }
+        let columns: Vec<&str> = declared.iter().map(|(column, _)| *column).collect();
+        if let Some(message) = self.declared_index_file_conflict(&name, &columns) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, message));
+        }
         const VERB: &str = "create table";
         let logged = !self.wal.is_off();
         if logged {
             let payload = encode_ddl_create_table(&schema, &defaults, &auto_cols);
             self.log_ddl(WalRecordType::DdlCreateTable, &payload, VERB, &name)?;
         }
+        #[cfg(test)]
+        if take_create_table_crash_point(1) {
+            let error = io::Error::other("injected crash after the create record");
+            return Err(self.fail_ddl(logged, VERB, &name, error));
+        }
         let mut table = match Table::create(schema, &self.data_dir) {
             Ok(table) => table,
             Err(error) => return Err(self.fail_ddl(logged, VERB, &name, error)),
         };
+        #[cfg(test)]
+        if take_create_table_crash_point(2) {
+            let error = io::Error::other("injected crash after the heap file");
+            return Err(self.fail_ddl(logged, VERB, &name, error));
+        }
         table.heap.set_dirty_budget(Arc::clone(&self.dirty_budget));
         table.set_defaults(defaults);
         table.set_auto_cols(auto_cols);
+        // The table is empty, so each build only writes an empty tree file.
+        // Nothing points at those files until the catalog rewrite below.
+        for (column, unique) in declared {
+            if let Err(error) = table.create_index_with_unique(column, &self.data_dir, unique) {
+                return Err(self.fail_ddl(logged, VERB, &name, error));
+            }
+            #[cfg(test)]
+            if take_create_table_crash_point(3) {
+                let error = io::Error::other("injected crash after an index file");
+                return Err(self.fail_ddl(logged, VERB, &name, error));
+            }
+        }
+        #[cfg(test)]
+        if take_create_table_crash_point(4) {
+            let error = io::Error::other("injected crash after every index file");
+            return Err(self.fail_ddl(logged, VERB, &name, error));
+        }
         let slot = self.tables.len();
         self.tables.push(table);
         self.name_to_slot.insert(name.clone(), slot);
@@ -4836,32 +5075,75 @@ impl Catalog {
             .unwrap_or(false)
     }
 
-    /// The column index of *another* table whose file an index on
-    /// `table.column` would share, as `(table, column)`, or `None` when the
-    /// file name is free. Column indexes live in `{table}_{column}.idx`, so
-    /// `a`.`b_c` and `a_b`.`c` both map to `a_b_c.idx`; two indexes in one
-    /// file overwrite each other's tree and a drop of either table deletes
-    /// both (ENG-9349). Callers that create several objects in one statement
-    /// (a `type` with `unique` fields) check every index first, so the
-    /// statement is refused before anything is created.
+    /// The existing table whose heap file a new table `table` would share
+    /// on a case-insensitive file system: one whose name differs from
+    /// `table` only in letter case. `None` when there is none, or when the
+    /// only match is `table` itself (that is "already exists").
+    pub fn table_file_conflict(&self, table: &str) -> Option<&str> {
+        self.tables
+            .iter()
+            .map(|other| other.schema.table_name.as_str())
+            .find(|other| *other != table && same_file_name(other, table))
+    }
+
+    /// The column index whose file an index on `table.column` would share,
+    /// as `(table, column)`, or `None` when the file name is free. Column
+    /// indexes live in `{table}_{column}.idx`, so `a`.`b_c` and `a_b`.`c`
+    /// both map to `a_b_c.idx` (ENG-9349), and `T_a.idx` and `T_A.idx` are
+    /// one file on a case-insensitive file system (ENG-9351), even for two
+    /// columns of one table. Two indexes in one file overwrite each other's
+    /// tree and a drop of either table deletes both. Callers that create
+    /// several objects in one statement (a `type` with `unique` fields)
+    /// check every index first, so the statement is refused before anything
+    /// is created.
     pub fn column_index_file_conflict(
         &self,
         table: &str,
         column: &str,
     ) -> Option<(String, String)> {
         let file = column_index_file_name(table, column);
-        self.tables
-            .iter()
-            .filter(|other| other.schema.table_name != table)
-            .find_map(|other| {
-                other
-                    .indexed_column_names()
-                    .into_iter()
-                    .find(|other_col| {
-                        column_index_file_name(&other.schema.table_name, other_col) == file
-                    })
-                    .map(|other_col| (other.schema.table_name.clone(), other_col))
-            })
+        self.tables.iter().find_map(|other| {
+            let other_table = other.schema.table_name.as_str();
+            other
+                .indexed_column_names()
+                .into_iter()
+                .find(|other_col| {
+                    // The index itself, which `create_index_unique` treats as
+                    // a no-op, is not a conflict.
+                    !(other_table == table && other_col == column)
+                        && same_file_name(&column_index_file_name(other_table, other_col), &file)
+                })
+                .map(|other_col| (other_table.to_string(), other_col))
+        })
+    }
+
+    /// The refusal for a new table `table` declared with column indexes on
+    /// `columns`, or `None` when every index gets a file of its own: no
+    /// existing index uses its file, and neither does an earlier one in
+    /// `columns`. [`Self::create_table_with_indexes`] refuses with this
+    /// message before it logs anything; the PowQL executor asks first so a
+    /// `type` declaration is refused in its own error class.
+    pub fn declared_index_file_conflict(&self, table: &str, columns: &[&str]) -> Option<String> {
+        for (at, column) in columns.iter().enumerate() {
+            if let Some((other_table, other_col)) = self.column_index_file_conflict(table, column) {
+                return Some(column_index_file_conflict_message(
+                    table,
+                    column,
+                    &other_table,
+                    &other_col,
+                ));
+            }
+            let file = column_index_file_name(table, column);
+            if let Some(other) = columns[..at]
+                .iter()
+                .find(|other| same_file_name(&column_index_file_name(table, other), &file))
+            {
+                return Some(column_index_file_conflict_message(
+                    table, column, table, other,
+                ));
+            }
+        }
+        None
     }
 
     /// Refuse an index on `table.column` whose file another table's index
@@ -4876,18 +5158,39 @@ impl Catalog {
         }
     }
 
-    /// Log an error for every pair of column indexes that share one file.
-    /// Directories created before index creation refused such a pair
-    /// (ENG-9349) can hold one; the open goes ahead, because refusing would
+    /// Log an error for every pair of tables, and every pair of column
+    /// indexes, that share one file, exactly or in another letter case.
+    /// Directories created before creation refused such a pair (ENG-9349,
+    /// ENG-9351) can hold one; the open goes ahead, because refusing would
     /// strand data that is still readable, but the operator is told which
-    /// two indexes are involved so one can be dropped and re-created under a
-    /// table or column name that does not collide.
-    fn report_column_index_file_conflicts(&self) {
+    /// two are involved so one can be dropped and re-created under a name
+    /// that does not collide.
+    fn report_file_name_conflicts(&self) {
+        let mut heaps: FxHashMap<String, &str> = FxHashMap::default();
+        for tbl in &self.tables {
+            let name = tbl.schema.table_name.as_str();
+            match heaps.get(&name.to_ascii_lowercase()) {
+                Some(first) => {
+                    tracing::error!(
+                        first = %first,
+                        second = %name,
+                        "two tables share one heap file on a case-insensitive file system: \
+                         {first}.heap and {name}.heap differ only in letter case, so on macOS \
+                         and Windows both tables read and write one file. Export one table's \
+                         rows, drop it, and re-create it under a name that differs by more \
+                         than letter case"
+                    );
+                }
+                None => {
+                    heaps.insert(name.to_ascii_lowercase(), name);
+                }
+            }
+        }
         let mut owners: FxHashMap<String, (String, String)> = FxHashMap::default();
         for tbl in &self.tables {
             for col in tbl.indexed_column_names() {
                 let file = column_index_file_name(&tbl.schema.table_name, &col);
-                match owners.get(&file) {
+                match owners.get(&file.to_ascii_lowercase()) {
                     Some((first_table, first_col)) => {
                         tracing::error!(
                             file = %file,
@@ -4895,7 +5198,8 @@ impl Catalog {
                             second = %format!("{}.{col}", tbl.schema.table_name),
                             "two column indexes share one index file: the index on \
                              {first_table}.{first_col} and the index on {}.{col} both use \
-                             {file}, so each overwrites the other's tree, lookups on either \
+                             {file} (names that differ only in letter case are one file on \
+                             macOS and Windows), so each overwrites the other's tree, lookups on either \
                              can answer from the other table, and dropping either table \
                              deletes both. Drop both indexes, then re-create the one you \
                              need; creating the other is refused while the names collide",
@@ -4903,7 +5207,10 @@ impl Catalog {
                         );
                     }
                     None => {
-                        owners.insert(file, (tbl.schema.table_name.clone(), col));
+                        owners.insert(
+                            file.to_ascii_lowercase(),
+                            (tbl.schema.table_name.clone(), col),
+                        );
                     }
                 }
             }
