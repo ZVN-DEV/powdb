@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-11",
+  "updated": "2026-12-12",
   "_README": [
     "This file is HAND-EDITED ONLY. No script writes to it.",
     "Each ratio enforces a structural property of PowDB that should not silently degrade.",
@@ -25,9 +25,9 @@
     "update_by_pk_over_powql_point": {
       "numerator": "update_by_pk",
       "denominator": "powql_point",
-      "ceiling": 6.75,
-      "observed_at_last_edit": 5.761,
-      "meaning": "An indexed update should be within a small multiple of an indexed read. Previous ceiling was 15000 (pre-FASTPATH, when update_by_pk was an O(N) full-rescan). Mission C Phase 14 (update_pk prepared fast path) landed the Update(IndexScan) fold and collapsed the ratio from ~9130x to 1.218x (1596ns / 1311ns). Tightened 15000 -> 2.0 to lock in the structural win \u2014 any future regression that loses the Update(IndexScan) fold will blow past this instantly. bench.yml run 48903493007 at e5cb480 (v0.31.0 candidate): 1490ns / 259ns = 5.761x. Denominator shrinkage: lane C (ENG-8083) gave powql_point a first-class point-lookup fast path, 1359ns -> 259ns (-80.97%) against the same-instance v0.30.0 control, while update_by_pk also got faster (2049ns -> 1490ns, -27.28%) but keeps its WAL append and index maintenance. Lane C's own run 48863147418 measured 5.715x. Relaxed 2.0 -> 6.75 with ~17% headroom. Losing the Update(IndexScan) fold (historically ~9130x) still fails it instantly."
+      "ceiling": 14.0,
+      "observed_at_last_edit": 11.513,
+      "meaning": "An indexed update should be within a small multiple of an indexed read. Previous ceiling was 15000 (pre-FASTPATH, when update_by_pk was an O(N) full-rescan). Mission C Phase 14 (update_pk prepared fast path) landed the Update(IndexScan) fold and collapsed the ratio from ~9130x to 1.218x (1596ns / 1311ns). Tightened 15000 -> 2.0 to lock in the structural win \u2014 any future regression that loses the Update(IndexScan) fold will blow past this instantly. bench.yml run 48903493007 at e5cb480 (v0.31.0 candidate): 1490ns / 259ns = 5.761x. Denominator shrinkage: lane C (ENG-8083) gave powql_point a first-class point-lookup fast path, 1359ns -> 259ns (-80.97%) against the same-instance v0.30.0 control, while update_by_pk also got faster (2049ns -> 1490ns, -27.28%) but keeps its WAL append and index maintenance. Lane C's own run 48863147418 measured 5.715x. Relaxed 2.0 -> 6.75 with ~17% headroom. Losing the Update(IndexScan) fold (historically ~9130x) still fails it instantly. bench.yml run 48934875976 at 709f6ca (v0.31.0 candidate after lane E #302, same-instance control v0.30.0 2d8bcc5): 1936ns / 168ns = 11.513x. Denominator shrinkage again: lane E's zero-init pread, compact int B+tree nodes and flat row decode took powql_point 1777ns -> 168ns (-90.54%) against the same-instance control, while update_by_pk also got faster (absolute gate -43.27%) but keeps its WAL append and index maintenance. The review run 48927064957 on the lane E head measured 12.283x and the author's run 10.436x. Relaxed 6.75 -> 14.0, ~14% headroom over the highest observation. Losing the Update(IndexScan) fold (historically ~9130x) still fails it instantly; the absolute gate on update_by_pk (20%) remains the regression detector."
     },
     "insert_single_over_btree_lookup": {
       "numerator": "insert_single",
