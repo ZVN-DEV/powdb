@@ -481,10 +481,10 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 /// its record is appended (ENG-9348). Only a log written by an earlier build
 /// breaks the precondition. Such a build logged a required column before
 /// `alter_table_add_column` refused it for a table that had rows, and left the
-/// handle usable. That record changed nothing. The ALTER rule below skips it
-/// when a later ALTER of the table follows. For the table's last ALTER,
-/// `refused_add_required_column` distinguishes it from an accepted ADD whose
-/// catalog save failed and whose handle also remained usable.
+/// handle usable. It also kept the handle usable after an accepted ADD's
+/// catalog save failed. A subsequent refusal then left *both* records absent
+/// from the catalog. See `recover_required_add_prefix` for the earlier ADDs
+/// and `refused_add_required_column` for the last.
 ///
 /// - When the catalog names a table whose last create or drop record in the
 ///   log is a create, it already describes that last instance, and its heap
@@ -494,9 +494,9 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 ///   like any other table's. Replaying them instead deleted that heap and its
 ///   index files and rebuilt the table from the create record alone, without
 ///   its indexes.
-/// - An ALTER record that a later ALTER record of the same table follows is
-///   moot: its statement finished, so its heap rewrite and barrier stamp are
-///   on disk and the catalog reflects it. The replay arms decide "already
+/// - Apart from that legacy exception, an ALTER record that a later ALTER
+///   of the same table follows is moot: its heap rewrite and barrier stamp
+///   are on disk and the catalog reflects it. The replay arms decide "already
 ///   applied" by whether the catalog has the column, which describes the
 ///   catalog's last schema, not the schema at this record. After `add x`,
 ///   `drop x`, `add x` in one log the catalog has `x` at the drop, so replay
@@ -566,11 +566,30 @@ fn moot_table_records(
         return None;
     }
     let mut moot = vec![false; records.len()];
+    let mut alter_prefixes: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for (index, rec) in records.iter().enumerate() {
         let Some(name) = wal_record_table_name(rec) else {
             continue;
         };
         let dropped_later = last_drop.get(name).is_some_and(|&dropped| dropped > index);
+        // Keep only the surviving instance's earlier ALTERs and intervening
+        // row records, grouped by final ALTER. No per-ADD suffix scans.
+        if let Some(&last) = last_alter
+            .get(name)
+            .filter(|&&last| !dropped_later && index < last)
+        {
+            match rec.record_type {
+                WalRecordType::DdlAddColumn | WalRecordType::DdlDropColumn => {
+                    alter_prefixes.entry(last).or_default().push(index);
+                }
+                WalRecordType::Insert | WalRecordType::Update | WalRecordType::Delete => {
+                    if let Some(prefix) = alter_prefixes.get_mut(&last) {
+                        prefix.push(index);
+                    }
+                }
+                _ => {}
+            }
+        }
         moot[index] = match rec.record_type {
             WalRecordType::DdlCreateTable | WalRecordType::DdlDropTable => {
                 last_create.contains_key(name) || unfinished.get(name) == Some(&index)
@@ -585,6 +604,7 @@ fn moot_table_records(
     unfinished_creates.sort_unstable();
     Some(MootRecords {
         moot,
+        alter_prefixes,
         unfinished_creates,
     })
 }
@@ -593,6 +613,8 @@ fn moot_table_records(
 struct MootRecords {
     /// Per record: replay passes over it.
     moot: Vec<bool>,
+    /// Final ALTER index -> previous ALTERs and row writes of that instance.
+    alter_prefixes: FxHashMap<usize, Vec<usize>>,
     /// The create records among them that replay rolls back, in log order.
     /// Each one's table is absent after replay, so the heap and index files
     /// its statement may have written before the crash are removed.
@@ -626,6 +648,151 @@ struct MootRecords {
 /// skips it before asking (see `refused_add_required_column`).
 fn alter_rewrite_reached_disk(heap: &HeapFile, lsn: u64) -> bool {
     lsn > 0 && heap.all_pages_at_min_lsn(lsn)
+}
+
+/// v0.30 logged an ADD's position from the *in-memory* schema, even when it
+/// then refused the ADD. Between two missing required ADDs, an advance of
+/// one position means the first was accepted; an unchanged position means
+/// refusal. Check the barrier and the intervening committed rows too: a
+/// position alone is not proof (storage callers supply it themselves).
+///
+/// Only a suffix absent from the catalog can be pending. Stop at a reflected
+/// ALTER; in particular, never resurrect an ADD superseded by a DROP. These
+/// earlier records stay moot for physical redo: required ADDs never backfill
+/// and the accepted ones already stamped the heap. The final ALTER still
+/// goes through normal replay, with the correct input schema.
+fn recover_required_add_prefix(
+    tbl: &mut Table,
+    records: &[WalRecord],
+    committed: &[bool],
+    prefix: &[usize],
+    last: &WalRecord,
+) -> io::Result<()> {
+    use WalRecordType::{DdlAddColumn, DdlDropColumn, Insert, Update};
+    let table = tbl.schema.table_name.clone();
+    let invalid = |why: &str| {
+        StorageError::WalReplay(format!(
+            "table '{table}': cannot recover ALTER sequence ending at LSN {}: {why}",
+            last.lsn
+        ))
+    };
+    let mut names: rustc_hash::FxHashSet<_> =
+        tbl.schema.columns.iter().map(|c| c.name.clone()).collect();
+    let stamp = (tbl.heap.first_data_page() != 0).then(|| tbl.heap.page_lsn(0));
+    let mut pending = Vec::new();
+    let mut rewrites = 0;
+    let mut anchor = None;
+    let mut cancelled = false;
+    let mut unmatched = false;
+    let mut seen = rustc_hash::FxHashSet::default();
+    let earlier = prefix
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, &index)| (i, &records[index]));
+    for (offset, rec) in std::iter::once((prefix.len(), last)).chain(earlier) {
+        let (name, add) = match rec.record_type {
+            DdlAddColumn => {
+                let (_, col) = decode_ddl_alter_add_column(&rec.data)
+                    .ok_or_else(|| invalid("malformed ADD"))?;
+                (col.name.clone(), Some(col))
+            }
+            DdlDropColumn => {
+                let (_, name) = decode_ddl_alter_drop_column(&rec.data)
+                    .ok_or_else(|| invalid("malformed DROP"))?;
+                (name, None)
+            }
+            _ => continue,
+        };
+        let reflected = names.contains(&name) == add.is_some();
+        if let Some(anchor) = &anchor {
+            // A matching catalog can predate both ADD x and DROP x.
+            // If another column's final change is missing too, even a
+            // stamped DROP does not settle its layout (ADD x, ADD y,
+            // DROP x). Ignore paired changes such as ADD/DROP/re-ADD.
+            if anchor == &name {
+                cancelled |= !reflected;
+            } else if seen.insert(name) {
+                unmatched |= !reflected;
+            }
+            if cancelled && unmatched {
+                return Err(invalid("a repeated column name masks another layout change").into());
+            }
+        } else if reflected {
+            // A stale catalog can also match an unfinished DROP or a
+            // refused re-ADD. Its heap must cover the apparent change.
+            if stamp.is_some_and(|lsn| lsn < rec.lsn) {
+                return Err(invalid("ALTER not covered by the heap barrier").into());
+            }
+            anchor = Some(name);
+        } else if let Some(col) = add.filter(|col| col.required) {
+            pending.push((offset, col));
+        } else {
+            rewrites += 1;
+        }
+    }
+    if pending.len() + rewrites < 2 {
+        return Ok(());
+    }
+    // The normal last-ALTER path can settle one incomplete heap rewrite,
+    // but it cannot know the input layout of a chain of missing changes.
+    if rewrites != 0 {
+        return Err(invalid("unresolved layout change between ALTERs").into());
+    }
+    pending.reverse();
+    let mut barrier = None;
+    let mut changed = false;
+    for pair in pending.windows(2) {
+        let (start, col) = &pair[0];
+        let (end, next) = &pair[1];
+        let lsn = records[prefix[*start]].lsn;
+        if usize::from(col.position) != tbl.schema.columns.len() || names.contains(&col.name) {
+            return Err(invalid("inconsistent column position or name").into());
+        }
+        if usize::from(next.position) == tbl.schema.columns.len() + 1 {
+            names.insert(col.name.clone());
+            tbl.schema.columns.push(col.clone());
+            changed = true;
+            barrier = Some(lsn);
+        } else if next.position != col.position || stamp == Some(lsn) {
+            return Err(invalid("column positions disagree with the heap barrier").into());
+        }
+        for &index in &prefix[start + 1..*end] {
+            let rec = &records[index];
+            if !committed[index] || !matches!(rec.record_type, Insert | Update) {
+                continue;
+            }
+            if changed {
+                tbl.refresh_layout();
+                changed = false;
+            }
+            let (_, _, bytes) = decode_wal_payload_ref(&rec.data)
+                .ok_or_else(|| invalid("malformed intervening row"))?;
+            if !tbl.row_layout().fits_encoded_row(bytes) {
+                return Err(invalid("incompatible intervening row layout").into());
+            }
+        }
+    }
+    if names.contains(&pending[pending.len() - 1].1.name) {
+        return Err(invalid("duplicate column after accepted ADD").into());
+    }
+    if barrier.is_some() && stamp != barrier && stamp != Some(last.lsn) {
+        return Err(invalid("missing heap barrier for earlier ADD").into());
+    }
+    if changed {
+        tbl.refresh_layout();
+    }
+    if barrier.is_some() && stamp == barrier {
+        // A later refusal has no barrier of its own. Even if it ends the
+        // log, check already-flushed rows before a typed index rebuild.
+        // Scan once for the entire chain, never once per refused ADD.
+        for row in tbl.heap.scan() {
+            if !tbl.row_layout().fits_encoded_row(&row?.1) {
+                return Err(invalid("incompatible flushed row layout").into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Built only on the first required ADD missing from the local catalog.
@@ -1650,6 +1817,27 @@ impl Catalog {
         let mut deferred: Vec<DeferredUpdate> = Vec::new();
         let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
         let moot = moot_table_records(records, catalog_is_current, &self.name_to_slot);
+        if let Some(moot) = &moot {
+            for (&last, prefix) in &moot.alter_prefixes {
+                let rec = &records[last];
+                // A missing CREATE as well as multiple ALTERs leaves no
+                // catalog anchor. Do not let CREATE truncate the heap
+                // before discovering that the intermediate layout is lost.
+                let name = wal_record_table_name(rec).expect("grouped by table name");
+                let slot = self.name_to_slot.get(name).ok_or_else(|| {
+                    StorageError::WalReplay(format!(
+                        "table '{name}': cannot recover ALTER sequence without a catalog schema"
+                    ))
+                })?;
+                recover_required_add_prefix(
+                    &mut self.tables[*slot],
+                    records,
+                    &committed_row_records,
+                    prefix,
+                    rec,
+                )?;
+            }
+        }
         let mut add_successors = None;
         let mut skipped_moot = 0usize;
         // Files of tables a drop record removed. See the DdlDropTable arm.

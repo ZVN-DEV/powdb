@@ -64,8 +64,12 @@ fn insert_committed(cat: &mut Catalog, id: i64) -> RowId {
 /// required column for a table with rows: the record in the log, and nothing
 /// else changed.
 fn log_refused_add_required_like_v030(cat: &mut Catalog) {
+    log_refused_column(cat, required_x());
+}
+
+fn log_refused_column(cat: &mut Catalog, column: ColumnDef) {
     assert!(cat.get_table("T").unwrap().heap.has_rows().unwrap());
-    let payload = encode_ddl_alter_add_column("T", &required_x());
+    let payload = encode_ddl_alter_add_column("T", &column);
     cat.wal
         .append(0, WalRecordType::DdlAddColumn, &payload)
         .unwrap();
@@ -300,6 +304,269 @@ fn accepted_v030_add_with_failed_catalog_save_keeps_new_rows_and_indexes() {
                 );
             }
             std::mem::forget(cat);
+        }
+    }
+}
+
+#[test]
+fn v030_another_refusal_does_not_hide_an_accepted_add() {
+    for flushed in [false, true] {
+        for persisted in [false, true] {
+            for after_refusal in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cat = create_t(dir.path());
+                cat.checkpoint().unwrap();
+                if persisted {
+                    cat.alter_table_add_column("T", required_x()).unwrap();
+                } else {
+                    accept_without_catalog_save_like_v030(&mut cat, required_x());
+                }
+                let mut expected = Vec::new();
+                for id in 1..=if after_refusal { 2 } else { 1 } {
+                    let mut row = t_row(id);
+                    row.push(Value::Int(id * 100));
+                    cat.insert("T", &row).unwrap();
+                    cat.commit_autocommit().unwrap();
+                    expected.push(row);
+                    if id == 1 {
+                        log_refused_column(&mut cat, col("y", TypeId::Int, true, 4));
+                    }
+                }
+                if flushed {
+                    cat.flush_checkpoint_state().unwrap();
+                }
+                let original = cat.wal.read_all().unwrap();
+                std::mem::forget(cat);
+
+                let heap = HeapFile::open_read_only(&dir.path().join("T.heap")).unwrap();
+                assert_eq!(heap.has_rows().unwrap(), flushed);
+                drop(heap);
+                let mut archives = 0;
+                for open in 1..=2 {
+                    let ctx = format!("flushed={flushed}, persisted={persisted}, after={after_refusal}, open={open}");
+                    let cat = Catalog::open_with_wal_archive(dir.path(), |_, records| {
+                        archives += 1;
+                        assert_eq!(records.len(), original.len());
+                        for (record, logged) in records.iter().zip(&original) {
+                            assert_eq!(record.lsn, logged.lsn);
+                            assert_eq!(record.record_type, logged.record_type);
+                            assert_eq!(record.data, logged.data);
+                        }
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                    assert_eq!(archives, 1, "{ctx}");
+                    assert_eq!(column_names(&cat), ["id", "note", "n", "x"], "{ctx}");
+                    assert_eq!(sorted_rows(&cat).unwrap(), expected, "{ctx}");
+                    for row in &expected {
+                        for (column, key) in [("id", &row[0]), ("n", &row[2])] {
+                            assert_eq!(
+                                cat.index_lookup("T", column, key).unwrap().as_ref(),
+                                Some(row),
+                                "{ctx}"
+                            );
+                        }
+                    }
+                    std::mem::forget(cat);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v030_multiple_refusals_leave_the_original_layout() {
+    for flushed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = create_t(dir.path());
+        insert_committed(&mut cat, 1);
+        cat.checkpoint().unwrap();
+        log_refused_add_required_like_v030(&mut cat);
+        insert_committed(&mut cat, 2);
+        log_refused_column(&mut cat, col("y", TypeId::Int, true, 3));
+        insert_committed(&mut cat, 3);
+        if flushed {
+            cat.flush_checkpoint_state().unwrap();
+        }
+        std::mem::forget(cat);
+        reopen_twice_expecting_old_schema(dir.path(), &[1, 2, 3], "two refused ADDs");
+    }
+}
+
+#[test]
+fn v030_add_history_is_scoped_to_the_surviving_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    accept_without_catalog_save_like_v030(&mut cat, required_x());
+    let mut row = t_row(1);
+    row.push(Value::Int(10));
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    log_refused_column(&mut cat, col("y", TypeId::Int, true, 4));
+    cat.drop_table("T").unwrap();
+    cat.create_table(t_schema()).unwrap();
+    cat.create_index_unique("T", "id", true).unwrap();
+    cat.create_index("T", "n").unwrap();
+    insert_committed(&mut cat, 2);
+    log_refused_add_required_like_v030(&mut cat);
+    std::mem::forget(cat);
+    reopen_twice_expecting_old_schema(dir.path(), &[2], "reused table and column names");
+}
+
+#[test]
+fn v030_multiple_accepted_adds_survive_refusals_and_an_archive_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    accept_without_catalog_save_like_v030(&mut cat, required_x());
+    accept_without_catalog_save_like_v030(&mut cat, col("y", TypeId::Str, true, 4));
+    let mut row = t_row(1);
+    row.extend([Value::Int(10), Value::Str("kept".into())]);
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    for name in ["z", "w"] {
+        log_refused_column(&mut cat, col(name, TypeId::Int, true, 5));
+    }
+    std::mem::forget(cat);
+
+    let wal = dir.path().join(WAL_FILE);
+    let original = fs::read(&wal).unwrap();
+    let error =
+        Catalog::open_with_wal_archive(dir.path(), |_, _| Err(io::Error::other("archive stopped")))
+            .err()
+            .expect("archive failure must abort open");
+    assert!(error.to_string().contains("archive stopped"), "{error}");
+    assert_eq!(fs::read(&wal).unwrap(), original);
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_eq!(column_names(&cat), ["id", "note", "n", "x", "y"]);
+    assert_eq!(sorted_rows(&cat).unwrap(), [row]);
+}
+
+#[test]
+fn v030_a_completed_heap_rewrite_can_mask_another_missing_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    let catalog = dir.path().join(CATALOG_FILE);
+    let original = fs::read(&catalog).unwrap();
+    accept_without_catalog_save_like_v030(&mut cat, required_x());
+    accept_without_catalog_save_like_v030(&mut cat, col("y", TypeId::Int, true, 4));
+    let mut row = t_row(1);
+    row.extend([Value::Int(10), Value::Int(20)]);
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    cat.alter_table_drop_column("T", "x").unwrap();
+    // The heap has y, but the stale catalog already lacks x. Even the
+    // DROP's own barrier cannot prove its catalog save succeeded.
+    fs::write(&catalog, original).unwrap();
+    std::mem::forget(cat);
+    let wal = dir.path().join(WAL_FILE);
+    let before = fs::read(&wal).unwrap();
+    let error = Catalog::open(dir.path()).err().expect("must refuse replay");
+    assert!(
+        error.to_string().contains("cannot recover ALTER sequence"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), before);
+}
+
+#[test]
+fn v030_refused_readd_is_not_proof_that_the_drop_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.alter_table_add_column("T", required_x()).unwrap();
+    let mut row = t_row(1);
+    row.push(Value::Int(10));
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    cat.checkpoint().unwrap();
+    let catalog = dir.path().join(CATALOG_FILE);
+    let before_drop = fs::read(&catalog).unwrap();
+    cat.alter_table_drop_column("T", "x").unwrap();
+    // v0.30 kept running with the narrower heap but the old catalog.
+    fs::write(&catalog, before_drop).unwrap();
+    log_refused_add_required_like_v030(&mut cat);
+    std::mem::forget(cat);
+    let wal = dir.path().join(WAL_FILE);
+    let original = fs::read(&wal).unwrap();
+    let error = Catalog::open(dir.path()).err().expect("must refuse replay");
+    assert!(
+        error.to_string().contains("cannot recover ALTER sequence"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&wal).unwrap(), original);
+}
+
+#[test]
+fn unresolved_v030_alter_sequences_keep_the_wal_and_skip_archiving() {
+    for flushed in [false, true] {
+        for conflict in ["row", "position", "rewrite", "drop added column", "heap"] {
+            if conflict == "heap" && !flushed {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut cat = create_t(dir.path());
+            cat.checkpoint().unwrap();
+            accept_without_catalog_save_like_v030(&mut cat, required_x());
+            let mut row = t_row(1);
+            row.push(Value::Int(10));
+            let rid = cat.insert("T", &row).unwrap();
+            cat.commit_autocommit().unwrap();
+            if conflict == "heap" {
+                // Same slot and LSN as the new-layout WAL insert, but the
+                // flushed bytes contradict it. Physical redo would skip it.
+                let old = crate::row::encode_row(&t_schema(), &t_row(1));
+                cat.get_table_mut("T")
+                    .unwrap()
+                    .heap
+                    .update(rid, &old)
+                    .unwrap();
+            }
+            if flushed {
+                cat.flush_checkpoint_state().unwrap();
+            }
+            if conflict == "row" {
+                let old = crate::row::encode_row(&t_schema(), &t_row(1));
+                cat.wal
+                    .append(
+                        0,
+                        WalRecordType::Update,
+                        &encode_wal_payload("T", rid, &old),
+                    )
+                    .unwrap();
+            }
+            if matches!(conflict, "rewrite" | "drop added column") {
+                // DROP could already have rewritten the heap, or not. The
+                // recorded schema alone is not a safe input to either path.
+                let name = if conflict == "rewrite" { "n" } else { "x" };
+                cat.wal
+                    .append(
+                        0,
+                        WalRecordType::DdlDropColumn,
+                        &encode_ddl_alter_drop_column("T", name),
+                    )
+                    .unwrap();
+                cat.wal.flush().unwrap();
+            } else {
+                let position = if conflict == "position" { 3 } else { 4 };
+                log_refused_column(&mut cat, col("y", TypeId::Int, true, position));
+            }
+            std::mem::forget(cat);
+
+            let wal = dir.path().join(WAL_FILE);
+            let before = fs::read(&wal).unwrap();
+            for _ in 1..=2 {
+                let error =
+                    Catalog::open_with_wal_archive(dir.path(), |_, _| panic!("must not archive"))
+                        .err()
+                        .expect("must refuse replay");
+                assert!(
+                    error.to_string().contains("cannot recover ALTER sequence"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&wal).unwrap(), before);
+            }
         }
     }
 }
