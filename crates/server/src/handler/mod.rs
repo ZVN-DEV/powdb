@@ -955,6 +955,10 @@ async fn serve_connection<R, W>(
                     || (pending_messages.is_empty()
                         && !complete_frame_buffered(&wire_read_buffer)
                         && !complete_frame_buffered(reader.buffer()))
+                    // Stop admitting work inside a busy pipeline, too. Break
+                    // only this batch so its WAL ticket and replies settle
+                    // before the outer loop sends the shutdown notice.
+                    || shutdown_requested(shutdown_rx)
                 {
                     break;
                 }

@@ -431,14 +431,14 @@ async fn test_graceful_shutdown_reaches_a_flooding_connection() {
             .execute_powql("type F { required id: int }")
             .unwrap();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let addr = start_single_conn_server(
-            engine,
-            None,
-            Duration::from_secs(30),
-            Duration::from_secs(5),
-            shutdown_rx,
-            None,
-        )
+        let (addr, handler) = InprocServer {
+            shutdown_rx: Some(shutdown_rx),
+            single_conn: true,
+            idle_timeout: Duration::from_secs(30),
+            query_timeout: Duration::from_secs(5),
+            ..Default::default()
+        }
+        .start(engine)
         .await;
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -471,10 +471,11 @@ async fn test_graceful_shutdown_reaches_a_flooding_connection() {
         }
         shutdown_tx.send(true).unwrap();
 
+        let mut drained = 0usize;
         let outcome = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match read_message(&mut rd).await {
-                    Some(Message::Pong) | Some(Message::ResultScalar { .. }) => continue,
+                    Some(Message::Pong) | Some(Message::ResultScalar { .. }) => drained += 1,
                     other => return other,
                 }
             }
@@ -482,7 +483,10 @@ async fn test_graceful_shutdown_reaches_a_flooding_connection() {
         .await;
         writer.abort();
         match outcome {
-            Err(_) => panic!("{flood}: a flooding connection never saw the shutdown"),
+            Err(_) => panic!(
+                "{flood}: shutdown timed out after {drained} further replies; handler finished: {}",
+                handler.is_finished()
+            ),
             Ok(None) => {}
             Ok(Some(Message::Error { message }))
             | Ok(Some(Message::ErrorWithClass { message, .. })) => assert!(
