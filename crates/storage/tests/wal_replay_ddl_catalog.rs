@@ -11,7 +11,8 @@
 //! catalog naming the old instance while acknowledged rows went to the new
 //! one, and recovery replayed them onto the old schema. The statement's
 //! outcome is uncertain, so it now poisons the handle, the handle refuses
-//! further DDL, and the next open settles the statement from the log. For an
+//! further DDL, and the next open settles the statement from the log (a
+//! create whose catalog write never landed is rolled back, ENG-9346). For an
 //! ALTER the heap rewrite is already on disk when the catalog write fails, so
 //! replay has to decode the rows with the new layout instead of rewriting
 //! them again.
@@ -216,8 +217,12 @@ fn failed_catalog_writes_on_drop_then_create_recover_the_new_schema() {
     );
 }
 
+/// The catalog write is a create's commit point (ENG-9346): the create record
+/// carries no indexes, so building the table from it alone would bring back
+/// `type T { unique ... }` without its unique index. The next open rolls the
+/// failed create back, and the retried create succeeds.
 #[test]
-fn a_failed_catalog_write_on_create_recovers_the_create_from_the_log() {
+fn a_failed_catalog_write_on_create_rolls_the_create_back() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut cat = Catalog::create(dir.path()).unwrap();
@@ -229,6 +234,9 @@ fn a_failed_catalog_write_on_create_recovers_the_create_from_the_log() {
         std::mem::forget(cat); // kill -9
     }
     let mut cat = reopen(dir.path(), "after the failed create");
+    assert!(cat.schema("T").is_none(), "the failed create came back");
+    assert!(!dir.path().join("T.heap").exists());
+    cat.create_table(schema_v2("T")).unwrap();
     assert_eq!(columns(&cat, "T"), vec!["tag", "id", "score"]);
     assert_eq!(rows(&cat, "T").expect("scan"), Vec::<Vec<Value>>::new());
     cat.insert("T", &row_v2(7)).unwrap();

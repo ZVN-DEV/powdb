@@ -12,6 +12,58 @@ use crate::types::*;
 use std::io;
 use std::path::Path;
 
+/// The file a schema change builds a table's new heap in, beside
+/// `{table}.heap`, before renaming it over that file (see
+/// `Table::rewrite_rows_for_schema_change`). A copy still here was left by a
+/// crash or a failure before the rename and holds nothing recovery needs.
+pub(crate) fn rewrite_heap_file_name(table: &str) -> String {
+    format!("{table}.heap.rewrite")
+}
+
+/// Where a test can stop a schema-change rewrite. See
+/// [`fail_schema_rewrite_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum SchemaRewriteStage {
+    /// After this many rows were written to the new heap, before it is
+    /// padded, stamped and flushed.
+    AfterRows(usize),
+    /// After the new heap is complete and synced, before the rename.
+    BeforeRename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCHEMA_REWRITE_FAILPOINT: std::cell::Cell<Option<SchemaRewriteStage>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Make the next schema-change rewrite on this thread fail at `stage`, once.
+#[cfg(test)]
+pub(crate) fn fail_schema_rewrite_at(stage: Option<SchemaRewriteStage>) {
+    SCHEMA_REWRITE_FAILPOINT.with(|failpoint| failpoint.set(stage));
+}
+
+#[cfg(test)]
+fn schema_rewrite_failpoint(stage: SchemaRewriteStage) -> io::Result<()> {
+    SCHEMA_REWRITE_FAILPOINT.with(|failpoint| {
+        if failpoint.get() == Some(stage) {
+            failpoint.set(None);
+            Err(io::Error::other(format!(
+                "injected schema rewrite failure at {stage:?}"
+            )))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn schema_rewrite_failpoint(_stage: SchemaRewriteStage) -> io::Result<()> {
+    Ok(())
+}
+
 /// Put the table's name and file into an error raised while opening its heap.
 ///
 /// `HeapFile::open` verifies every page, and a rotted one comes back as
@@ -984,9 +1036,9 @@ impl Table {
 
     /// Rewrite every live heap row to match a new schema shape.
     ///
-    /// This is the backfill path for `ALTER TABLE ADD COLUMN`. Before
-    /// this existed, the catalog happily swapped the schema in memory
-    /// and left old rows on disk with the OLD variable-column offset
+    /// This is the backfill path for `ALTER TABLE ADD COLUMN` and `DROP
+    /// COLUMN`. Before this existed, the catalog happily swapped the schema in
+    /// memory and left old rows on disk with the OLD variable-column offset
     /// table layout. Any subsequent `decode_row` then panicked with
     /// `range end index X out of range` because the decoder reads
     /// `n_var + 1` offsets using the NEW schema.
@@ -998,13 +1050,39 @@ impl Table {
     /// columns that did not exist in the old schema (use
     /// `Value::Empty` for optional adds).
     ///
-    /// Rewrites every row via `HeapFile::update`, which may move the
-    /// row to a new page when the new encoding is larger. Any secondary
-    /// indexes are rebuilt from scratch at the end because their
-    /// `RowId` pointers can become stale during the rewrite.
+    /// # Crash safety (ENG-9350)
     ///
-    /// Not on any hot path — ALTER is a rare administrative op, so this
-    /// intentionally prefers simplicity (collect snapshot → rewrite →
+    /// The rows are never written back into the table's own heap file. They
+    /// go into a new heap file beside it ([`rewrite_heap_file_name`]), which
+    /// is padded, stamped with `barrier_lsn`, flushed and synced, and then
+    /// renamed over `{table}.heap`. The rename is the commit point: on disk
+    /// the table is either the old file, untouched, or the new one, complete,
+    /// every page of it at `barrier_lsn`. Rewriting in place had three ways to
+    /// leave rows in two layouts that recovery could not tell apart:
+    ///
+    /// - each row's old overflow chain was freed right after the row, and a
+    ///   later row's new chain could take those pages. Chain pages go straight
+    ///   to disk while rewritten data pages wait in the dirty buffer, so a
+    ///   crash left old rows on disk pointing at another value's bytes;
+    /// - the dirty-page budget could spill rewritten pages mid-rewrite,
+    ///   without the barrier stamp;
+    /// - a crash during the final flush left some pages written and some not.
+    ///
+    /// A failure before the rename removes the new file and leaves this table
+    /// on its old heap and its dirty pages, so a failed replay of the ALTER
+    /// leaves the directory exactly as recoverable as it found it.
+    ///
+    /// Every row gets a new `RowId`, so secondary indexes are rebuilt from the
+    /// new heap at the end. Rewriting in place could already move rows.
+    ///
+    /// With a WAL (`barrier_lsn > 0`) the new heap is padded with empty pages
+    /// to at least the old heap's page count, so every page id a WAL record
+    /// logged before the ALTER names exists in it and carries the barrier LSN:
+    /// replay skips those records instead of redoing old-layout rows onto it
+    /// (see [`HeapFile::pad_with_empty_data_pages`]).
+    ///
+    /// Not on any hot path. ALTER is a rare administrative op, so this
+    /// intentionally prefers simplicity (collect snapshot, write a new heap,
     /// rebuild indexes) over any of the fast-path tricks used by
     /// insert/update/delete.
     pub(crate) fn rewrite_rows_for_schema_change(
@@ -1012,13 +1090,12 @@ impl Table {
         old_schema: &Schema,
         fill_values: &[Value],
         data_dir: &Path,
+        barrier_lsn: u64,
     ) -> io::Result<()> {
         debug_assert_eq!(fill_values.len(), self.schema.columns.len());
 
-        // Snapshot every live (rid, old_bytes) pair up front. We can't
-        // mutate `self.heap` while iterating it, and the rewrite grows
-        // every row (+2 bytes of offset table at minimum), so in-place
-        // updates are not guaranteed.
+        // Snapshot every live row up front. The scan sees the hot page and the
+        // dirty buffer, so committed rows not yet on disk are included.
         let snapshot: Vec<(RowId, Vec<u8>)> = self.heap.scan().collect::<io::Result<_>>()?;
 
         // Map from old column index → new column index, or `None` if
@@ -1033,16 +1110,16 @@ impl Table {
             .map(|c| self.schema.column_index(&c.name))
             .collect();
 
-        // Phase 1 (immutable reads): reassemble each old row to its logical
-        // values, mapping columns into the new shape, and gather any overflow
-        // chain it referenced. A v2 (spilled) old row MUST be reassembled via
-        // `decode_row_v2` -- a v1-only `decode_row` reads its spilled columns as
-        // `Empty` and the ALTER would silently drop the out-of-line value (P1).
-        // We use the OLD schema's layout because `self.row_layout` already
-        // reflects the NEW schema.
+        // Phase 1 (reads of the old heap only): reassemble each old row to its
+        // logical values, mapping columns into the new shape. A v2 (spilled)
+        // old row MUST be reassembled via `decode_row_v2` -- a v1-only
+        // `decode_row` reads its spilled columns as `Empty` and the ALTER
+        // would silently drop the out-of-line value (P1). We use the OLD
+        // schema's layout because `self.row_layout` already reflects the NEW
+        // schema. Nothing is written anywhere until every row has decoded.
         let old_layout = RowLayout::new(old_schema);
-        let mut rewritten: Vec<(RowId, Vec<Value>, Vec<u32>)> = Vec::with_capacity(snapshot.len());
-        for (rid, old_bytes) in &snapshot {
+        let mut rewritten: Vec<Vec<Value>> = Vec::with_capacity(snapshot.len());
+        for (_rid, old_bytes) in &snapshot {
             let old_row = if crate::row::row_is_v2(old_bytes) {
                 crate::row::decode_row_v2(old_schema, &old_layout, old_bytes, |stub| {
                     self.heap.read_overflow_value(stub).map_err(io::Error::from)
@@ -1050,19 +1127,6 @@ impl Table {
             } else {
                 decode_row(old_schema, old_bytes)
             };
-            // Chain pages the old row referenced (empty for inline rows). Freed
-            // after the rewrite so the ALTER does not leak the old out-of-line
-            // values.
-            let mut old_pages: Vec<u32> = Vec::new();
-            if crate::row::row_is_v2(old_bytes) {
-                let mut heads: Vec<u32> = Vec::new();
-                crate::row::for_each_stub(old_schema, &old_layout, old_bytes, |_c, stub| {
-                    heads.push(stub.first_page);
-                });
-                for h in heads {
-                    old_pages.extend(self.heap.overflow_chain_pages(h)?);
-                }
-            }
             // Start from the caller-supplied defaults for the new shape, then
             // overwrite with whatever the old row had. Dropped columns are
             // skipped (their value has nowhere to go in the new row).
@@ -1072,14 +1136,72 @@ impl Table {
                     new_row[new_idx] = val;
                 }
             }
-            rewritten.push((*rid, new_row, old_pages));
+            rewritten.push(new_row);
         }
+        drop(snapshot);
 
-        // Phase 2 (mutations): re-encode each row into the new shape and write
-        // it back. A row whose surviving values still exceed the inline cap
-        // re-spills through `encode_row_spilling` (writing fresh chains), so a
-        // large value survives ALTER; then the old chain is freed.
-        for (rid, new_row, old_pages) in rewritten {
+        self.swap_in_rewritten_heap(rewritten, data_dir, barrier_lsn)?;
+        self.rebuild_indexes_for_new_schema(data_dir)
+    }
+
+    /// Write `rows` into a new heap file, make it durable, and rename it over
+    /// this table's heap file. See [`Self::rewrite_rows_for_schema_change`].
+    ///
+    /// On an error before the rename, the new file is removed and `self.heap`
+    /// is the old heap again, dirty pages and all. Once the rename has
+    /// happened, `self.heap` is the new heap even if the directory sync after
+    /// it fails: the file at the table's path is the new one either way.
+    fn swap_in_rewritten_heap(
+        &mut self,
+        rows: Vec<Vec<Value>>,
+        data_dir: &Path,
+        barrier_lsn: u64,
+    ) -> io::Result<()> {
+        let table = self.schema.table_name.clone();
+        let heap_path = data_dir.join(format!("{table}.heap"));
+        let new_path = data_dir.join(rewrite_heap_file_name(&table));
+        let old_pages = self.heap.num_pages();
+
+        // `create` truncates a file a crashed rewrite left behind.
+        let mut new_heap = HeapFile::create(&new_path)?;
+        new_heap.set_dirty_budget(self.heap.dirty_budget_handle());
+        // The row encoders spill through `self.heap`, so the new heap takes
+        // its place while it is filled.
+        let mut old_heap = std::mem::replace(&mut self.heap, new_heap);
+        let filled = self
+            .fill_rewritten_heap(rows, old_pages, barrier_lsn)
+            .and_then(|()| {
+                schema_rewrite_failpoint(SchemaRewriteStage::BeforeRename)?;
+                // Nothing maps the old file once it is replaced.
+                old_heap.disable_mmap();
+                std::fs::rename(&new_path, &heap_path)
+            });
+        if let Err(error) = filled {
+            let mut abandoned = std::mem::replace(&mut self.heap, old_heap);
+            abandoned.discard_dirty();
+            drop(abandoned);
+            let _ = std::fs::remove_file(&new_path);
+            return Err(error);
+        }
+        // The old file is unlinked; its unflushed pages are folded into the
+        // rows above and must not be written anywhere.
+        old_heap.discard_dirty();
+        drop(old_heap);
+        crate::catalog::sync_directory(data_dir)
+    }
+
+    /// Insert `rows` into `self.heap` (the new heap), pad it to `min_pages`,
+    /// stamp every page with `barrier_lsn`, and flush and sync it.
+    fn fill_rewritten_heap(
+        &mut self,
+        rows: Vec<Vec<Value>>,
+        min_pages: u32,
+        barrier_lsn: u64,
+    ) -> io::Result<()> {
+        for (written, new_row) in rows.into_iter().enumerate() {
+            // A row whose surviving values still exceed the inline cap
+            // re-spills through `encode_row_spilling`, writing a fresh chain in
+            // the new heap, so a large value survives ALTER.
             if crate::row::v1_encoded_len(&self.row_layout, &new_row)
                 <= crate::page::MAX_ROW_DATA_SIZE
             {
@@ -1090,22 +1212,34 @@ impl Table {
                     &mut self.encode_scratch,
                 );
                 let encoded = std::mem::take(&mut self.encode_scratch);
-                self.heap.update(rid, &encoded)?;
+                let inserted = self.heap.insert(&encoded);
                 self.encode_scratch = encoded;
+                inserted?;
             } else {
                 let encoded = self.encode_row_spilling(&new_row)?;
-                self.heap.update(rid, &encoded)?;
+                self.heap.insert(&encoded)?;
             }
-            // Free the old chain now that the row has been rewritten. Fresh
-            // chains for later rows may reuse these pages.
-            if !old_pages.is_empty() {
-                self.heap.release_overflow_pages(&old_pages);
-            }
+            schema_rewrite_failpoint(SchemaRewriteStage::AfterRows(written + 1))?;
         }
+        if barrier_lsn > 0 {
+            self.heap
+                .pad_with_empty_data_pages(min_pages, barrier_lsn)?;
+            self.heap.stamp_all_pages_min_lsn(barrier_lsn)?;
+        }
+        self.heap.flush()
+    }
 
+    /// Rebuild every secondary index after a schema change, resolving each
+    /// index's column by name in the new schema. Indexes on a column the new
+    /// schema no longer has are dropped from the table.
+    ///
+    /// [`Self::rewrite_rows_for_schema_change`] ends here. WAL replay calls it
+    /// alone for an ALTER whose new heap already reached disk, because that
+    /// heap's rows are already in the new layout.
+    pub(crate) fn rebuild_indexes_for_new_schema(&mut self, data_dir: &Path) -> io::Result<()> {
         // Rebuild every secondary index from the rewritten heap. The
         // in-memory btree is the source of truth for reads, and its
-        // RowId pointers may now be stale after the heap rewrite.
+        // RowId pointers are stale after the heap rewrite.
         if !self.indexed_cols.is_empty() {
             // Preserve per-index metadata (col_idx, col_name, is_int)
             // via fresh BTree instances. The old btrees are dropped

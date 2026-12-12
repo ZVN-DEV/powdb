@@ -1846,6 +1846,26 @@ fn replaying_a_create_table_that_cannot_be_created_refuses_the_open() {
         cat.wal
             .append(0, WalRecordType::DdlCreateTable, &payload)
             .expect("append create record");
+        // A row for the table after its create, so the create has to replay:
+        // a bare create the catalog never recorded is rolled back instead
+        // (see `moot_table_records`).
+        let mut row = Vec::new();
+        encode_row_into(
+            &ddl_guard_schema("Later"),
+            &[Value::Int(1), Value::Empty],
+            &mut row,
+        );
+        let insert = encode_wal_payload(
+            "Later",
+            RowId {
+                page_id: 1,
+                slot_index: 0,
+            },
+            &row,
+        );
+        cat.wal
+            .append(0, WalRecordType::Insert, &insert)
+            .expect("append insert record");
         cat.wal.flush().expect("flush create record");
         std::mem::forget(cat);
     }
@@ -2103,6 +2123,133 @@ fn an_auto_archive_hook_publishes_the_log_and_then_truncates_it() {
     );
 }
 
+/// Records every `tracing` event at WARN or above emitted on this thread.
+/// `tracing-subscriber` is not a dependency of this crate; see the same
+/// recorder in `lib.rs`.
+#[derive(Clone, Default)]
+struct RecordedEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl RecordedEvents {
+    fn messages(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl tracing::Subscriber for RecordedEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Render(String);
+        impl tracing::field::Visit for Render {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        let mut render = Render(format!("{}", event.metadata().level()));
+        event.record(&mut render);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(render.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// ENG-9349: a directory written before index creation refused colliding
+/// file names can already hold two column indexes in one file. Opening it
+/// must still succeed, and must log an error that names both indexes.
+#[test]
+fn open_reports_two_column_indexes_that_share_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |table: &str, column: &str| Schema {
+        table_name: table.into(),
+        columns: vec![ColumnDef {
+            name: column.into(),
+            type_id: TypeId::Int,
+            required: true,
+            position: 0,
+        }],
+    };
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema("a", "b_c")).unwrap();
+        cat.create_table(schema("a_b", "c")).unwrap();
+        cat.create_index_unique("a", "b_c", true).unwrap();
+        // What an older build allowed: bypass the catalog-level refusal.
+        let data_dir = cat.data_dir.clone();
+        cat.by_name_mut("a_b")
+            .unwrap()
+            .create_index_with_unique("c", &data_dir, true)
+            .unwrap();
+        cat.persist().unwrap();
+    }
+
+    for read_only in [false, true] {
+        let recorded = RecordedEvents::default();
+        let opened = tracing::subscriber::with_default(recorded.clone(), || {
+            if read_only {
+                Catalog::open_read_only(dir.path())
+            } else {
+                Catalog::open(dir.path())
+            }
+        });
+        let cat = opened.expect("a shared index file must not stop the open");
+        assert!(cat.has_index("a", "b_c") && cat.has_index("a_b", "c"));
+        drop(cat);
+        let reports: Vec<String> = recorded
+            .messages()
+            .into_iter()
+            .filter(|m| m.contains("share one index file"))
+            .collect();
+        assert_eq!(
+            reports.len(),
+            1,
+            "read_only={read_only}: want one report, got {reports:?}"
+        );
+        for expected in ["ERROR", "a_b_c.idx", "a.b_c", "a_b.c"] {
+            assert!(
+                reports[0].contains(expected),
+                "read_only={read_only}: {expected:?} missing from {}",
+                reports[0]
+            );
+        }
+    }
+
+    // A directory without a collision opens without the report.
+    let clean = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(clean.path()).unwrap();
+        cat.create_table(schema("a", "b_c")).unwrap();
+        cat.create_table(schema("ab", "c")).unwrap();
+        cat.create_index("a", "b_c").unwrap();
+        cat.create_index("ab", "c").unwrap();
+    }
+    let recorded = RecordedEvents::default();
+    tracing::subscriber::with_default(recorded.clone(), || {
+        Catalog::open(clean.path()).unwrap();
+    });
+    assert!(
+        !recorded
+            .messages()
+            .iter()
+            .any(|m| m.contains("share one index file")),
+        "no collision, no report"
+    );
+}
+
 /// One record of a synthetic replay log, numbered by its position.
 fn replay_record(index: usize, record_type: WalRecordType, data: Vec<u8>) -> WalRecord {
     WalRecord {
@@ -2176,4 +2323,281 @@ fn committed_row_writes_never_match_across_a_drop_create_or_alter_boundary() {
     assert_eq!(writes.of(1, rid).map(|w| w.write), Some(1));
     // Another table's row at the same RowId is its own row.
     assert!(writes.of(7, rid).is_none());
+}
+
+// ─── ENG-9346: a table and its declared indexes are one catalog change ─────
+
+fn unique_type_schema() -> Schema {
+    Schema {
+        table_name: "X".into(),
+        columns: vec![
+            ColumnDef {
+                name: "id".into(),
+                type_id: TypeId::Int,
+                required: true,
+                position: 0,
+            },
+            ColumnDef {
+                name: "email".into(),
+                type_id: TypeId::Str,
+                required: false,
+                position: 1,
+            },
+            ColumnDef {
+                name: "note".into(),
+                type_id: TypeId::Str,
+                required: false,
+                position: 2,
+            },
+        ],
+    }
+}
+
+const UNIQUE_TYPE_INDEXES: &[(&str, bool)] = &[("id", true), ("email", true)];
+
+/// Every step at which `type X { required unique id, unique email, note }`
+/// can stop, in the order the statement takes them.
+#[derive(Clone, Copy, Debug)]
+enum CreateCrash {
+    AfterRecord,
+    AfterHeap,
+    AfterFirstIndex,
+    AfterIndexes,
+    BeforeCatalogRename,
+    AfterCatalogRename,
+}
+
+impl CreateCrash {
+    const ALL: [CreateCrash; 6] = [
+        CreateCrash::AfterRecord,
+        CreateCrash::AfterHeap,
+        CreateCrash::AfterFirstIndex,
+        CreateCrash::AfterIndexes,
+        CreateCrash::BeforeCatalogRename,
+        CreateCrash::AfterCatalogRename,
+    ];
+
+    fn arm(self) {
+        let (point, persist_stage) = match self {
+            CreateCrash::AfterRecord => (1, 0),
+            CreateCrash::AfterHeap => (2, 0),
+            CreateCrash::AfterFirstIndex => (3, 0),
+            CreateCrash::AfterIndexes => (4, 0),
+            CreateCrash::BeforeCatalogRename => (0, 1),
+            CreateCrash::AfterCatalogRename => (0, 2),
+        };
+        CREATE_TABLE_CRASH_POINT.with(|cell| cell.set(point));
+        fail_next_catalog_persist_at(persist_stage);
+    }
+}
+
+fn assert_x_has_every_declared_index(cat: &Catalog, context: &str) {
+    for (column, _) in UNIQUE_TYPE_INDEXES {
+        assert_eq!(
+            cat.is_index_unique("X", column),
+            Some(true),
+            "{context}: X exists without its unique index on {column}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_create_with_unique_indexes_leaves_all_or_nothing() {
+    for crash in CreateCrash::ALL {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(tx_schema()).unwrap();
+        insert_row(&mut cat, 1, "kept");
+        cat.sync_wal().unwrap();
+
+        crash.arm();
+        let outcome = cat.create_table_with_indexes(
+            unique_type_schema(),
+            Vec::new(),
+            Vec::new(),
+            UNIQUE_TYPE_INDEXES,
+        );
+        CREATE_TABLE_CRASH_POINT.with(|cell| cell.set(0));
+        fail_next_catalog_persist_at(0);
+        assert!(
+            outcome.is_err(),
+            "{crash:?}: the injected crash did not fire"
+        );
+        assert!(
+            cat.is_sync_poisoned(),
+            "{crash:?}: a statement that failed after its log record must poison the handle"
+        );
+        // A poisoned handle's drop writes nothing: the directory is what the
+        // crash left.
+        drop(cat);
+
+        let mut cat = Catalog::open(dir.path()).unwrap();
+        let context = format!("{crash:?}");
+        match cat.schema("X") {
+            None => {
+                // Rolled back: nothing of it is left to take over a retry.
+                for file in ["X.heap", "X_id.idx", "X_email.idx"] {
+                    assert!(
+                        !dir.path().join(file).exists(),
+                        "{context}: rolled-back create left {file} behind"
+                    );
+                }
+            }
+            Some(_) => assert_x_has_every_declared_index(&cat, &context),
+        }
+        if matches!(crash, CreateCrash::AfterCatalogRename) {
+            assert!(
+                cat.schema("X").is_some(),
+                "{context}: the catalog rewrite is the commit point, so X must exist"
+            );
+        } else {
+            assert!(
+                cat.schema("X").is_none(),
+                "{context}: a create that never reached its catalog write is rolled back"
+            );
+        }
+        assert_eq!(rows_by_id(&cat), vec![1], "{context}: T lost a row");
+
+        // The client's retry either succeeds with every index or finds the
+        // complete table; it never carries on without uniqueness.
+        if cat.schema("X").is_none() {
+            cat.create_table_with_indexes(
+                unique_type_schema(),
+                Vec::new(),
+                Vec::new(),
+                UNIQUE_TYPE_INDEXES,
+            )
+            .unwrap();
+        }
+        assert_x_has_every_declared_index(&cat, &format!("{context} retry"));
+        let rid = cat
+            .insert(
+                "X",
+                &vec![Value::Int(7), Value::Str("a@x".into()), Value::Empty],
+            )
+            .unwrap();
+        cat.sync_wal().unwrap();
+        drop(cat);
+        let cat = Catalog::open(dir.path()).unwrap();
+        assert_x_has_every_declared_index(&cat, &format!("{context} reopen"));
+        let found = cat.index_lookup("X", "id", &Value::Int(7)).unwrap();
+        assert!(
+            found.is_some(),
+            "{context}: index lookup after reopen ({rid:?})"
+        );
+    }
+}
+
+#[test]
+fn a_finished_create_with_unique_indexes_survives_a_crash_with_every_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table_with_indexes(
+        unique_type_schema(),
+        Vec::new(),
+        Vec::new(),
+        UNIQUE_TYPE_INDEXES,
+    )
+    .unwrap();
+    cat.insert(
+        "X",
+        &vec![Value::Int(1), Value::Str("a@x".into()), Value::Empty],
+    )
+    .unwrap();
+    cat.sync_wal().unwrap();
+    // A crash right after the acknowledgement: the log still holds the
+    // create record and the row.
+    cat.abandon_untrusted_state();
+    drop(cat);
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_x_has_every_declared_index(&cat, "after a crash");
+    assert!(cat
+        .index_lookup("X", "id", &Value::Int(1))
+        .unwrap()
+        .is_some());
+}
+
+/// A log from a build that kept its handle usable after a create failed to
+/// rewrite the catalog can hold rows for that table after the create. Those
+/// rows were acknowledged, so the create replays as it always did.
+#[test]
+fn a_create_the_catalog_lacks_still_replays_when_rows_follow_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = Catalog::create(dir.path()).unwrap();
+    cat.create_table(tx_schema()).unwrap();
+    cat.checkpoint().unwrap();
+    let catalog_before = fs::read(dir.path().join(CATALOG_FILE)).unwrap();
+    cat.create_table(unique_type_schema()).unwrap();
+    for id in 0..3 {
+        cat.insert(
+            "X",
+            &vec![Value::Int(id), Value::Str(format!("{id}@x")), Value::Empty],
+        )
+        .unwrap();
+    }
+    cat.sync_wal().unwrap();
+    cat.abandon_untrusted_state();
+    drop(cat);
+    // The catalog file as the failed rewrite left it: without X.
+    fs::write(dir.path().join(CATALOG_FILE), catalog_before).unwrap();
+
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert!(
+        cat.schema("X").is_some(),
+        "X's acknowledged rows lost their table"
+    );
+    assert_eq!(cat.scan("X").unwrap().count(), 3);
+}
+
+#[test]
+fn moot_table_records_rolls_back_only_an_unfinished_last_create() {
+    let create = |name: &str| {
+        let mut schema = unique_type_schema();
+        schema.table_name = name.into();
+        (
+            WalRecordType::DdlCreateTable,
+            encode_ddl_create_table(&schema, &[], &[]),
+        )
+    };
+    let rid = RowId {
+        page_id: 1,
+        slot_index: 0,
+    };
+    let row = |name: &str| (WalRecordType::Insert, encode_wal_payload(name, rid, b"row"));
+    let log: Vec<(WalRecordType, Vec<u8>)> = vec![
+        create("Held"),                                               // 0
+        row("Held"),                                                  // 1
+        create("Gone"),                                               // 2
+        row("Gone"),                                                  // 3
+        (WalRecordType::DdlDropTable, encode_ddl_drop_table("Gone")), // 4
+        create("Gone"),                                               // 5
+        create("Kept"),                                               // 6
+        row("Kept"),                                                  // 7
+        create("Last"),                                               // 8
+    ];
+    let records: Vec<WalRecord> = log
+        .into_iter()
+        .enumerate()
+        .map(|(index, (kind, data))| replay_record(index, kind, data))
+        .collect();
+    let mut catalog_tables: FxHashMap<String, usize> = FxHashMap::default();
+    catalog_tables.insert("Held".into(), 0);
+
+    let moot = moot_table_records(&records, true, &catalog_tables).unwrap();
+    // Held is in the catalog: its create is moot, its row replays.
+    assert!(moot.moot[0] && !moot.moot[1]);
+    // Gone's first instance replays up to its drop; the re-create that never
+    // reached the catalog is rolled back.
+    assert!(!moot.moot[2] && moot.moot[3] && !moot.moot[4]);
+    assert!(moot.moot[5]);
+    // Kept is not in the catalog, but a row follows its create, so it
+    // replays as before.
+    assert!(!moot.moot[6] && !moot.moot[7]);
+    assert!(moot.moot[8]);
+    assert_eq!(moot.unfinished_creates, vec![5, 8]);
+
+    // An applied stream never rolls a create back.
+    let applied = moot_table_records(&records, false, &catalog_tables).unwrap();
+    assert!(!applied.moot[5] && !applied.moot[8]);
+    assert!(applied.unfinished_creates.is_empty());
 }

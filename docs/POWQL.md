@@ -100,6 +100,8 @@ Tables are defined using the `type` keyword. Each field has a name and a type, o
 
 Declaring a field `unique` automatically creates a unique B+tree index on that column; duplicate inserts/updates/upserts are then rejected with a `unique constraint violation` error.
 
+The type and its unique indexes are created as one change. If the server crashes or the statement fails part way, the type either does not exist afterwards or exists with every unique index it declared, so retrying the statement is safe. Before v0.31.0 a crash at the wrong moment could leave the type without its unique index, and the retry then failed with "already exists" while uniqueness went unenforced.
+
 A field may declare a literal **`default`** after its type: the value applied when an insert (or upsert-insert) omits that column. The default is applied before the required-column check, so a `required` column with a default may be omitted. Defaults must be scalar literals (`int`, `float`, `str`, `bool`); expression defaults (e.g. a generated timestamp) are not yet supported. A default whose type does not match the column is rejected at `type`-creation time.
 
 An integer field may declare the **`auto`** modifier (typically `unique auto id: int`): when an insert omits it, the engine assigns the next value from a per-table sequence. The assigned id comes back through `insert ... returning`. The sequence resumes above the highest existing id after a restart (recovered from the data, so a process crash never reuses an id of a committed row). An explicit value is allowed and pushes the sequence past it. `auto` requires an `int` column and cannot be combined with `default`. Auto-assignment applies on `insert` and on the insert branch of `upsert`; an `upsert` that matches an existing row updates it and leaves that row's auto column unchanged.
@@ -146,6 +148,18 @@ type Record {
 ```
 
 Fields without `required` are nullable -- they can hold empty/null values. Null values are exempt from the `unique` constraint (multiple rows may be null).
+
+Type names are case-sensitive, but two types whose names differ only in letter case cannot both exist. A type's rows live in `<TypeName>.heap`, and on a case-insensitive file system (the macOS and Windows default) `T.heap` and `t.heap` are one file. Before v0.31.0, creating `t` next to `T` there silently wiped out `T`'s rows. The second type is now refused on every platform, so a data directory moved between Linux and macOS keeps working:
+
+```
+cannot create type 't': its file 't.heap' is the same file as 'T.heap', which type
+'T' uses, on a case-insensitive file system (the macOS and Windows default), where
+creating it would wipe out 'T'. Names that differ only in letter case are refused
+on every platform so a data directory stays portable; choose a name that differs
+from 'T' by more than letter case
+```
+
+The same holds for SQL `CREATE TABLE`.
 
 ### Supported Types
 
@@ -2400,6 +2414,11 @@ alter User add status: str                 # "column" keyword is optional
 > `cannot add required column '…' to non-empty table '…': no default value to
 > backfill existing rows with`. Add the column nullable, populate it, then tighten
 > the constraint if needed.
+>
+> A refused ALTER changes nothing, on disk or in the log: every check runs before
+> the statement is written to the WAL, so a later crash or `rollback` cannot
+> apply it. Before this was fixed, the refused column was already in the log and
+> the next crash or failed statement added it anyway.
 
 #### Drop Column
 
@@ -2423,6 +2442,30 @@ alter User add index if not exists .email  # accepted for symmetry
 ```
 
 Indexes are persistent (BIDX format in the data directory) and survive restart. Re-running `add index` on an existing index is already a no-op, so `if not exists` is accepted but does not change behavior.
+
+**Two indexes cannot share a file name.** A column index is stored in
+`<table>_<column>.idx`, so an index on `a.b_c` and one on `a_b.c` would both be
+`a_b_c.idx`, and each would overwrite the other. Whichever comes second is
+refused:
+
+```
+cannot create an index on 'a_b.c': its file 'a_b_c.idx' is already used by the
+index on 'a.b_c'. Index files are named '<table>_<column>.idx', so these two
+names collide; use a table or column name that does not produce the same file name
+```
+
+File names that differ only in letter case collide too, because they are one
+file on a case-insensitive file system (macOS, Windows): an index on `T.A` and one
+on `T.a` would both be `T_A.idx` there. The second is refused on every platform,
+and the error names both files.
+
+This covers every way a column index is made: `add index`, `add unique`, a
+`unique` field in a `type` declaration, and the SQL frontend's `UNIQUE` columns
+and `CREATE [UNIQUE] INDEX`. A `type` with a colliding `unique` field is refused
+whole, so the type is not created without its uniqueness. A data directory
+written by an earlier version can already hold such a pair, or two types whose
+names differ only in letter case: it still opens, and the server logs an error
+naming both. Drop one and re-create it under a name that does not collide.
 
 **One exception to "range scans use indexes automatically": a `bytes` column.**
 Index keys for a variable-length type carry a length prefix, so the index orders
