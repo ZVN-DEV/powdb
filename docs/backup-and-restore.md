@@ -82,7 +82,9 @@ A full snapshot copies every file every time. For a database that changes a litt
 
 ### The differential model
 
-The CLI uses a **differential-since-full** model: every incremental is diffed against the same **full base**, not against the previous increment. Each incremental compares the current page LSNs against the base's `source_lsn` and stores only pages whose `page_lsn` is newer. Whole files that can't be paged (the catalog) are copied in full when they change.
+The CLI uses a **differential-since-full** model: every incremental is diffed against the same **full base**, not against the previous increment. Each incremental compares the current page LSNs against the base's `source_lsn` and stores only pages whose `page_lsn` is newer, plus any page of a changed heap that no logged write ever stamped (`page_lsn` 0, such as a heap's header page or a page a rolled-back transaction allocated). Whole files that can't be paged (the catalog) are copied in full when they change. Restore sets each heap to exactly the length it had when the increment was taken.
+
+**Upgrade note: a table dropped and re-created after the base (ENG-9345).** Before v0.31.0, restoring an increment across a `drop` and re-create of a table could bring back the dropped table's rows: restore only ever grew a heap file, so when the new heap was shorter, the old heap's pages past its end survived, and pages of the new heap that no write had stamped kept the old heap's contents. Increments taken by earlier versions stay restorable with no change, and restoring them with v0.31.0 or later fixes the first case, because every increment recorded each heap's length. Only an increment taken by v0.31.0 or later fixes the second. If a table was dropped and re-created since your full base and the increment you hold was taken before v0.31.0, check the restored table's rows, or take a new full backup.
 
 Because every increment is independent of the others, you can keep a series of increments against one full base and restore *any one of them* on top of the base. No intermediate increment is required, and none may be supplied.
 
