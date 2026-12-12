@@ -12,7 +12,7 @@
 //! Create, alter, insert, then restart, for ADD and DROP COLUMN and for both a
 //! clean close and a crash.
 
-use powdb_storage::catalog::Catalog;
+use powdb_storage::catalog::{Catalog, IndexKeySource};
 use powdb_storage::types::{ColumnDef, RowId, Schema, TypeId, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -216,4 +216,71 @@ fn an_alter_whose_last_page_is_an_overflow_page_keeps_inserts_off_it() {
         vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]
     );
     assert_eq!(found[0][1], Value::Str(big), "the spilled value survives");
+}
+
+/// Column-index names of `table`, in catalog order.
+fn column_indexes(cat: &Catalog, table: &str) -> Vec<String> {
+    cat.index_metadata(table)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|index| match index.source {
+            IndexKeySource::Column { column } => Some(column),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A column drop skips the heap rewrite when the table has no rows, and the
+/// rewrite is where every surviving index re-reads its column position by
+/// name. Dropping `gone` moves `c` from position 2 to position 1, so `c`'s
+/// index has to follow it even though nothing was rewritten.
+#[test]
+fn drop_column_on_an_empty_table_keeps_the_other_indexes_on_their_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(Schema {
+            table_name: "T".into(),
+            columns: vec![
+                col("id", TypeId::Int, true, 0),
+                col("gone", TypeId::Int, false, 1),
+                col("c", TypeId::Int, false, 2),
+            ],
+        })
+        .unwrap();
+        cat.create_index("T", "gone").unwrap();
+        cat.create_index_unique("T", "c", true).unwrap();
+        cat.alter_table_drop_column("T", "gone").unwrap();
+        assert_eq!(
+            column_indexes(&cat, "T"),
+            vec!["c"],
+            "the dropped column's index is gone before any reopen"
+        );
+
+        let inserted = catch_unwind(AssertUnwindSafe(|| {
+            cat.insert("T", &vec![Value::Int(1), Value::Int(30)])
+        }));
+        match inserted {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => panic!("insert after the drop failed: {error}"),
+            Err(_) => panic!("insert after the drop panicked: `c`'s index kept its old position"),
+        }
+        cat.commit_autocommit().unwrap();
+        assert_eq!(
+            cat.index_lookup("T", "c", &Value::Int(30)).unwrap(),
+            Some(vec![Value::Int(1), Value::Int(30)]),
+            "`c`'s index finds the row by its own value"
+        );
+        assert_eq!(
+            cat.index_lookup("T", "c", &Value::Int(1)).unwrap(),
+            None,
+            "`c`'s index does not hold `id`'s value"
+        );
+    }
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_eq!(column_indexes(&cat, "T"), vec!["c"]);
+    assert_eq!(
+        cat.index_lookup("T", "c", &Value::Int(30)).unwrap(),
+        Some(vec![Value::Int(1), Value::Int(30)])
+    );
 }

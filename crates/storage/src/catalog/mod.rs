@@ -4528,7 +4528,6 @@ impl Catalog {
         // Every refusal is above this line, and nothing in memory changes
         // until the record is logged: a failed append must leave the table
         // exactly as it was, indexes included (ENG-9348).
-        let has_rows = self.by_name(table)?.heap.has_rows()?;
         let barrier_lsn = if !self.wal.is_off() {
             let payload = encode_ddl_alter_drop_column(table, col_name);
             self.wal.append(0, WalRecordType::DdlDropColumn, &payload)?;
@@ -4564,15 +4563,19 @@ impl Catalog {
         }
         tbl.refresh_layout();
 
-        if has_rows {
-            // Build a filler matching the new (smaller) shape. The
-            // rewrite path overwrites each new-column slot from the
-            // matching old-column value by name, so the filler only
-            // matters for brand-new columns — drop has none, so
-            // `Empty` is a safe placeholder that never gets read.
-            let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-            tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir)?;
-        }
+        // Build a filler matching the new (smaller) shape. The rewrite path
+        // overwrites each new-column slot from the matching old-column value
+        // by name, so the filler only matters for brand-new columns — drop has
+        // none, so `Empty` is a safe placeholder that never gets read.
+        //
+        // Run the rewrite even when the table has no rows. It is also where
+        // every surviving index re-reads its column position by name, and a
+        // drop shifts every column after the dropped one. Skipping it on an
+        // empty table left those indexes on their old positions, so the next
+        // insert indexed past the end of the row and aborted the process. On
+        // an empty heap it rewrites nothing and rebuilds empty indexes.
+        let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
+        tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir)?;
         // P0 fix: see matching comment in alter_table_add_column.
         if barrier_lsn > 0 {
             tbl.heap.stamp_all_pages_min_lsn(barrier_lsn)?;
