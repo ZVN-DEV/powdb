@@ -374,15 +374,12 @@ fn descending_offsets_nonunique_ties_and_types_match_generic_with_bounded_work()
     assert_eq!(work.index_entries, 10);
     assert_eq!(work.heap_fetches, 10);
 
-    // A non-unique DateTime index declines: literal writes store Int-tagged
-    // composite keys that sort apart from DateTime-tagged ones, and update /
-    // delete leave them behind (see `index_order_matches_value_ord`).
+    // Distinct timestamps require one lookahead to finish the final tie group.
     let (res, work) = capture_query_work(|| engine.execute_powql("Item order .ts desc limit 10"));
     assert_eq!(rows(res.unwrap()).1.len(), 10);
-    assert_eq!(
-        work.index_entries, 0,
-        "non-unique datetime index must decline index early-stop"
-    );
+    assert_eq!(work.seq_rows, 0);
+    assert_eq!(work.index_entries, 11);
+    assert_eq!(work.heap_fetches, 10);
 
     // Verify bounded work on a descending non-unique index page: one 48-row
     // tie group plus the first entry of the next group.

@@ -1,41 +1,80 @@
 # Getting Started with PowDB
 
-PowDB is a high-performance database engine with its own query language called PowQL. This tutorial walks you through installing PowDB, creating a table, inserting data, querying it, and running in server mode. It takes about 10 minutes.
+Which two successful requests took the longest? Run the [homepage walkthrough](https://zvn-dev.github.io/powdb/#walkthrough) in the embedded CLI, then try your own queries in the interactive shell. No server or account needed.
 
 ---
 
 ## 1. Install
 
-The easiest way to install PowDB is from crates.io:
+On macOS or Linux, install [Rust 1.93+](https://rustup.rs/), a C toolchain and CMake. Then run:
 
 ```bash
-cargo install powdb-cli
-cargo install powdb-server
+cargo install powdb-cli --locked
+powdb-cli --version
 ```
 
-> **Prerequisite:** both installs need a C toolchain and `cmake` (TLS support pulls in `aws-lc-sys`, and there is no feature to opt out). If the install fails inside `aws-lc-sys`, install cmake first (`brew install cmake` / `apt install cmake build-essential`), or grab a [prebuilt binary](https://github.com/ZVN-DEV/powdb/releases/latest) instead. Embedding the engine in a Rust project (`cargo add powdb`) needs no C toolchain at all.
+The CLI builds TLS support even in embedded mode. If the build fails in `aws-lc-sys`, check your compiler and CMake (`brew install cmake` on macOS with Command Line Tools, or `apt install cmake build-essential` on Debian/Ubuntu). You can also use a [prebuilt binary](https://github.com/ZVN-DEV/powdb/releases/latest) for your platform. The Rust library alone (`cargo add powdb`) needs no C toolchain.
 
-Or build from source (requires Rust 1.93+; install from [rustup.rs](https://rustup.rs/) if needed):
+To build from a checkout instead:
 
 ```bash
 git clone https://github.com/ZVN-DEV/powdb.git
 cd powdb
-cargo build --release
+cargo build --release --locked -p powdb-cli
+./target/release/powdb-cli --version
 ```
 
-This builds the CLI, server, query engine, and storage engine.
+From the checkout, substitute `./target/release/powdb-cli` for `powdb-cli` below.
 
-Check that installation worked:
+### Run the request query
+
+Paste this whole block into a **terminal** in a fresh directory. It creates a local database in `./powdb-demo`. The single quotes keep the script together; `--exec` uses semicolons to separate statements.
 
 ```bash
-powdb-cli --version
+powdb-cli --data-dir ./powdb-demo --exec '
+type Request { path: str, status: int, ms: int };
+insert Request
+  { path := "/search",  status := 200, ms := 86 },
+  { path := "/health",  status := 200, ms := 12 },
+  { path := "/upload",  status := 503, ms := 240 },
+  { path := "/reports", status := 200, ms := 175 },
+  { path := "/login",   status := 200, ms := 48 };
+Request filter .status = 200 order .ms desc limit 2 { .path, .ms }'
 ```
+
+Expected output:
+
+```text
+type Request created
+5 rows affected
+ path     | ms
+----------+-----
+ /reports | 175
+ /search  | 86
+(2 rows)
+```
+
+Read the last statement from left to right. A dot names a field, `:=` assigns a value in the insert, and `=` compares values in the filter.
+
+1. `Request` — Start with all five rows. Each records a path, HTTP status and duration in milliseconds.
+2. `filter .status = 200` — Keep the four successful requests. The slowest request overall, /upload (240 ms), failed with status 503.
+3. `order .ms desc` — Sort those four from slowest to fastest: 175, 86, 48 and 12 ms.
+4. `limit 2` — Keep the first two rows: /reports and /search.
+5. `{ .path, .ms }` — Project just these two fields. The status column is no longer needed.
+
+The database persists. To run the query again, skip the table creation and insert:
+
+```bash
+powdb-cli --data-dir ./powdb-demo --exec 'Request filter .status = 200 order .ms desc limit 2 { .path, .ms }'
+```
+
+Try changing `limit 2` to `limit 3`. The third row should be `/login` at 48 ms. To repeat the entire setup, choose a new data directory.
 
 ---
 
 ## 2. Start the REPL
 
-Launch the interactive PowQL shell:
+The rest of the tutorial uses a separate database (`./powdb_data`) and a new table, `User`. Launch the interactive PowQL shell:
 
 ```bash
 powdb-cli
@@ -450,7 +489,7 @@ So far we've been running PowDB in embedded mode -- the CLI talks directly to th
 
 ### Start the server
 
-In one terminal:
+Exit the embedded shell with Ctrl-D to release the data directory. For an installed CLI, run `cargo install powdb-server --locked` first. In one terminal:
 
 ```bash
 powdb-server --port 5433 --data-dir ./powdb_data

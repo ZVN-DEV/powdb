@@ -1303,11 +1303,9 @@ fn plan_create_type(ct: CreateTypeExpr) -> Result<PlanNode, PlanError> {
 ///
 /// A `ValueLit` key comes from a correlated outer value or a materialized
 /// subquery (`eval::value_to_expr`), and is accepted for `uuid` and `bytes`.
-/// A `ValueLit(DateTime)` is not: a non-unique `datetime` index keys a row
-/// written with an integer literal in the Int lane and a row keyed by
-/// `alter ... add index` in the DateTime lane (ENG-9337), so a DateTime probe
-/// misses the Int-lane rows. The planner has no catalog, so it cannot tell a
-/// unique index from a non-unique one, and the predicate stays on the scan.
+/// Keep correlated DateTime values on the scan here. Ordinary integer
+/// timestamp literals are index candidates; lowering resolves their type
+/// using the target column, which this catalog-free planner cannot do.
 #[inline]
 fn is_index_literal(expr: &Expr) -> bool {
     match expr {

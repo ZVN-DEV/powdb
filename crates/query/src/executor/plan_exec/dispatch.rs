@@ -2777,19 +2777,14 @@ impl Engine {
                         let mut kept: Vec<RowId> = Vec::with_capacity(hits.len());
                         for (key, rid) in hits {
                             cancel.tick()?;
-                            if !start_inclusive {
-                                if let Some(ref s) = start_val {
-                                    if &key == s {
-                                        continue;
-                                    }
-                                }
-                            }
-                            if !end_inclusive {
-                                if let Some(ref e) = end_val {
-                                    if &key == e {
-                                        continue;
-                                    }
-                                }
+                            if !range_matches(
+                                &key,
+                                &start_val,
+                                start_inclusive,
+                                &end_val,
+                                end_inclusive,
+                            ) {
+                                continue;
                             }
                             kept.push(rid);
                         }

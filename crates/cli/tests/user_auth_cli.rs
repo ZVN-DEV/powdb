@@ -1,40 +1,10 @@
 //! End-to-end proof that the CLI user-admin surface and `--user` authenticated
 //! remote connect work together against a real `powdb-server`.
 
-use std::net::TcpStream;
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-fn cli_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_powdb-cli")
-}
-
-/// Locate the `powdb-server` binary. It is not in this crate, so
-/// `CARGO_BIN_EXE_powdb-server` is unavailable; instead derive it from the CLI
-/// binary's directory, which workspace binaries share.
-///
-/// A missing binary is a hard failure, not a skip. These tests are the only
-/// coverage the remote CLI path has, and skipping them printed one line to a
-/// stderr nobody reads while the run went green: a broken remote client would
-/// have shipped with a full-looking test report. `cargo test --workspace`
-/// builds every binary, so the failure only fires when this crate was built on
-/// its own.
-fn server_bin() -> std::path::PathBuf {
-    let cli = std::path::Path::new(cli_bin());
-    let dir = cli
-        .parent()
-        .expect("the test binary has a parent directory");
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let candidate = dir.join(format!("powdb-server{ext}"));
-    assert!(
-        candidate.exists(),
-        "powdb-server is not built, so the remote half of this test would not run at all. \
-         Build it with `cargo build -p powdb-server`, or run `cargo test --workspace`, \
-         which builds every binary. Looked for {}",
-        candidate.display()
-    );
-    candidate
-}
+mod common;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
@@ -50,68 +20,10 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 }
 
 fn cli(args: &[&str]) -> std::process::Output {
-    Command::new(cli_bin())
+    Command::new(common::CLI_BIN)
         .args(args)
         .output()
         .expect("failed to run powdb-cli")
-}
-
-/// Spawn `powdb-server` on an OS-assigned port (`--port 0` + `--port-file`)
-/// and return the child with the port it actually bound. Probing a free port
-/// and re-binding it races every other concurrently spawned server on the
-/// machine; asking the server to report its port does not.
-fn spawn_server_bound(mut cmd: Command) -> (Child, u16) {
-    let port_file = std::env::temp_dir().join(format!(
-        "powdb_cli_ports_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    cmd.args(["--port", "0", "--port-file", port_file.to_str().unwrap()]);
-    let mut child = cmd.spawn().expect("failed to spawn powdb-server");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&port_file) {
-            if let Some(port) = text
-                .lines()
-                .find_map(|l| l.strip_prefix("port=")?.parse::<u16>().ok())
-            {
-                let _ = std::fs::remove_file(&port_file);
-                return (child, port);
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&port_file);
-            panic!("powdb-server exited before publishing its bound port: {status}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "powdb-server did not publish its bound port within 30s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Wait until the server is accepting connections (or panic after a timeout).
-fn wait_for_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("server did not start listening on port {port}");
-}
-
-struct ServerGuard(Child);
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 #[test]
@@ -121,7 +33,7 @@ fn cli_offline_user_admin_lifecycle() {
     std::fs::create_dir_all(&data).unwrap();
 
     // useradd with default role (readwrite) via POWDB_NEW_PASSWORD env.
-    let out = Command::new(cli_bin())
+    let out = Command::new(common::CLI_BIN)
         .args(["--data-dir", &data_s, "useradd", "bob"])
         .env("POWDB_NEW_PASSWORD", "s3cret")
         .output()
@@ -134,7 +46,7 @@ fn cli_offline_user_admin_lifecycle() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("readwrite"));
 
     // Missing password (no flag, no env) is an error.
-    let out = Command::new(cli_bin())
+    let out = Command::new(common::CLI_BIN)
         .args(["--data-dir", &data_s, "useradd", "carol"])
         .env_remove("POWDB_NEW_PASSWORD")
         .output()
@@ -271,38 +183,25 @@ fn cli_useradd_then_authenticated_connect() {
     assert!(listing.contains("readwrite"), "users output: {listing:?}");
 
     // 3. Start the server against that data dir (no POWDB_PASSWORD — users gate it).
-    let server = server_bin();
-    let mut cmd = Command::new(&server);
-    cmd.args(["--data-dir", &data_s])
-        .env_remove("POWDB_PASSWORD")
+    let mut cmd = common::server_command(&data);
+    cmd.env_remove("POWDB_PASSWORD")
         .env_remove("POWDB_ADMIN_USER")
         .env_remove("POWDB_ADMIN_PASSWORD");
-    let (child, port) = spawn_server_bound(cmd);
-    let _guard = ServerGuard(child);
-    wait_for_port(port);
+    let (_server, port) = common::spawn_server(cmd, Duration::from_secs(30));
 
     let addr = format!("localhost:{port}");
 
     // 4. Authenticated connect as alice with the right password succeeds.
-    let mut ok = None;
-    for _ in 0..5 {
-        let out = cli(&[
-            "--remote",
-            &addr,
-            "--user",
-            "alice",
-            "--password",
-            "pw",
-            "-c",
-            "type T { required id: int }",
-        ]);
-        if out.status.success() {
-            ok = Some(out);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let ok = ok.expect("authenticated connect as alice never succeeded");
+    let ok = cli(&[
+        "--remote",
+        &addr,
+        "--user",
+        "alice",
+        "--password",
+        "pw",
+        "-c",
+        "type T { required id: int }",
+    ]);
     assert!(
         ok.status.success(),
         "alice connect failed: {}",

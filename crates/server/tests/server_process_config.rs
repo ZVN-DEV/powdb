@@ -94,6 +94,30 @@ fn a_malformed_env_value_refuses_startup() {
     );
 }
 
+#[test]
+fn non_unicode_security_settings_are_not_treated_as_absent_or_printed() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [
+        "POWDB_PASSWORD",
+        "POWDB_REQUIRE_TLS",
+        "POWDB_TLS_CERT",
+        "POWDB_READONLY",
+    ] {
+        // Help exits after config parsing even if the regression returns;
+        // this test must never start a listener or block on a child server.
+        let out = Command::new(env!("CARGO_BIN_EXE_powdb-server"))
+            .env(name, std::ffi::OsStr::from_bytes(b"private-marker-\xff"))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(name));
+        for bytes in [&out.stderr, &out.stdout] {
+            assert!(!String::from_utf8_lossy(bytes).contains("private-marker"));
+        }
+    }
+}
+
 /// `--help` has to list the settings an operator has to know about, including
 /// the two that create a user out of the environment.
 #[test]

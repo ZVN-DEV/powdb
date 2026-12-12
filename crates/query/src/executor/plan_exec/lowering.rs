@@ -575,21 +575,11 @@ fn coerce_column_index_key(col_type: TypeId, key: &Expr, probe: ProbeKind) -> Op
     match (key, col_type) {
         // Same-typed literal: the index key already matches the stored key.
         (Expr::Literal(Literal::Int(_)), TypeId::Int) => Some(key.clone()),
-        // An int literal against a DateTime column is rejected on purpose,
-        // even though the two compare correctly as micros. Index keys are
-        // stored byte-encoded behind a type tag (`btree::encode_composite_value`
-        // leads with `type_id`), so a probe built from `Literal::Int` lands in
-        // the Int lane and cannot match a stored DateTime key: equality found
-        // nothing and a range scan matched every entry. `Literal` has no
-        // DateTime variant, so this function cannot rewrite the key faithfully,
-        // and per the contract above anything we cannot rewrite without
-        // changing the result set is rejected so the caller keeps the
-        // always-correct `Filter(SeqScan)`. That scan is itself compiled now
-        // (see `compiled::build_int_leaf`, which accepts DateTime columns), so
-        // the fallback is a fast path rather than a full decode. Using a
-        // datetime index needs a real timestamp literal, which belongs with the
-        // temporal type work rather than here.
-        (Expr::Literal(Literal::Int(_)), TypeId::DateTime) => None,
+        // Probe the same tag as the stored composite key. Keep the original
+        // integer spelling on scans so the compiled micros predicate applies.
+        (Expr::Literal(Literal::Int(v)), TypeId::DateTime) => {
+            Some(Expr::ValueLit(Value::DateTime(*v)))
+        }
         // A float literal against a DateTime column is rejected for the same
         // reason, and the scan it falls back to is itself wrong today: `Ord`
         // names an Int/DateTime pair but no Float/DateTime pair, so the two

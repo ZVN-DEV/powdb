@@ -790,6 +790,18 @@ impl BTree {
         self.recount();
     }
 
+    /// Pre-v0.31 datetime indexes could mix integer and datetime prefixes.
+    /// The tag leads the key, so every Int (1) precedes every DateTime (5),
+    /// even with negative timestamps. Skip empty leaves left by deletes.
+    pub(crate) fn has_legacy_datetime_keys(&self) -> bool {
+        let mut id = self.root;
+        while let Node::Internal { children, .. } = &self.nodes[id] {
+            id = children[0];
+        }
+        self.first_non_empty_leaf_prefix(Some(id))
+            .is_some_and(|prefix| prefix.first() == Some(&(TypeId::Int as u8)))
+    }
+
     /// Recompute `total_entries` and `distinct_keys` from the leaf chain in the
     /// current `key_kind`. Used on load and by the `insert_duplicate` rebuild
     /// fallback, both of which already touch every key.
