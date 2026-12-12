@@ -483,7 +483,7 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 /// `alter_table_add_column` refused it for a table that had rows, and left the
 /// handle usable. That record changed nothing. The ALTER rule below skips it
 /// when a later ALTER of the table follows; as the table's last ALTER, the
-/// replay arm still applies it.
+/// replay arm skips it (see `refused_add_required_column`).
 ///
 /// - When the catalog names a table whose last create or drop record in the
 ///   log is a create, it already describes that last instance, and its heap
@@ -621,15 +621,55 @@ struct MootRecords {
 ///
 /// A refused ALTER never reaches this: every refusal comes before the record
 /// is logged (ENG-9348), so a refused statement leaves nothing to replay. A
-/// log written by an earlier build can still hold one. Such a build logged a
-/// required column before refusing it for a table with rows and left the
-/// handle usable, so rows written after it carry later LSNs while the heap
-/// keeps the old layout. Only an ALTER barrier stamps the heap superblock
-/// (page 0), so that page stays below the refused record's LSN and this
-/// answers no. While such logs can still be replayed, a change to the pages
-/// the barrier stamp and `all_pages_at_min_lsn` cover has to keep that true.
+/// log written by an earlier build can still hold one, and the replay arm
+/// skips it before asking (see `refused_add_required_column`).
 fn alter_rewrite_reached_disk(heap: &HeapFile, lsn: u64) -> bool {
     lsn > 0 && heap.all_pages_at_min_lsn(lsn)
+}
+
+/// Whether a logged `add column` of a required column can only have been
+/// refused by the statement that logged it, so that replay must skip it
+/// (ENG-9354). Called only while the catalog does not have the column yet.
+///
+/// A required column has nothing to backfill existing rows with, so
+/// `alter_table_add_column` accepts one only for a table with no rows, and
+/// this build refuses every other case before it logs anything (ENG-9348).
+/// Releases up to v0.30.0 logged the record first, then refused, and left
+/// the handle usable: the table kept its old layout and took more rows in
+/// it. Applying such a record added a column that no row has, and every read
+/// of the rows written after it then aborted in the row decoder.
+///
+/// Either sign below marks a refused record, and neither can hold for one
+/// whose statement went on:
+///
+/// - The table has rows when replay reaches the record. Replay has applied
+///   every earlier record by then, so the heap holds the table as the
+///   statement found it, plus whatever was written after the record and
+///   reached disk early. An accepted statement found no rows, and nothing was
+///   written after it (next point). Page LSNs play no part, so a page from
+///   before per-page LSNs, or one a later insert stamped, changes nothing.
+/// - On recovery of this directory's own log, a later record names the
+///   table. The record is the table's last ALTER (an earlier one is moot,
+///   see `moot_table_records`) and the catalog does not reflect it. An
+///   accepted statement that fails after its record poisons the handle, and a
+///   crash ends the log, so nothing follows it. This catches a refused record
+///   whose rows were all deleted afterwards, with those pages already on
+///   disk. An applied stream (`catalog_is_current` false) is checked by the
+///   first sign alone: its later records are the statement's own successors.
+fn refused_add_required_column(
+    records: &[WalRecord],
+    index: usize,
+    table: &str,
+    col: &ColumnDef,
+    has_rows: bool,
+    catalog_is_current: bool,
+) -> bool {
+    col.required
+        && (has_rows
+            || (catalog_is_current
+                && records[index + 1..]
+                    .iter()
+                    .any(|rec| wal_record_table_name(rec) == Some(table))))
 }
 
 /// A data page replay may not stamp past `cap` yet, because an Update record
@@ -1325,6 +1365,13 @@ impl Catalog {
         if archive.is_none() {
             self.ensure_plain_wal_truncate_allowed(&records)?;
         }
+        // The process that wrote this log may have been killed before its
+        // last records were fsynced; they can still be only in the OS page
+        // cache. Replay writes files only those records explain (an ALTER
+        // renames a rewritten heap over the table's heap before the catalog
+        // write), so make the log durable first, or a power loss during
+        // recovery could keep the new heap and lose the record (ENG-9353).
+        self.wal.sync_log_before_replay()?;
         self.replay_records(&records, true)?;
         if let Some(archive) = archive.as_mut() {
             archive(&self.data_dir, &records)?;
@@ -1920,8 +1967,29 @@ impl Catalog {
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             let tbl = &mut self.tables[slot];
                             if !tbl.schema.columns.iter().any(|c| c.name == col.name) {
-                                let old_schema = tbl.schema.clone();
                                 let has_rows = tbl.heap.has_rows()?;
+                                if refused_add_required_column(
+                                    records,
+                                    index,
+                                    &table_name,
+                                    &col,
+                                    has_rows,
+                                    catalog_is_current,
+                                ) {
+                                    // No rewrite and no barrier stamp: the
+                                    // statement changed nothing.
+                                    warn!(
+                                        table = %table_name,
+                                        column = %col.name,
+                                        lsn = rec.lsn,
+                                        "WAL replay skipped a logged `add required` column that \
+                                         its statement refused: a required column can only be \
+                                         added to a table with no rows. Releases up to v0.30.0 \
+                                         logged that ALTER before refusing it (ENG-9354)"
+                                    );
+                                    continue;
+                                }
+                                let old_schema = tbl.schema.clone();
                                 let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                 tbl.schema.columns.push(col);
                                 tbl.refresh_layout();
@@ -3004,9 +3072,25 @@ impl Catalog {
         }
     }
 
-    /// Append and flush a DDL record, returning its LSN. A failure poisons
-    /// the handle: an append or flush that fails may still have put the
-    /// record in the file.
+    /// Append a DDL record and fsync the log through it, returning its LSN. A
+    /// failure poisons the handle: an append or flush that fails may still
+    /// have put the record in the file.
+    ///
+    /// The fsync happens here even when commit fsyncs are deferred (server
+    /// group commit) or left to the `Normal` background flusher. An ALTER goes
+    /// on to fsync a rewritten heap, stamped with this record's LSN, and
+    /// rename it over the table's heap file before `catalog.bin` describes the
+    /// new layout. With the fsync deferred to the end of the statement, a
+    /// power loss between that rename and the catalog write could keep the
+    /// new heap and lose the record, and recovery then read every row with
+    /// the old schema, or refused to start (ENG-9353). The fsync also covers
+    /// every earlier record, including commits still waiting on their own
+    /// deferred fsync, whose rows the rewrite copies into the new heap.
+    ///
+    /// A create or drop table does not depend on it: its catalog write is its
+    /// commit point either way. It does let recovery roll back a create whose
+    /// files reached disk before a power loss (see `moot_table_records`), and
+    /// DDL is rare enough that one fsync per statement costs nothing.
     fn log_ddl(
         &mut self,
         record_type: WalRecordType,
@@ -3017,7 +3101,8 @@ impl Catalog {
         let logged = self
             .wal
             .append(0, record_type, payload)
-            .and_then(|()| self.wal.flush());
+            .and_then(|()| self.wal.flush())
+            .and_then(|()| self.wal.sync_before_heap_flush());
         match logged {
             Ok(()) => Ok(self.wal.last_appended_lsn()),
             Err(error) => Err(self.abandon_after_logged_ddl(verb, table, error)),
@@ -5673,6 +5758,8 @@ mod tests;
 
 #[cfg(test)]
 mod alter_crash_tests;
+#[cfg(test)]
+mod refused_alter_replay_tests;
 mod wal_payload;
 
 use ddl_payload::*;

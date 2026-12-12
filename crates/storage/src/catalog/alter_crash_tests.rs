@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::table::{fail_schema_rewrite_at, rewrite_heap_file_name, SchemaRewriteStage};
+use crate::wal::power_loss_model;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
@@ -618,5 +619,111 @@ fn a_crashed_drop_of_a_column_under_an_expression_index_replays() {
             !index_file.exists(),
             "stopped at the {stop}: index file left"
         );
+    }
+}
+
+// ─── ENG-9353: a power loss keeps only the WAL bytes an fsync covered ──────
+
+fn wal_len(dir: &Path) -> u64 {
+    fs::metadata(dir.join(WAL_FILE)).unwrap().len()
+}
+
+/// Emulate a power loss at this moment: `wal.log` keeps only the bytes the
+/// last fsync on this thread covered (see `power_loss_model`). Every other
+/// file is left as it is: the heap swap fsyncs the new heap and the directory
+/// before the rename can matter, and the catalog write never happened.
+fn lose_power(dir: &Path, ctx: &str) {
+    let durable = power_loss_model::durable_len();
+    let wal = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(WAL_FILE))
+        .unwrap();
+    let len = wal.metadata().unwrap().len();
+    assert!(len >= durable, "{ctx}: the model lost track of the WAL");
+    wal.set_len(durable).unwrap();
+}
+
+/// The record a live `run_alter` logs, as `(type, payload)`.
+fn alter_record(alter: Alter) -> (WalRecordType, Vec<u8>) {
+    match alter {
+        Alter::AddColumn => (
+            WalRecordType::DdlAddColumn,
+            encode_ddl_alter_add_column("Churn", &col("extra", TypeId::Int, false, 4)),
+        ),
+        Alter::DropTag => (
+            WalRecordType::DdlDropColumn,
+            encode_ddl_alter_drop_column("Churn", "tag"),
+        ),
+        Alter::DropNote => (
+            WalRecordType::DdlDropColumn,
+            encode_ddl_alter_drop_column("Churn", "note"),
+        ),
+    }
+}
+
+/// ENG-9353. The server runs every statement with its WAL fsync deferred to
+/// group commit, and `Normal` mode leaves it to a background thread. The
+/// ALTER's record was only handed to the OS when the rewritten heap, already
+/// fsynced, was renamed over the table's heap, so a power loss before the
+/// catalog write could keep the new heap and lose the record. Recovery then
+/// read every row with the old schema (add column) or refused to open (drop
+/// column). The record is now fsynced before the rewrite starts.
+#[test]
+fn a_power_loss_after_the_heap_swap_keeps_the_alter_record() {
+    for mode in ["group commit", "normal"] {
+        for alter in ALTERS {
+            let ctx = format!("{alter:?} under {mode}, power lost before the catalog write");
+            let dir = tempfile::tempdir().unwrap();
+            let mut cat = seed(dir.path());
+            if mode == "group commit" {
+                cat.set_wal_sync_deferred(true);
+            } else {
+                cat.set_wal_sync_mode(WalSyncMode::Normal);
+            }
+            power_loss_model::assume_durable(wal_len(dir.path()));
+            CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(1));
+            let stopped = run_alter(&mut cat, alter);
+            CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(0));
+            stopped.expect_err("the failpoint stops the catalog write");
+            // Stop the Normal-mode flusher thread instead of leaking it. Its
+            // fsyncs run on that thread, so the model ignores them.
+            cat.wal.set_sync_mode(WalSyncMode::Full);
+            std::mem::forget(cat);
+            lose_power(dir.path(), &ctx);
+            reopen_twice_expecting_new_schema(dir.path(), alter, &all_ids(), &ctx);
+        }
+    }
+}
+
+/// ENG-9353, recovery side. A process killed after an ALTER record reached
+/// the OS but before its fsync leaves the record in the page cache only.
+/// Recovery replays it, which renames recovery's own rewritten heap over the
+/// table's heap before the catalog write, so recovery makes the log durable
+/// before it replays anything.
+#[test]
+fn a_power_loss_during_recovery_of_an_alter_keeps_its_record() {
+    for alter in ALTERS {
+        let ctx = format!("{alter:?}, power lost during recovery's catalog write");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = seed(dir.path());
+        let durable = wal_len(dir.path());
+        // What a kill between the append and the fsync leaves behind: the
+        // record in the file, and nothing else changed.
+        cat.set_wal_sync_deferred(true);
+        let (record_type, payload) = alter_record(alter);
+        cat.wal.append(0, record_type, &payload).unwrap();
+        cat.wal.flush().unwrap();
+        std::mem::forget(cat);
+
+        power_loss_model::assume_durable(durable);
+        CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(1));
+        let refused = Catalog::open(dir.path());
+        CATALOG_PERSIST_FAILPOINT.with(|failpoint| failpoint.set(0));
+        if let Ok(cat) = refused {
+            std::mem::forget(cat);
+            panic!("{ctx}: the failpoint stops recovery");
+        }
+        lose_power(dir.path(), &ctx);
+        reopen_twice_expecting_new_schema(dir.path(), alter, &all_ids(), &ctx);
     }
 }
