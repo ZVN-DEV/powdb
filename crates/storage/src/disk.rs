@@ -230,45 +230,24 @@ impl DiskManager {
         {
             use std::os::unix::io::AsRawFd;
             let fd = self.file.as_raw_fd();
-            let mut offset = page_id as u64 * PAGE_SIZE as u64;
-            let mut done = 0usize;
+            let offset = page_id as u64 * PAGE_SIZE as u64;
             let base = buf.0.as_mut_ptr() as *mut u8;
-            while done < PAGE_SIZE {
-                let off = libc::off_t::try_from(offset).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "page offset overflows off_t")
-                })?;
+            if let Ok(off) = libc::off_t::try_from(offset) {
                 // SAFETY: `fd` belongs to `&self.file` and stays open for the
-                // duration of `&self`. `base.add(done)` points to
-                // `PAGE_SIZE - done` writable bytes within `buf.0`. `pread(2)`
-                // writes to the buffer without reading uninitialized bytes and
-                // does not modify the kernel file cursor (safe under `&self`).
-                let n = unsafe {
-                    libc::pread(
-                        fd,
-                        base.add(done) as *mut libc::c_void,
-                        PAGE_SIZE - done,
-                        off,
-                    )
-                };
-                if n > 0 {
-                    done += n as usize;
-                    offset += n as u64;
-                } else if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "failed to read full page at offset",
-                    ));
-                } else {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
+                // duration of `&self`. `base` points to `PAGE_SIZE` writable
+                // bytes within `buf.0`. `pread(2)` writes without reading
+                // uninitialized bytes and does not touch the kernel file cursor.
+                let n = unsafe { libc::pread(fd, base as *mut libc::c_void, PAGE_SIZE, off) };
+                if n == PAGE_SIZE as isize {
+                    // SAFETY: `pread` reported all `PAGE_SIZE` bytes written.
+                    return Ok(unsafe { &mut *(base as *mut [u8; PAGE_SIZE]) });
                 }
+                return Self::read_page_uninit_slow(fd, buf, offset, n);
             }
-            // SAFETY: the loop above only completes once `done == PAGE_SIZE`,
-            // so all `PAGE_SIZE` bytes in `buf.0` have been initialized.
-            Ok(unsafe { &mut *(buf.0.as_mut_ptr() as *mut [u8; PAGE_SIZE]) })
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page offset overflows off_t",
+            ))
         }
         #[cfg(not(all(unix, not(miri))))]
         {
@@ -281,6 +260,66 @@ impl DiskManager {
             read_exact_at(&self.file, slice, offset)?;
             Ok(slice)
         }
+    }
+
+    #[cfg(all(unix, not(miri)))]
+    #[cold]
+    #[inline(never)]
+    fn read_page_uninit_slow(
+        fd: std::os::unix::io::RawFd,
+        buf: &mut AlignedPageBuf,
+        mut offset: u64,
+        first_n: isize,
+    ) -> io::Result<&mut [u8; PAGE_SIZE]> {
+        let base = buf.0.as_mut_ptr() as *mut u8;
+        let mut done = if first_n > 0 {
+            let n = first_n as usize;
+            offset += n as u64;
+            n
+        } else if first_n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to read full page at offset",
+            ));
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+            0
+        };
+        while done < PAGE_SIZE {
+            let off = libc::off_t::try_from(offset).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "page offset overflows off_t")
+            })?;
+            // SAFETY: `base.add(done)` points to `PAGE_SIZE - done` writable
+            // bytes within `buf.0`; `fd` stays open for the caller's `&self`.
+            let n = unsafe {
+                libc::pread(
+                    fd,
+                    base.add(done) as *mut libc::c_void,
+                    PAGE_SIZE - done,
+                    off,
+                )
+            };
+            if n > 0 {
+                done += n as usize;
+                offset += n as u64;
+            } else if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to read full page at offset",
+                ));
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        // SAFETY: the loop above only completes once `done == PAGE_SIZE`.
+        Ok(unsafe { &mut *(base as *mut [u8; PAGE_SIZE]) })
     }
 
     /// Read `pages.len()` contiguous pages starting at `start_id` in one

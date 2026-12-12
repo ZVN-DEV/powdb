@@ -73,6 +73,64 @@ fn lower_bound_i64(keys: &[i64], target: i64) -> usize {
     }
 }
 
+/// Branchless integer leaf lookup with software prefetching on x86_64.
+///
+/// While waiting on `keys[base + half]`, prefetches both candidate child
+/// probes (`base + half/2` and `base + half + half/2`) to overlap DRAM cache
+/// misses on multi-million-row trees, then prefetches the narrowed `values`
+/// window (`base` and `base + 8`) before the final four comparisons.
+#[inline]
+fn lookup_int_leaf(keys: &[i64], values: &[RowId], target: i64) -> Option<RowId> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let pos = {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let mut base = 0usize;
+        let mut len = keys.len();
+        let kptr = keys.as_ptr();
+        while len > 16 {
+            let half = len >> 1;
+            let next_half = half >> 1;
+            // SAFETY: loop invariant `base + len <= keys.len()` and `len > 16`
+            // imply `base + next_half < base + half + next_half < keys.len()`.
+            unsafe {
+                _mm_prefetch(kptr.add(base + next_half).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(kptr.add(base + half + next_half).cast::<i8>(), _MM_HINT_T0);
+            }
+            let probe = keys[base + half];
+            base = if probe < target { base + half } else { base };
+            len -= half;
+        }
+        if base < values.len() {
+            let vptr = values.as_ptr();
+            let second = (base + 8).min(values.len() - 1);
+            // SAFETY: `base < values.len()` and `second < values.len()`.
+            unsafe {
+                _mm_prefetch(vptr.add(base).cast::<i8>(), _MM_HINT_T0);
+                _mm_prefetch(vptr.add(second).cast::<i8>(), _MM_HINT_T0);
+            }
+        }
+        while len > 1 {
+            let half = len >> 1;
+            let probe = keys[base + half];
+            base = if probe < target { base + half } else { base };
+            len -= half;
+        }
+        if len == 1 && keys[base] < target {
+            base + 1
+        } else {
+            base
+        }
+    };
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let pos = lower_bound_i64(keys, target);
+
+    if pos < keys.len() && keys[pos] == target {
+        Some(values[pos])
+    } else {
+        None
+    }
+}
+
 /// Branchless `partition_point(|&k| k <= target)` over a sorted `&[i64]`.
 ///
 /// Compiles to a tight `cmp` + conditional move loop with zero branch
@@ -484,7 +542,48 @@ impl NodeKeys {
     }
 }
 
+/// Compact 4-byte optional node index (`u32::MAX` sentinel for `None`).
+///
+/// Keeps `Node::Leaf` within a single 64-byte cache line on 64-bit targets
+/// (matching the on-disk BIDX `u32` node-index domain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptNodeId(u32);
+
+impl OptNodeId {
+    const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    fn some(id: usize) -> Self {
+        let raw = u32::try_from(id).expect("btree node id fits in u32");
+        assert!(raw != u32::MAX, "btree node id cannot equal NONE sentinel");
+        Self(raw)
+    }
+
+    #[inline]
+    fn from_opt(id: Option<usize>) -> Self {
+        match id {
+            Some(id) => Self::some(id),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    fn get(self) -> Option<usize> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(self.0 as usize)
+        }
+    }
+
+    #[inline]
+    fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+}
+
 #[derive(Debug, Clone)]
+#[cfg_attr(target_pointer_width = "64", repr(align(64)))]
 enum Node {
     Internal {
         keys: NodeKeys,
@@ -493,9 +592,12 @@ enum Node {
     Leaf {
         keys: NodeKeys,
         values: Vec<RowId>,
-        next_leaf: Option<usize>,
+        next_leaf: OptNodeId,
     },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Node>() == 64);
 
 /// Coarse per-index statistics used by the conjunction index chooser to rank
 /// candidates by estimated rows per key. Read O(1) from in-memory counters via
@@ -651,7 +753,7 @@ impl BTree {
         let root_node = Node::Leaf {
             keys: NodeKeys::new_int(),
             values: Vec::new(),
-            next_leaf: None,
+            next_leaf: OptNodeId::NONE,
         };
         Ok(BTree {
             nodes: vec![root_node],
@@ -765,7 +867,7 @@ impl BTree {
                     }
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         self.total_entries = total;
         self.distinct_keys = distinct;
@@ -786,7 +888,7 @@ impl BTree {
             if let Some(prefix) = keys.first_composite_prefix() {
                 return Some(prefix);
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         None
     }
@@ -828,7 +930,7 @@ impl BTree {
                     return true;
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -867,7 +969,7 @@ impl BTree {
             if pos < keys.len() {
                 return keys.composite_prefix_at(pos) == target_prefix;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -897,7 +999,7 @@ impl BTree {
             if pos < keys.len() {
                 return keys.eq_value_at(pos, key);
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         false
     }
@@ -1043,7 +1145,7 @@ impl BTree {
             self.nodes = vec![Node::Leaf {
                 keys: NodeKeys::new_int(),
                 values: Vec::new(),
-                next_leaf: None,
+                next_leaf: OptNodeId::NONE,
             }];
             self.root = 0;
             for (stored_key, stored_rid) in pairs {
@@ -1201,7 +1303,7 @@ impl BTree {
                     next_leaf: captured_next_leaf,
                 });
                 if let Node::Leaf { next_leaf, .. } = &mut self.nodes[node_id] {
-                    *next_leaf = Some(right_id);
+                    *next_leaf = OptNodeId::some(right_id);
                 }
 
                 Some((mid_key, right_id))
@@ -1310,7 +1412,7 @@ impl BTree {
                     } else if pos > 0 && pos < keys.len() {
                         CompositeInsertCheck::DefinitelyAbsent
                     } else if pos > 0 && pos == keys.len() {
-                        match *next_leaf {
+                        match next_leaf.get() {
                             None => CompositeInsertCheck::DefinitelyAbsent,
                             Some(nid) => CompositeInsertCheck::CheckNextLeaf(nid, key.clone()),
                         }
@@ -1346,7 +1448,7 @@ impl BTree {
                     next_leaf: captured_next_leaf,
                 });
                 if let Node::Leaf { next_leaf, .. } = &mut self.nodes[node_id] {
-                    *next_leaf = Some(right_id);
+                    *next_leaf = OptNodeId::some(right_id);
                 }
 
                 Some((mid_key, right_id))
@@ -1459,7 +1561,7 @@ impl BTree {
                     std::cmp::Ordering::Greater => return matches,
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         matches
     }
@@ -1486,7 +1588,7 @@ impl BTree {
                 } => (
                     (0..keys.len())
                         .position(|idx| keys.eq_value_at(idx, key) && values[idx] == rid),
-                    *next_leaf,
+                    next_leaf.get(),
                     !keys.is_empty() && keys.cmp_value_at(keys.len() - 1, key).is_gt(),
                 ),
                 Node::Internal { .. } => unreachable!("leaf chain pointed at an internal node"),
@@ -1546,7 +1648,7 @@ impl BTree {
                     pairs.extend(generic.iter().cloned().zip(values.iter().copied()));
                 }
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         pairs.sort_by(|(left_key, left_rid), (right_key, right_rid)| {
             left_key.cmp(right_key).then_with(|| {
@@ -1622,7 +1724,7 @@ impl BTree {
             if hi < keys.len() {
                 break;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         out
     }
@@ -1739,7 +1841,7 @@ impl BTree {
             if count >= walk_cap || visited_leaves >= max_leaves {
                 break;
             }
-            current = *next_leaf;
+            current = next_leaf.get();
         }
         if reached_end {
             return BoundedRangeEstimate {
@@ -1904,7 +2006,7 @@ impl BTree {
                         }
                     }
                 }
-                current = *next_leaf;
+                current = next_leaf.get();
             }
         }
 
@@ -2012,13 +2114,7 @@ impl BTree {
         loop {
             match &self.nodes[node_id] {
                 Node::Leaf { keys, values, .. } => match keys {
-                    NodeKeys::Int(keys) => {
-                        let pos = lower_bound_i64(keys, key);
-                        if pos < keys.len() && keys[pos] == key {
-                            return Some(values[pos]);
-                        }
-                        return None;
-                    }
+                    NodeKeys::Int(keys) => return lookup_int_leaf(keys, values, key),
                     NodeKeys::Generic(keys) => {
                         let result = keys.binary_search_by(|k| match k {
                             Value::Int(i) => i.cmp(&key),
@@ -2146,7 +2242,7 @@ impl BTree {
                 // delete target.
                 if let Some(last) = keys.last_int() {
                     if last < sorted_keys[key_cursor] {
-                        current = *next_leaf;
+                        current = next_leaf.get();
                         continue;
                     }
                 }
@@ -2183,7 +2279,7 @@ impl BTree {
                 }
                 keys.truncate(write);
                 values.truncate(write);
-                *next_leaf
+                next_leaf.get()
             } else {
                 break;
             };
@@ -2235,7 +2331,7 @@ impl BTree {
             } = &mut self.nodes[nid]
             {
                 if keys.is_empty() {
-                    *next_leaf
+                    next_leaf.get()
                 } else if keys
                     .cmp_value_at(keys.len() - 1, &sorted_keys[key_cursor])
                     .is_lt()
@@ -2253,7 +2349,7 @@ impl BTree {
                             last_surviving_prefix = None;
                         }
                     }
-                    *next_leaf
+                    next_leaf.get()
                 } else {
                     let mut write = 0usize;
                     let mut prev_surviving_in_leaf: Option<usize> = None;
@@ -2314,7 +2410,7 @@ impl BTree {
                             last_surviving_prefix = None;
                         }
                     }
-                    *next_leaf
+                    next_leaf.get()
                 }
             } else {
                 break;
@@ -2349,7 +2445,7 @@ impl BTree {
                     if let Some(first) = keys.first_value() {
                         return Some(first);
                     }
-                    start_leaf = *next_leaf;
+                    start_leaf = next_leaf.get();
                 }
                 Node::Internal { .. } => return None,
             }
@@ -2405,7 +2501,7 @@ impl BTree {
                 break;
             }
             let old_next_leaf = match &self.nodes[nid] {
-                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Leaf { next_leaf, .. } => next_leaf.get(),
                 Node::Internal { .. } => break,
             };
             let upper_key = self.first_non_empty_leaf_key(old_next_leaf);
@@ -2532,7 +2628,7 @@ impl BTree {
                 self.nodes[nid] = Node::Leaf {
                     keys: NodeKeys::from_values(merged_keys),
                     values: merged_values,
-                    next_leaf: old_next_leaf,
+                    next_leaf: OptNodeId::from_opt(old_next_leaf),
                 };
             } else {
                 // Split evenly into chunks of at most ORDER (targeting ~75% fill
@@ -2559,7 +2655,7 @@ impl BTree {
                     self.nodes.push(Node::Leaf {
                         keys: NodeKeys::from_values(ck),
                         values: cv,
-                        next_leaf: None,
+                        next_leaf: OptNodeId::NONE,
                     });
                     tail_ids.push(id);
                 }
@@ -2568,12 +2664,12 @@ impl BTree {
                 self.nodes[nid] = Node::Leaf {
                     keys: NodeKeys::from_values(first_keys),
                     values: first_vals,
-                    next_leaf: first_next,
+                    next_leaf: OptNodeId::from_opt(first_next),
                 };
                 for idx in 0..tail_ids.len() {
                     let next = tail_ids.get(idx + 1).copied().or(old_next_leaf);
                     if let Node::Leaf { next_leaf, .. } = &mut self.nodes[tail_ids[idx]] {
-                        *next_leaf = next;
+                        *next_leaf = OptNodeId::from_opt(next);
                     }
                 }
             }
@@ -2593,7 +2689,7 @@ impl BTree {
         let mut cur = Some(leftmost);
         while let Some(id) = cur {
             let next = match &self.nodes[id] {
-                Node::Leaf { next_leaf, .. } => *next_leaf,
+                Node::Leaf { next_leaf, .. } => next_leaf.get(),
                 Node::Internal { .. } => break,
             };
             let node = std::mem::replace(
@@ -2601,7 +2697,7 @@ impl BTree {
                 Node::Leaf {
                     keys: NodeKeys::new_generic(),
                     values: Vec::new(),
-                    next_leaf: None,
+                    next_leaf: OptNodeId::NONE,
                 },
             );
             if let Node::Leaf { keys, values, .. } = node {
@@ -2609,7 +2705,7 @@ impl BTree {
                     new_nodes.push(Node::Leaf {
                         keys,
                         values,
-                        next_leaf: None,
+                        next_leaf: OptNodeId::NONE,
                     });
                 }
             }
@@ -2620,7 +2716,7 @@ impl BTree {
             new_nodes.push(Node::Leaf {
                 keys: NodeKeys::new_int(),
                 values: Vec::new(),
-                next_leaf: None,
+                next_leaf: OptNodeId::NONE,
             });
             self.nodes = new_nodes;
             self.root = 0;
@@ -2634,7 +2730,11 @@ impl BTree {
                 keys, next_leaf, ..
             } = node
             {
-                *next_leaf = if i + 1 < n_leaves { Some(i + 1) } else { None };
+                *next_leaf = if i + 1 < n_leaves {
+                    OptNodeId::some(i + 1)
+                } else {
+                    OptNodeId::NONE
+                };
                 level.push((keys.get_value(0), i));
             }
         }
@@ -2710,7 +2810,7 @@ impl BTree {
                             } else if pos > 0 && pos < keys.len() {
                                 DeletePrefixOutcome::Gone
                             } else if pos > 0 && pos == keys.len() {
-                                match *next_leaf {
+                                match next_leaf.get() {
                                     None => DeletePrefixOutcome::Gone,
                                     Some(nid) => DeletePrefixOutcome::CheckNextLeaf(nid),
                                 }
@@ -2852,9 +2952,7 @@ impl BTree {
                                 remaining_skip = 0;
                                 for (offset, &rid) in values[begin..last_excl].iter().enumerate() {
                                     let index = begin + offset;
-                                    if keys
-                                        .with_value_at(index, |val| visit(val, rid))?
-                                        .is_break()
+                                    if keys.with_value_at(index, |val| visit(val, rid))?.is_break()
                                     {
                                         return Ok(());
                                     }
@@ -2865,8 +2963,8 @@ impl BTree {
                             return Ok(());
                         }
                     }
-                    match next_leaf {
-                        Some(next) => node_id = *next,
+                    match next_leaf.get() {
+                        Some(next) => node_id = next,
                         None => return Ok(()),
                     }
                 }
@@ -3116,7 +3214,7 @@ impl BTree {
                     if done {
                         break;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3146,7 +3244,7 @@ impl BTree {
                             results.push((keys.get_value(i), rid));
                         }
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3182,7 +3280,7 @@ impl BTree {
                     if done {
                         break;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3395,7 +3493,7 @@ impl BTree {
                     if hi < keys.len() {
                         return count;
                     }
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3446,7 +3544,7 @@ impl BTree {
                     keys, next_leaf, ..
                 } => {
                     count += keys.len();
-                    current = *next_leaf;
+                    current = next_leaf.get();
                 }
                 _ => break,
             }
@@ -3554,10 +3652,10 @@ impl BTree {
                         buf.extend_from_slice(&rid.page_id.to_le_bytes());
                         buf.extend_from_slice(&rid.slot_index.to_le_bytes());
                     }
-                    match next_leaf {
+                    match next_leaf.get() {
                         Some(nid) => {
                             buf.push(1);
-                            buf.extend_from_slice(&(*nid as u32).to_le_bytes());
+                            buf.extend_from_slice(&(nid as u32).to_le_bytes());
                         }
                         None => {
                             buf.push(0);
@@ -3739,9 +3837,16 @@ impl BTree {
                     }
                     let has_next = read_u8(&buf, &mut pos)? != 0;
                     let next_leaf = if has_next {
-                        Some(read_u32(&buf, &mut pos)? as usize)
+                        let raw = read_u32(&buf, &mut pos)?;
+                        if raw as usize >= n_nodes {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("btree next_leaf index {raw} out of range ({n_nodes})"),
+                            ));
+                        }
+                        OptNodeId::some(raw as usize)
                     } else {
-                        None
+                        OptNodeId::NONE
                     };
                     nodes.push(Node::Leaf {
                         keys,

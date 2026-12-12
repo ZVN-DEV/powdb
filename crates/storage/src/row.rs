@@ -1140,6 +1140,61 @@ pub fn decode_row(schema: &Schema, data: &[u8]) -> Row {
     values
 }
 
+#[cold]
+#[inline(never)]
+fn decode_utf8_lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[inline]
+fn decode_inline_col(plan: InlineColPlan, body: &[u8], var_data_start: usize) -> Value {
+    match plan {
+        InlineColPlan::Int(pos) => Value::Int(i64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Float(pos) => Value::Float(f64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Bool(pos) => Value::Bool(body[pos] != 0),
+        InlineColPlan::DateTime(pos) => Value::DateTime(i64::from_le_bytes(
+            body[pos..pos + 8]
+                .try_into()
+                .expect("invariant: 8-byte slice"),
+        )),
+        InlineColPlan::Uuid(pos) => {
+            let mut v = [0u8; 16];
+            v.copy_from_slice(&body[pos..pos + 16]);
+            Value::Uuid(v)
+        }
+        InlineColPlan::Str(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            let bytes = &body[var_data_start + var_offset..var_data_start + var_next];
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Value::Str(s.to_owned()),
+                Err(_) => Value::Str(decode_utf8_lossy(bytes)),
+            }
+        }
+        InlineColPlan::Bytes(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            Value::Bytes(body[var_data_start + var_offset..var_data_start + var_next].to_vec())
+        }
+        InlineColPlan::Json(off_pos) => {
+            let offs = &body[off_pos..off_pos + 4];
+            let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
+            let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
+            Value::Json(body[var_data_start + var_offset..var_data_start + var_next].into())
+        }
+    }
+}
+
 /// Decode an inline v0/v1 row body (already past the optional `PROW` prefix)
 /// with the table's immutable cached layout in a single pass with zero
 /// auxiliary allocations.
@@ -1154,59 +1209,19 @@ pub(crate) fn decode_inline_body_with_layout(layout: &RowLayout, body: &[u8]) ->
     let var_data_start = layout.inline_var_data_start;
     let _metadata = &body[..var_data_start];
     let null_bitmap = &body[bitmap_start..fixed_start];
-    let has_nulls = null_bitmap.iter().any(|&b| b != 0);
     let mut values = Vec::with_capacity(layout.inline_decode_plan.len());
-    for (col_idx, &plan) in layout.inline_decode_plan.iter().enumerate() {
-        if has_nulls && ((null_bitmap[col_idx >> 3] >> (col_idx & 7)) & 1 == 1) {
-            values.push(Value::Empty);
-            continue;
+    if null_bitmap.iter().all(|&b| b == 0) {
+        for &plan in &layout.inline_decode_plan {
+            values.push(decode_inline_col(plan, body, var_data_start));
         }
-        let val = match plan {
-            InlineColPlan::Int(pos) => Value::Int(i64::from_le_bytes(
-                body[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            InlineColPlan::Float(pos) => Value::Float(f64::from_le_bytes(
-                body[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            InlineColPlan::Bool(pos) => Value::Bool(body[pos] != 0),
-            InlineColPlan::DateTime(pos) => Value::DateTime(i64::from_le_bytes(
-                body[pos..pos + 8]
-                    .try_into()
-                    .expect("invariant: 8-byte slice"),
-            )),
-            InlineColPlan::Uuid(pos) => {
-                let mut v = [0u8; 16];
-                v.copy_from_slice(&body[pos..pos + 16]);
-                Value::Uuid(v)
+    } else {
+        for (col_idx, &plan) in layout.inline_decode_plan.iter().enumerate() {
+            if (null_bitmap[col_idx >> 3] >> (col_idx & 7)) & 1 == 1 {
+                values.push(Value::Empty);
+            } else {
+                values.push(decode_inline_col(plan, body, var_data_start));
             }
-            InlineColPlan::Str(off_pos) => {
-                let offs = &body[off_pos..off_pos + 4];
-                let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-                let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-                let bytes = &body[var_data_start + var_offset..var_data_start + var_next];
-                match std::str::from_utf8(bytes) {
-                    Ok(s) => Value::Str(s.to_owned()),
-                    Err(_) => Value::Str(String::from_utf8_lossy(bytes).into_owned()),
-                }
-            }
-            InlineColPlan::Bytes(off_pos) => {
-                let offs = &body[off_pos..off_pos + 4];
-                let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-                let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-                Value::Bytes(body[var_data_start + var_offset..var_data_start + var_next].to_vec())
-            }
-            InlineColPlan::Json(off_pos) => {
-                let offs = &body[off_pos..off_pos + 4];
-                let var_offset = u16::from_le_bytes([offs[0], offs[1]]) as usize;
-                let var_next = u16::from_le_bytes([offs[2], offs[3]]) as usize;
-                Value::Json(body[var_data_start + var_offset..var_data_start + var_next].into())
-            }
-        };
-        values.push(val);
+        }
     }
     values
 }
