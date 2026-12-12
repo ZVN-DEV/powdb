@@ -144,7 +144,7 @@ impl IndexedCol {
     /// Composite keys include a type byte. Match the heap decoder even when
     /// the caller supplied epoch micros as an integer (including old defaults).
     /// Keep the common case borrowed, especially for strings and byte slices.
-    fn composite_value<'a>(
+    pub(crate) fn composite_value<'a>(
         &self,
         schema: &Schema,
         value: &'a Value,
@@ -1390,10 +1390,11 @@ impl Table {
     /// the write-side hot paths iterate `indexed_cols` directly.
     #[inline]
     pub fn index(&self, col_name: &str) -> Option<&BTree> {
-        self.indexed_cols
-            .iter()
-            .find(|c| c.col_name == col_name)
-            .map(|c| &c.btree)
+        self.indexed_column(col_name).map(|c| &c.btree)
+    }
+
+    pub(crate) fn indexed_column(&self, name: &str) -> Option<&IndexedCol> {
+        self.indexed_cols.iter().find(|col| col.col_name == name)
     }
 
     /// Mutable counterpart to [`Self::index`].

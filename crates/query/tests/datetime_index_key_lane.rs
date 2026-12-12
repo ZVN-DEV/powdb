@@ -97,6 +97,23 @@ fn datetime_keys_survive_mixed_writes_and_reopen() {
         assert_eq!(table.index_lookup_all("ts", &key).len(), 2);
         assert_eq!(table.index_lookup_all_by_slot(slot, &key).len(), 2);
         assert!(table.index_is_hot_by_slot(slot, &key));
+        let catalog = e.catalog();
+        assert_eq!(catalog.index_key_count_capped("E", "ts", &key, 10), Some(2));
+        assert_eq!(
+            catalog
+                .index_key_estimate_bounded("E", "ts", &key, 10)
+                .unwrap()
+                .estimated_rows,
+            2
+        );
+        let bound = Some((&key, true));
+        assert_eq!(
+            catalog
+                .index_range_estimate_bounded("E", "ts", bound, bound, 10)
+                .unwrap()
+                .estimated_rows,
+            2
+        );
     };
     check(&e);
     e.catalog_mut().checkpoint().unwrap();

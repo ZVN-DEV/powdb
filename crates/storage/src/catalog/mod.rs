@@ -4584,12 +4584,14 @@ impl Catalog {
         key: &Value,
         cap: usize,
     ) -> Option<usize> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        Some(if unique {
-            tree.count_key_capped(key, cap)
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        Some(if entry.unique {
+            entry.btree.count_key_capped(key, cap)
         } else {
-            tree.count_prefix_capped(key, cap)
+            entry
+                .btree
+                .count_prefix_capped(&entry.composite_value(table.schema(), key), cap)
         })
     }
 
@@ -4619,12 +4621,14 @@ impl Catalog {
         key: &Value,
         walk_cap: usize,
     ) -> Option<BoundedRangeEstimate> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        Some(if unique {
-            tree.estimate_raw_key(key, walk_cap)
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        Some(if entry.unique {
+            entry.btree.estimate_raw_key(key, walk_cap)
         } else {
-            tree.estimate_prefix(key, walk_cap)
+            entry
+                .btree
+                .estimate_prefix(&entry.composite_value(table.schema(), key), walk_cap)
         })
     }
 
@@ -4653,9 +4657,10 @@ impl Catalog {
         end: Option<(&Value, bool)>,
         walk_cap: usize,
     ) -> Option<BoundedRangeEstimate> {
-        let unique = self.is_index_unique(table, column)?;
-        let tree = self.get_table(table)?.index(column)?;
-        if unique {
+        let table = self.get_table(table)?;
+        let entry = table.indexed_column(column)?;
+        let tree = &entry.btree;
+        if entry.unique {
             let lo = match start {
                 Some((v, true)) => std::ops::Bound::Included(v),
                 Some((v, false)) => std::ops::Bound::Excluded(v),
@@ -4668,7 +4673,13 @@ impl Catalog {
             };
             Some(tree.estimate_raw_range(lo, hi, walk_cap))
         } else {
-            Some(tree.estimate_composite_range(start, end, walk_cap))
+            let lower = start.map(|(v, inc)| (entry.composite_value(table.schema(), v), inc));
+            let upper = end.map(|(v, inc)| (entry.composite_value(table.schema(), v), inc));
+            Some(tree.estimate_composite_range(
+                lower.as_ref().map(|(v, inc)| (v.as_ref(), *inc)),
+                upper.as_ref().map(|(v, inc)| (v.as_ref(), *inc)),
+                walk_cap,
+            ))
         }
     }
 
