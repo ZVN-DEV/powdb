@@ -201,6 +201,7 @@ impl Engine {
             return Err(QueryError::CommitOutcomeUnknown);
         }
         self.in_transaction = false;
+        self.catalog_mut_dirty = false;
         self.transaction_aborted.store(false, Ordering::Relaxed);
         Ok(())
     }

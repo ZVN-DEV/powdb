@@ -254,6 +254,34 @@ impl Page {
         Ok(())
     }
 
+    /// [`Self::verify_bytes`] for a caller-owned mutable 4KB page buffer.
+    ///
+    /// Temporarily zeroes `[CRC_OFFSET..CRC_OFFSET + CRC_SIZE]` in place, runs
+    /// a single `crc32fast::hash(buf)` call over the full 4096-byte page (so
+    /// SIMD CRC32 processes one aligned 4KB slice with zero scalar head/tail
+    /// splits), and restores the original CRC bytes before returning. Produces
+    /// the exact same result and error text as [`Self::verify_bytes`].
+    #[inline]
+    pub fn verify_bytes_mut(buf: &mut [u8; PAGE_SIZE]) -> crate::error::Result<()> {
+        page_format_version_from_flags(buf[5])?;
+        if buf[5] & FLAG_HAS_CHECKSUM != 0 {
+            let stored_bytes: [u8; CRC_SIZE] = buf[CRC_OFFSET..CRC_OFFSET + CRC_SIZE]
+                .try_into()
+                .expect("4-byte CRC slice");
+            let stored = u32::from_le_bytes(stored_bytes);
+            buf[CRC_OFFSET..CRC_OFFSET + CRC_SIZE].copy_from_slice(&[0u8; CRC_SIZE]);
+            let actual = crc32fast::hash(buf);
+            buf[CRC_OFFSET..CRC_OFFSET + CRC_SIZE].copy_from_slice(&stored_bytes);
+            if stored != actual {
+                let page_id = u32::from_le_bytes(buf[0..4].try_into().expect("4-byte page_id"));
+                return Err(crate::error::StorageError::PageCorrupt(format!(
+                    "page {page_id} CRC32 mismatch: stored {stored:#010x}, computed {actual:#010x}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this page carries a CRC32. Pages written before checksums
     /// shipped do not, which is why [`Self::from_bytes_verified`] cannot
     /// refuse them outright.
@@ -1324,5 +1352,49 @@ mod tests {
             "expected ~291 rows, got {count}"
         );
         assert_eq!(page.slot_count(), count);
+    }
+
+    #[test]
+    fn test_verify_bytes_mut_matches_verify_bytes() {
+        // 1. Valid checksummed page: passes and leaves buffer untouched.
+        let mut page = Page::new(7, PageType::Data);
+        page.insert(b"hello verify_bytes_mut").unwrap();
+        page.stamp_checksum();
+        let original = *page.as_bytes();
+        let mut copy = original;
+        assert_eq!(
+            Page::verify_bytes_mut(&mut copy).ok(),
+            Page::verify_bytes(&original).ok()
+        );
+        assert_eq!(copy, original, "verify_bytes_mut must restore CRC bytes");
+
+        // 2. Corrupted byte: exact same PageCorrupt error and buffer restored.
+        let mut bad = original;
+        bad[42] ^= 0x55;
+        let expected_err = Page::verify_bytes(&bad).unwrap_err().to_string();
+        let mut bad_mut = bad;
+        let actual_err = Page::verify_bytes_mut(&mut bad_mut)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(actual_err, expected_err);
+        assert_eq!(bad_mut, bad);
+
+        // 3. Legacy unstamped page: accepted without modification.
+        let mut legacy = bad;
+        legacy[5] &= !FLAG_HAS_CHECKSUM;
+        let legacy_orig = legacy;
+        assert!(Page::verify_bytes(&legacy_orig).is_ok());
+        assert!(Page::verify_bytes_mut(&mut legacy).is_ok());
+        assert_eq!(legacy, legacy_orig);
+
+        // 4. Unsupported page format version: exact same error.
+        let mut future = original;
+        future[5] = FLAG_HAS_CHECKSUM | encode_page_version(PAGE_FORMAT_VERSION + 1);
+        let expected_ver_err = Page::verify_bytes(&future).unwrap_err().to_string();
+        let mut future_mut = future;
+        let actual_ver_err = Page::verify_bytes_mut(&mut future_mut)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(actual_ver_err, expected_ver_err);
     }
 }

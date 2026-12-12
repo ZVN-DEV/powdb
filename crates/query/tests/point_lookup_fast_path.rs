@@ -339,3 +339,131 @@ fn point_index_fast_diverts_when_force_generic_path_is_set() {
         "forcing generic path must divert cached PointIndexFast through generic dispatch"
     );
 }
+
+#[test]
+fn point_fast_template_handles_edge_literals_cancellation_and_errors() {
+    use powdb_query::cancel::{self, CancelReason, ExecCancel};
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let mut engine = Engine::new(dir.path()).unwrap();
+    engine
+        .execute_powql("type K { required unique id: int, unique code: str, body: str }")
+        .unwrap();
+    engine
+        .execute_powql(r#"insert K { id := 0, code := "zero", body := "b0" }"#)
+        .unwrap();
+    engine
+        .execute_powql(r#"insert K { id := -42, code := "neg", body := "bneg" }"#)
+        .unwrap();
+    engine
+        .execute_powql(r#"insert K { id := 9223372036854775807, code := "max", body := "bmax" }"#)
+        .unwrap();
+    engine
+        .execute_powql(r#"insert K { id := 1, code := "a\"b", body := "besc" }"#)
+        .unwrap();
+
+    // Warm MRU template on unique int lookup.
+    let (_, r0) = rows_of(engine.execute_powql("K filter .id = 0").unwrap());
+    assert_eq!(r0[0][1], Value::Str("zero".into()));
+
+    // Negative zero, negative int, leading zeros, missing int.
+    let (_, rneg0) = rows_of(engine.execute_powql("K filter .id = -0").unwrap());
+    assert_eq!(rneg0[0][1], Value::Str("zero".into()));
+    let (_, rneg) = rows_of(engine.execute_powql("K filter .id = -42").unwrap());
+    assert_eq!(rneg[0][1], Value::Str("neg".into()));
+    let (_, rpad) = rows_of(engine.execute_powql("K filter .id = 000").unwrap());
+    assert_eq!(rpad[0][1], Value::Str("zero".into()));
+
+    // 19-digit i64::MAX must fall back cleanly to canonicalize_fast and match.
+    let (_, rmax) = rows_of(
+        engine
+            .execute_powql("K filter .id = 9223372036854775807")
+            .unwrap(),
+    );
+    assert_eq!(rmax[0][1], Value::Str("max".into()));
+
+    // Injection-shaped / compound / malformed suffixes must never match the template.
+    let (_, compound) = rows_of(
+        engine
+            .execute_powql("K filter .id = 0 or .id = -42")
+            .unwrap(),
+    );
+    assert_eq!(compound.len(), 2);
+    assert!(engine.execute_powql("K filter .id = -").is_err());
+    assert!(engine
+        .execute_powql("K filter .id = 999999999999999999999")
+        .is_err());
+    assert!(engine.execute_powql("K filter .id = 1.5").is_ok());
+
+    // Unique string MRU template: plain ASCII matches, escaped quotes/compounds fall back cleanly.
+    let (_, s0) = rows_of(
+        engine
+            .execute_powql(r#"K filter .code = "zero" { .id }"#)
+            .unwrap(),
+    );
+    assert_eq!(s0, vec![vec![Value::Int(0)]]);
+    let (_, s1) = rows_of(
+        engine
+            .execute_powql(r#"K filter .code = "neg" { .id }"#)
+            .unwrap(),
+    );
+    assert_eq!(s1, vec![vec![Value::Int(-42)]]);
+    let (_, sesc) = rows_of(
+        engine
+            .execute_powql(r#"K filter .code = "a\"b" { .id }"#)
+            .unwrap(),
+    );
+    assert_eq!(sesc, vec![vec![Value::Int(1)]]);
+    let (_, scompound) = rows_of(
+        engine
+            .execute_powql(r#"K filter .code = "zero" or .code = "neg" { .id }"#)
+            .unwrap(),
+    );
+    assert_eq!(scompound.len(), 2);
+
+    // Pre-cancelled token must still reject a warm MRU template lookup.
+    let _ = engine.execute_powql("K filter .id = 0").unwrap();
+    let token = Arc::new(ExecCancel::new());
+    token.cancel(CancelReason::Disconnect);
+    let _guard = cancel::install(token);
+    let cancelled = engine.execute_powql("K filter .id = -42");
+    assert!(
+        matches!(cancelled, Err(QueryError::Cancelled)),
+        "cancelled token must stop MRU template fast path, got {cancelled:?}"
+    );
+    drop(_guard);
+
+    // Explicit transaction: storage corruption on a warm MRU template lookup must
+    // abort the transaction just like run_statement does. Reopen so page 1 is
+    // cold (not shadowed by the insert hot_page) before rotting it on disk.
+    engine.catalog_mut().checkpoint().unwrap();
+    drop(engine);
+    let mut engine = Engine::new(dir.path()).unwrap();
+    let _ = engine.execute_powql("K filter .id = 0").unwrap();
+    let _ = engine.execute_powql("K filter .id = 0").unwrap();
+    engine.execute_powql("begin").unwrap();
+    let heap_path = dir.path().join("K.heap");
+    let mut heap_bytes = std::fs::read(&heap_path).unwrap();
+    // Flip a byte in data page 1 (page 0 is superblock).
+    heap_bytes[4096 + 40] ^= 0xFF;
+    std::fs::write(&heap_path, &heap_bytes).unwrap();
+    let corrupt_err = engine.execute_powql("K filter .id = -42");
+    assert!(
+        corrupt_err.is_err(),
+        "rotted page must still fail on warm MRU template lookup"
+    );
+    let after_err = engine.execute_powql("K filter .id = 999999");
+    assert!(
+        matches!(after_err, Err(QueryError::TransactionAborted)),
+        "failed read inside explicit tx must abort the tx, got {after_err:?}"
+    );
+    // Rollback reopens the catalog from disk, which fails closed on the rotted heap.
+    assert!(
+        matches!(
+            engine.execute_powql("rollback"),
+            Err(QueryError::EnginePoisoned)
+        ),
+        "rollback against a rotted heap must fail closed with EnginePoisoned"
+    );
+}
