@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes no log record, and recovery rebuilt the new table from its logged
   create alone. Recovery now keeps the table the catalog already describes,
   with every index it lists, and replays only the new table's rows onto it.
+  That relies on every logged schema change having finished its catalog
+  write. A `type`, `drop`, `alter ... add column` or `alter ... drop column`
+  whose catalog write fails after it was logged now reports that its outcome
+  is unknown, and the database handle refuses every later statement until the
+  database is reopened, which finishes the statement from the log. Before, the
+  handle kept accepting writes to a table the catalog file did not describe,
+  and a later checkpoint or recovery could leave that table's rows unreadable.
+  Recovery also handles an `alter` whose rewritten rows reached disk before
+  its catalog write did, which a crash between the two left behind.
+- Adding a column, dropping it and adding it again before the next checkpoint
+  no longer makes a crash or a rollback recover that table with the wrong
+  rows. Recovery rewrote the rows for the drop and the second add a second
+  time, moving them under the changes logged after the last add.
 - A row that was updated and later removed by a bulk delete could come back
   after a crash or a rollback, when its page had reached disk before the log
   was checkpointed (ENG-9339).
