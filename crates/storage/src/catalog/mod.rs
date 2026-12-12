@@ -601,15 +601,23 @@ struct MootRecords {
 /// Whether an ALTER record that the catalog does not reflect yet already
 /// rewrote the heap on disk.
 ///
-/// The live statement rewrites every row, stamps every page with the
-/// record's LSN, flushes the heap and only then rewrites `catalog.bin`. A
-/// page reaches that LSN only through that stamp: records after it in the
-/// log carry higher LSNs, and a statement that fails after its record poisons
-/// the handle, so no such record follows an ALTER the catalog does not
-/// reflect. So every page at the barrier means the flush finished and only
-/// the catalog write is missing: it failed, or a crash came between the two.
-/// The rows are then already in the new layout, and the replay arm decodes
-/// them with it instead of rewriting them a second time.
+/// The live statement writes every row into a new heap file, stamps every
+/// page of it with the record's LSN, syncs it, renames it over the table's
+/// heap file, and only then rewrites `catalog.bin` (ENG-9350). The rename is
+/// atomic, so the table's heap file is either the old one, which nothing
+/// stamps with that LSN, or the new one, every page of which carries it.
+/// Records after the ALTER in the log carry higher LSNs, and a statement that
+/// fails after its record poisons the handle, so no such record follows an
+/// ALTER the catalog does not reflect. So every page at the barrier means the
+/// new heap is in place and only the catalog write is missing: it failed, or
+/// a crash came between the two. The rows are then already in the new
+/// layout, and the replay arm only rebuilds the indexes for the new schema
+/// instead of rewriting the rows a second time.
+///
+/// An `add column` on a table with no rows keeps its heap file and stamps it
+/// in place. A crash partway through that stamp can leave some pages at the
+/// barrier and some not, which is harmless: there is no row to decode either
+/// way, and the replay arm rewrites nothing for a table with no rows.
 ///
 /// A refused ALTER never reaches this: every refusal comes before the record
 /// is logged (ENG-9348), so a refused statement leaves nothing to replay. A
@@ -1065,6 +1073,10 @@ impl Catalog {
             // disk so subsequent opens hit the fast path.
             let mut table =
                 Table::open_with_indexes(schema, data_dir, &indexed_cols, &expression_metas)?;
+            // A schema-change rewrite that crashed or failed before its rename
+            // leaves its unfinished heap beside the table's. Recovery never
+            // reads it (replay of the ALTER builds a new one), so it goes.
+            let _ = fs::remove_file(data_dir.join(crate::table::rewrite_heap_file_name(&name)));
             table.heap.set_dirty_budget(Arc::clone(&dirty_budget));
             table.set_defaults(defaults);
             table.set_auto_cols(auto_cols);
@@ -1804,10 +1816,16 @@ impl Catalog {
                     // Return a freed chain's pages to the in-memory free list.
                     // Only reached for committed records (uncommitted frees
                     // are skipped above), so a live row can never lose its
-                    // chain to a rolled-back free.
+                    // chain to a rolled-back free. A page written after the
+                    // free stays off the list: an ALTER rewrite between the
+                    // two leaves a heap whose pages all carry its barrier LSN
+                    // and whose chains are logged by no record, so the page
+                    // id may name a live chain now (ENG-9350).
                     if let Some((table_name, pages)) = decode_overflow_free_payload(&rec.data) {
                         if let Some(slot) = self.name_to_slot.get(&table_name).copied() {
-                            self.tables[slot].heap.release_overflow_pages(&pages);
+                            self.tables[slot]
+                                .heap
+                                .release_overflow_pages_freed_at(&pages, rec.lsn);
                         } else {
                             note_dropped(
                                 index,
@@ -1902,30 +1920,40 @@ impl Catalog {
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
                             let tbl = &mut self.tables[slot];
                             if !tbl.schema.columns.iter().any(|c| c.name == col.name) {
-                                let mut old_schema = tbl.schema.clone();
+                                let old_schema = tbl.schema.clone();
                                 let has_rows = tbl.heap.has_rows()?;
                                 let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                 tbl.schema.columns.push(col);
                                 tbl.refresh_layout();
-                                if rewritten {
-                                    old_schema = tbl.schema.clone();
-                                }
-                                if has_rows {
+                                let data_dir = self.data_dir.clone();
+                                // The new heap already replaced the old one:
+                                // its rows are in the new layout, and only
+                                // the indexes need the new schema.
+                                let applied = if !has_rows {
+                                    Ok(())
+                                } else if rewritten {
+                                    tbl.rebuild_indexes_for_new_schema(&data_dir)
+                                } else {
                                     let fill = vec![Value::Empty; tbl.schema.columns.len()];
-                                    let data_dir = self.data_dir.clone();
-                                    tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir)
-                                        .map_err(|error| {
-                                            StorageError::WalReplay(format!(
-                                                "table '{table_name}': add column rewrite failed: {error}"
-                                            ))
-                                        })?;
-                                }
+                                    tbl.rewrite_rows_for_schema_change(
+                                        &old_schema,
+                                        &fill,
+                                        &data_dir,
+                                        rec.lsn,
+                                    )
+                                };
+                                applied.map_err(|error| {
+                                    StorageError::WalReplay(format!(
+                                        "table '{table_name}': add column rewrite failed: {error}"
+                                    ))
+                                })?;
                             }
                             // Stamp every page with the DDL's LSN so a
                             // subsequent restart's per-page check skips the
                             // pre-DDL Insert/Update/Delete records — they
                             // have already been folded into the new layout
-                            // by the rewrite above. See
+                            // by the rewrite above. A rewritten heap already
+                            // carries it on every page. See
                             // `stamp_all_pages_min_lsn` doc.
                             if rec.lsn > 0 {
                                 tbl.heap.stamp_all_pages_min_lsn(rec.lsn).map_err(|error| {
@@ -1947,34 +1975,46 @@ impl Catalog {
                             Some(&table_name),
                         )?;
                         if let Some(&slot) = self.name_to_slot.get(&table_name) {
+                            let mut removed_ids: Vec<u64> = Vec::new();
                             {
                                 let tbl = &mut self.tables[slot];
                                 if let Some(idx) =
                                     tbl.schema.columns.iter().position(|c| c.name == col_name)
                                 {
-                                    let mut old_schema = tbl.schema.clone();
+                                    let old_schema = tbl.schema.clone();
                                     let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
                                     tbl.schema.columns.remove(idx);
                                     for (i, c) in tbl.schema.columns.iter_mut().enumerate() {
                                         c.position = i as u16;
                                     }
                                     tbl.refresh_layout();
-                                    if rewritten {
-                                        old_schema = tbl.schema.clone();
-                                    }
+                                    // An expression index on the dropped column goes
+                                    // before the rewrite, as in the live statement: the
+                                    // index rebuild refuses an index whose root column
+                                    // is gone. Its file is removed below.
+                                    removed_ids
+                                        .extend(tbl.remove_expression_indexes_for_root(&col_name));
                                     // Always rewrite, even with no rows: the rewrite is
                                     // also where every surviving index re-reads its
                                     // column position by name, and a drop shifts every
                                     // column after the dropped one. Same as the live
-                                    // `alter_table_drop_column`.
-                                    let fill = vec![Value::Empty; tbl.schema.columns.len()];
+                                    // `alter_table_drop_column`. When the new heap
+                                    // already replaced the old one, its rows are in the
+                                    // new layout and only the indexes need the new
+                                    // schema.
                                     let data_dir = self.data_dir.clone();
-                                    tbl.rewrite_rows_for_schema_change(
-                                        &old_schema,
-                                        &fill,
-                                        &data_dir,
-                                    )
-                                    .map_err(|error| {
+                                    let applied = if rewritten {
+                                        tbl.rebuild_indexes_for_new_schema(&data_dir)
+                                    } else {
+                                        let fill = vec![Value::Empty; tbl.schema.columns.len()];
+                                        tbl.rewrite_rows_for_schema_change(
+                                            &old_schema,
+                                            &fill,
+                                            &data_dir,
+                                            rec.lsn,
+                                        )
+                                    };
+                                    applied.map_err(|error| {
                                         StorageError::WalReplay(format!(
                                             "table '{table_name}': drop column rewrite failed: {error}"
                                         ))
@@ -1989,13 +2029,20 @@ impl Catalog {
                                 }
                             }
 
-                            let removed_ids =
-                                self.tables[slot].remove_expression_indexes_for_root(&col_name);
+                            removed_ids.extend(
+                                self.tables[slot].remove_expression_indexes_for_root(&col_name),
+                            );
+                            // Not before the catalog without the index is on
+                            // disk: a recovery that stops before then leaves a
+                            // catalog that still lists the index, and the next
+                            // open would rebuild a missing file from a heap
+                            // already in the new layout, decoding it with the
+                            // old schema.
                             for index_id in removed_ids {
-                                let idx_path = self
-                                    .data_dir
-                                    .join(expression_index_file_name(&table_name, index_id));
-                                let _ = fs::remove_file(idx_path);
+                                unlink_after_persist.push(
+                                    self.data_dir
+                                        .join(expression_index_file_name(&table_name, index_id)),
+                                );
                             }
                         }
                     }
@@ -5401,27 +5448,31 @@ impl Catalog {
         tbl.refresh_layout();
 
         // From here on a failure leaves the logged statement half applied.
-        let mut applied = Ok(());
-        if has_rows {
+        let applied = if has_rows {
             // Build the "fill" template: all Empty, matching the new
             // schema width. `rewrite_rows_for_schema_change` will
             // overwrite old-column slots from each live row and leave
-            // the new slot as Empty.
+            // the new slot as Empty. It builds the new heap in its own
+            // file, stamped with the barrier LSN, and renames it over the
+            // table's heap only once it is complete and synced (ENG-9350).
             let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-            applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
-        }
-        // P0 fix (v0.4.3): stamp every heap page with the DDL record's
-        // LSN so any pre-DDL Insert/Update/Delete WAL record gets
-        // skipped on replay. Without this barrier, a restart after
-        // `alter add column` would replay pre-alter inserts (encoded in
-        // the OLD layout) onto a heap that's already in the NEW layout,
-        // producing a mixed-version heap that panics on the next
-        // projection. Regression: see `restart_after_alter_add_column_then_index`.
-        if barrier_lsn > 0 {
-            applied = applied
-                .and_then(|()| tbl.heap.stamp_all_pages_min_lsn(barrier_lsn))
-                .and_then(|()| tbl.heap.flush());
-        }
+            tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir, barrier_lsn)
+        } else if barrier_lsn > 0 {
+            // No row changes layout, so the heap keeps its file. P0 fix
+            // (v0.4.3): stamp every heap page with the DDL record's LSN so
+            // any pre-DDL Insert/Update/Delete WAL record gets skipped on
+            // replay. Without this barrier, a restart after `alter add
+            // column` would replay pre-alter inserts (encoded in the OLD
+            // layout) onto a heap that's already in the NEW layout,
+            // producing a mixed-version heap that panics on the next
+            // projection. Regression: see
+            // `restart_after_alter_add_column_then_index`.
+            tbl.heap
+                .stamp_all_pages_min_lsn(barrier_lsn)
+                .and_then(|()| tbl.heap.flush())
+        } else {
+            Ok(())
+        };
 
         if let Err(error) = applied.and_then(|()| self.persist()) {
             return Err(self.fail_ddl(logged, VERB, table, error));
@@ -5534,14 +5585,13 @@ impl Catalog {
         // empty table left those indexes on their old positions, so the next
         // insert indexed past the end of the row and aborted the process. On
         // an empty heap it rewrites nothing and rebuilds empty indexes.
+        //
+        // The rewrite stamps the new heap with the barrier LSN (the P0 fix in
+        // `alter_table_add_column`) and makes it durable before it replaces
+        // the old one (ENG-9350).
         let fill: Vec<Value> = vec![Value::Empty; tbl.schema.columns.len()];
-        let mut applied = tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir);
-        // P0 fix: see matching comment in alter_table_add_column.
-        if barrier_lsn > 0 {
-            applied = applied
-                .and_then(|()| tbl.heap.stamp_all_pages_min_lsn(barrier_lsn))
-                .and_then(|()| tbl.heap.flush());
-        }
+        let applied =
+            tbl.rewrite_rows_for_schema_change(&old_schema, &fill, &data_dir, barrier_lsn);
 
         if let Err(error) = applied.and_then(|()| self.persist()) {
             return Err(self.fail_ddl(logged, VERB, table, error));
@@ -5620,6 +5670,9 @@ mod ddl_payload;
 mod file;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod alter_crash_tests;
 mod wal_payload;
 
 use ddl_payload::*;
