@@ -1,15 +1,5 @@
-//! A non-unique `datetime` index can hold one row under an Int-tagged key and
-//! another under a DateTime-tagged key (ENG-9337): `coerce_value` keeps the
-//! `Value::Int` a PowQL integer literal writes, while `alter ... add index`
-//! keys every existing row from the `Value::DateTime` it decodes. A probe built
-//! from a DateTime-typed key searches only the DateTime lane.
-//!
-//! Correlated subqueries carry an outer `datetime` as `Expr::ValueLit`, and a
-//! materialized IN-subquery list does too. Those keys must not become index
-//! probes (equality, range or IN-list) on a non-unique `datetime` index, or the
-//! Int-lane rows silently drop out. Every query here runs against an indexed
-//! table and an identical unindexed twin; the twin's scan is the reference.
-//! Review PR #295, query finding F1.
+//! ENG-9337: writes, index builds and probes must all use the same timestamp
+//! key. Compare correlated and IN-subquery results with an unindexed twin.
 #![cfg(feature = "testing")]
 
 use powdb_query::executor::Engine;
@@ -52,8 +42,7 @@ fn sorted(mut v: Vec<i64>) -> Vec<i64> {
     v
 }
 
-/// A non-unique datetime index created BEFORE the rows, so the rows written
-/// with integer literals sit under Int-tagged keys.
+/// Create the non-unique index before inserting any integer literals.
 fn datetime_fixture() -> (tempfile::TempDir, Engine) {
     let (d, mut e) = fresh();
     ex(
@@ -69,6 +58,74 @@ fn datetime_fixture() -> (tempfile::TempDir, Engine) {
     ex(&mut e, "insert F { id := 20, ts := 250 }");
     ex(&mut e, "insert F { id := 30, ts := 50 }");
     (d, e)
+}
+
+#[test]
+fn unique_datetime_exclusive_bounds_exclude_the_endpoint_after_literal_inserts() {
+    let (_dir, mut e) = fresh();
+    ex(
+        &mut e,
+        "type T { required id: int, required unique ts: datetime }",
+    );
+    for i in 1..=3 {
+        ex(&mut e, &format!("insert T {{ id := {i}, ts := {i} }}"));
+    }
+    for (op, expected) in [(">", 3), ("<", 1)] {
+        let q = format!("T filter .ts {op} 2 {{ .id }}");
+        assert_eq!(ids_both(&mut e, &q), (vec![expected], vec![expected]));
+    }
+    ex(&mut e, "T filter .ts < 2 delete");
+    let q = "T order .id { .id }";
+    assert_eq!(ids_both(&mut e, q), (vec![2, 3], vec![2, 3]));
+}
+
+#[test]
+fn datetime_keys_survive_mixed_writes_and_reopen() {
+    let (dir, mut e) = datetime_fixture();
+    ex(&mut e, "E filter .ts = 100 update { ts := 200 }");
+    ex(&mut e, "E filter .ts = 300 delete");
+    let check = |e: &Engine| {
+        let table = e.catalog().get_table("E").unwrap();
+        let index = table.index("ts").unwrap();
+        assert_eq!(index.stats().total_entries, 2);
+        assert_eq!(index.stats().distinct_keys, 1);
+        assert_eq!(index.lookup_prefix(&Value::DateTime(200)).len(), 2);
+        assert!(index.lookup_prefix(&Value::Int(200)).is_empty());
+    };
+    check(&e);
+    e.catalog_mut().checkpoint().unwrap();
+    drop(e);
+    check(&Engine::new(dir.path()).unwrap());
+}
+
+#[test]
+fn legacy_mixed_datetime_index_rebuilds_without_writing_readonly_snapshots() {
+    let (dir, mut e) = datetime_fixture();
+    let table = e.catalog_mut().get_table_mut("E").unwrap();
+    let rid = table.scan().next().unwrap().unwrap().0;
+    let index = table.index_mut("ts").unwrap();
+    // Model a v0.30 index containing both a live integer key and a dangling
+    // one from a previous update. Re-tagging the latter would duplicate a row.
+    index.delete_non_unique(&Value::DateTime(100), rid);
+    index.insert_non_unique(Value::Int(100), rid);
+    index.insert_non_unique(Value::Int(999), rid);
+    e.catalog_mut().checkpoint().unwrap();
+    drop(e);
+    let path = dir.path().join("E_ts.idx");
+    let original = std::fs::read(&path).unwrap();
+    let check = |e: &Engine| {
+        let index = e.catalog().get_table("E").unwrap().index("ts").unwrap();
+        assert_eq!(index.stats().total_entries, 3);
+        assert_eq!(index.lookup_prefix(&Value::DateTime(100)), [rid]);
+        let q = "E order .ts desc limit 2 { .id }";
+        assert_eq!(to_ids(q, e.execute_powql_readonly(q)), [3, 2]);
+    };
+    check(&Engine::open_read_only(dir.path()).unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    check(&Engine::new(dir.path()).unwrap());
+    let saved = powdb_storage::btree::BTree::load(&path).unwrap();
+    assert_eq!(saved.stats().total_entries, 3);
+    assert_eq!(saved.lookup_prefix(&Value::DateTime(100)), [rid]);
 }
 
 #[test]
@@ -109,10 +166,8 @@ fn correlated_exists_range_on_datetime_index() {
     assert_eq!(ids_both(&mut e, q), (vec![10, 20, 30], vec![10, 20, 30]));
 }
 
-/// `E` (indexed on `.ts`) and `EN` (no index) hold the same rows. Row 4 was
-/// written before the index existed, so the index keys it in the DateTime
-/// lane; rows 1 to 3 and 5 were written after, in the Int lane. Row 5 spills
-/// its body to an overflow page, so `E` is an overflow table.
+/// Row 4 predates the index. Rows 1 to 3 and 5 were inserted after it;
+/// row 5 spills its body to an overflow page.
 fn mixed_lane_fixture() -> (tempfile::TempDir, Engine) {
     let (d, mut e) = fresh();
     let big = "B".repeat(6000);

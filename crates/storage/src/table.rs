@@ -140,6 +140,24 @@ pub(crate) struct IndexedCol {
     pub btree: BTree,
 }
 
+impl IndexedCol {
+    /// Composite keys include a type byte. Match the heap decoder even when
+    /// the caller supplied epoch micros as an integer (including old defaults).
+    /// Keep the common case borrowed, especially for strings and byte slices.
+    fn composite_value<'a>(
+        &self,
+        schema: &Schema,
+        value: &'a Value,
+    ) -> std::borrow::Cow<'a, Value> {
+        if let Value::Int(micros) = value {
+            if !self.is_int && schema.columns[self.col_idx].type_id == TypeId::DateTime {
+                return std::borrow::Cow::Owned(Value::DateTime(*micros));
+            }
+        }
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
 pub(crate) struct ExpressionIndexedPath {
     pub meta: ExpressionIndexMeta,
     pub root_col_idx: usize,
@@ -483,6 +501,13 @@ impl Table {
                         read_only,
                         "rebuilding pre-v3 non-unique index in NUL-safe format"
                     );
+                    build_from_heap(&idx_path)?
+                } else if !unique
+                    && table.schema.columns[col_idx].type_id == TypeId::DateTime
+                    && loaded.has_legacy_datetime_keys()
+                {
+                    // ENG-9337: old Int-tagged entries can point at deleted or
+                    // reused slots. Reconstruct from live rows, never re-tag.
                     build_from_heap(&idx_path)?
                 } else {
                     // v3 non-unique (or any unique) index: serve as loaded.
@@ -1617,7 +1642,8 @@ impl Table {
             for (row, &rid) in rows.iter().zip(rids) {
                 let val = &row[entry.col_idx];
                 if !val.is_empty() {
-                    batch.push((BTree::make_composite_key(val, rid), rid));
+                    let key = entry.composite_value(&self.schema, val);
+                    batch.push((BTree::make_composite_key(&key, rid), rid));
                 }
             }
             entry.btree.insert_many_sorted(batch);
@@ -1645,7 +1671,8 @@ impl Table {
                 }
                 entry.btree.insert(val.clone(), rid);
             } else {
-                entry.btree.insert_non_unique_ref(val, rid);
+                let key = entry.composite_value(&self.schema, val);
+                entry.btree.insert_non_unique_ref(&key, rid);
             }
         }
     }
@@ -2649,8 +2676,9 @@ impl Table {
                     }
                     entry.btree.insert(val.clone(), new_rid);
                 } else {
-                    entry.btree.delete_non_unique(val, rid);
-                    entry.btree.insert_non_unique_ref(val, new_rid);
+                    let key = entry.composite_value(&self.schema, val);
+                    entry.btree.delete_non_unique(&key, rid);
+                    entry.btree.insert_non_unique_ref(&key, new_rid);
                 }
             }
         }
@@ -2701,8 +2729,9 @@ impl Table {
                     }
                 } else {
                     // Non-unique: delete old composite, insert new composite.
+                    let new_val = entry.composite_value(&self.schema, new_val);
                     if let Some(old_val) = old_val_opt {
-                        if old_val == new_val && new_rid == rid {
+                        if old_val == new_val.as_ref() && new_rid == rid {
                             continue;
                         }
                         if !old_val.is_empty() {
@@ -2710,7 +2739,7 @@ impl Table {
                         }
                     }
                     if !new_val.is_empty() {
-                        entry.btree.insert_non_unique_ref(new_val, new_rid);
+                        entry.btree.insert_non_unique_ref(&new_val, new_rid);
                     }
                 }
             }
