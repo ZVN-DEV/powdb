@@ -2400,6 +2400,11 @@ alter User add status: str                 # "column" keyword is optional
 > `cannot add required column '…' to non-empty table '…': no default value to
 > backfill existing rows with`. Add the column nullable, populate it, then tighten
 > the constraint if needed.
+>
+> A refused ALTER changes nothing, on disk or in the log: every check runs before
+> the statement is written to the WAL, so a later crash or `rollback` cannot
+> apply it. Before this was fixed, the refused column was already in the log and
+> the next crash or failed statement added it anyway.
 
 #### Drop Column
 
@@ -2423,6 +2428,25 @@ alter User add index if not exists .email  # accepted for symmetry
 ```
 
 Indexes are persistent (BIDX format in the data directory) and survive restart. Re-running `add index` on an existing index is already a no-op, so `if not exists` is accepted but does not change behavior.
+
+**Two indexes cannot share a file name.** A column index is stored in
+`<table>_<column>.idx`, so an index on `a.b_c` and one on `a_b.c` would both be
+`a_b_c.idx`, and each would overwrite the other. Whichever comes second is
+refused:
+
+```
+cannot create an index on 'a_b.c': its file 'a_b_c.idx' is already used by the
+index on 'a.b_c'. Index files are named '<table>_<column>.idx', so these two
+names collide; use a table or column name that does not produce the same file name
+```
+
+This covers every way a column index is made: `add index`, `add unique`, a
+`unique` field in a `type` declaration, and the SQL frontend's `UNIQUE` columns
+and `CREATE [UNIQUE] INDEX`. A `type` with a colliding `unique` field is refused
+whole, so the type is not created without its uniqueness. A data directory
+written by an earlier version can already hold such a pair: it still opens, and
+the server logs an error naming both indexes. Drop both and re-create the one
+you need.
 
 **One exception to "range scans use indexes automatically": a `bytes` column.**
 Index keys for a variable-length type carry a length prefix, so the index orders

@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on disk. The header is now written in one piece, and a log that holds only
   the start of a header opens as an empty log, which is what the checkpoint
   had left it as.
+- An `alter <T> add column` or `drop column` no longer makes the heap's last page the target of the next insert, whatever that page is. On a table that had never held a row it is the heap superblock: the insert overwrote it, and every later open failed with `bad heap superblock magic`, even after a clean shutdown (possible since v0.4.3). On a table whose last page held part of a large value, the insert overwrote that value, which then read back as `overflow chain corrupt` (possible since v0.11.0). Only data pages now take new rows, and replay refuses a logged insert that names the superblock (ENG-9347).
+- A refused ALTER, such as `alter <T> add required <col>` on a table with rows, is now refused before anything is written to the WAL. The refused column used to stay in the log, so the next crash or failed statement added it anyway and every later read of the table aborted the server (ENG-9348).
+- Creating a column index whose file name another table's index already uses (`a.b_c` and `a_b.c` both map to `a_b_c.idx`) is now refused instead of letting the two indexes overwrite each other, and opening a directory that already holds such a pair logs an error naming both (ENG-9349).
+- `alter <T> drop column` on a table with no rows no longer leaves the table's other indexes on their old column positions. When an indexed column came after the dropped one, the next insert into the table aborted the server. Recovery had the same gap: after a crash or a failed catalog write between the drop's log record and its catalog save, the reopened table still listed an index on the dropped column, and the next insert aborted the server. Recovery now always rewrites on a replayed drop column.
 
 - `powdb-server` graceful shutdown no longer waits out the full
   `--shutdown-timeout` for a connection that keeps pipelined frames flowing.
