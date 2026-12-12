@@ -2102,3 +2102,130 @@ fn an_auto_archive_hook_publishes_the_log_and_then_truncates_it() {
         "the hook must see the log through its newest record, not a prefix of it"
     );
 }
+
+/// Records every `tracing` event at WARN or above emitted on this thread.
+/// `tracing-subscriber` is not a dependency of this crate; see the same
+/// recorder in `lib.rs`.
+#[derive(Clone, Default)]
+struct RecordedEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl RecordedEvents {
+    fn messages(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl tracing::Subscriber for RecordedEvents {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Render(String);
+        impl tracing::field::Visit for Render {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+        let mut render = Render(format!("{}", event.metadata().level()));
+        event.record(&mut render);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(render.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// ENG-9349: a directory written before index creation refused colliding
+/// file names can already hold two column indexes in one file. Opening it
+/// must still succeed, and must log an error that names both indexes.
+#[test]
+fn open_reports_two_column_indexes_that_share_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |table: &str, column: &str| Schema {
+        table_name: table.into(),
+        columns: vec![ColumnDef {
+            name: column.into(),
+            type_id: TypeId::Int,
+            required: true,
+            position: 0,
+        }],
+    };
+    {
+        let mut cat = Catalog::create(dir.path()).unwrap();
+        cat.create_table(schema("a", "b_c")).unwrap();
+        cat.create_table(schema("a_b", "c")).unwrap();
+        cat.create_index_unique("a", "b_c", true).unwrap();
+        // What an older build allowed: bypass the catalog-level refusal.
+        let data_dir = cat.data_dir.clone();
+        cat.by_name_mut("a_b")
+            .unwrap()
+            .create_index_with_unique("c", &data_dir, true)
+            .unwrap();
+        cat.persist().unwrap();
+    }
+
+    for read_only in [false, true] {
+        let recorded = RecordedEvents::default();
+        let opened = tracing::subscriber::with_default(recorded.clone(), || {
+            if read_only {
+                Catalog::open_read_only(dir.path())
+            } else {
+                Catalog::open(dir.path())
+            }
+        });
+        let cat = opened.expect("a shared index file must not stop the open");
+        assert!(cat.has_index("a", "b_c") && cat.has_index("a_b", "c"));
+        drop(cat);
+        let reports: Vec<String> = recorded
+            .messages()
+            .into_iter()
+            .filter(|m| m.contains("share one index file"))
+            .collect();
+        assert_eq!(
+            reports.len(),
+            1,
+            "read_only={read_only}: want one report, got {reports:?}"
+        );
+        for expected in ["ERROR", "a_b_c.idx", "a.b_c", "a_b.c"] {
+            assert!(
+                reports[0].contains(expected),
+                "read_only={read_only}: {expected:?} missing from {}",
+                reports[0]
+            );
+        }
+    }
+
+    // A directory without a collision opens without the report.
+    let clean = tempfile::tempdir().unwrap();
+    {
+        let mut cat = Catalog::create(clean.path()).unwrap();
+        cat.create_table(schema("a", "b_c")).unwrap();
+        cat.create_table(schema("ab", "c")).unwrap();
+        cat.create_index("a", "b_c").unwrap();
+        cat.create_index("ab", "c").unwrap();
+    }
+    let recorded = RecordedEvents::default();
+    tracing::subscriber::with_default(recorded.clone(), || {
+        Catalog::open(clean.path()).unwrap();
+    });
+    assert!(
+        !recorded
+            .messages()
+            .iter()
+            .any(|m| m.contains("share one index file")),
+        "no collision, no report"
+    );
+}

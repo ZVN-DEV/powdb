@@ -2032,6 +2032,24 @@ impl Engine {
                     columns,
                 };
                 refuse_schema_with_no_room_for_a_row(&schema)?;
+                // The implicit unique indexes below are refused when their
+                // `<table>_<column>.idx` file is already another table's
+                // index (ENG-9349). Check them all before the table exists,
+                // so a refusal never leaves a type without its uniqueness.
+                for f in fields.iter().filter(|f| f.unique) {
+                    if let Some((other_table, other_col)) =
+                        self.catalog.column_index_file_conflict(name, &f.name)
+                    {
+                        return Err(QueryError::Execution(
+                            powdb_storage::catalog::column_index_file_conflict_message(
+                                name,
+                                &f.name,
+                                &other_table,
+                                &other_col,
+                            ),
+                        ));
+                    }
+                }
                 self.catalog
                     .create_table_full(schema, defaults, auto_cols)
                     .map_err(QueryError::from_storage_io)?;

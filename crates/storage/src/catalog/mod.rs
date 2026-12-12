@@ -101,6 +101,32 @@ fn refuse_schema_with_no_room_for_a_row(schema: &Schema) -> io::Result<()> {
     ))
 }
 
+/// The file a column index of `table` lives in. Two (table, column) pairs can
+/// name the same file (`a`.`b_c` and `a_b`.`c` are both `a_b_c.idx`), which
+/// is why index creation refuses a name another table's index already holds
+/// (ENG-9349). The naming itself is on-disk format and is unchanged.
+pub(crate) fn column_index_file_name(table: &str, column: &str) -> String {
+    format!("{table}_{column}.idx")
+}
+
+/// The refusal for an index whose file another table's index already uses.
+/// Public so the PowQL executor can refuse a `type` declaration with the same
+/// words before it creates anything.
+pub fn column_index_file_conflict_message(
+    table: &str,
+    column: &str,
+    other_table: &str,
+    other_column: &str,
+) -> String {
+    format!(
+        "cannot create an index on '{table}.{column}': its file '{}' is already used by \
+         the index on '{other_table}.{other_column}'. Index files are named \
+         '<table>_<column>.idx', so these two names collide; use a table or column name \
+         that does not produce the same file name",
+        column_index_file_name(table, column)
+    )
+}
+
 /// On-disk catalog file: lists every table's schema so we can reopen them
 /// after a restart. Format is a small custom binary blob (no serde dep).
 ///
@@ -724,6 +750,7 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
+        cat.report_column_index_file_conflicts();
         cat.replay_wal(archive)?;
         // Restore WAL LSN monotonicity across the restart. Heap pages carry
         // LSNs stamped by replay (catalog.rs set_page_lsn) and by DDL
@@ -829,7 +856,7 @@ impl Catalog {
             tables.push(table);
         }
         let wal = Wal::open_read_only(&wal_path, WAL_BATCH_SIZE)?;
-        Ok(Catalog {
+        let cat = Catalog {
             tables,
             name_to_slot,
             data_dir: data_dir.to_path_buf(),
@@ -854,7 +881,9 @@ impl Catalog {
             sync_poisoned: false,
             pending_wal_sync_mode: None,
             wal_encode_scratch: Vec::new(),
-        })
+        };
+        cat.report_column_index_file_conflicts();
+        Ok(cat)
     }
 
     /// Replay every record currently buffered in the WAL file onto the open
@@ -3457,6 +3486,14 @@ impl Catalog {
         unique: bool,
     ) -> io::Result<()> {
         self.ensure_no_active_transaction_for_ddl("create index")?;
+        {
+            let tbl = self.by_name(table)?;
+            // An existing index is a no-op below, so only a new one can
+            // claim a file.
+            if tbl.schema.column_index(column).is_some() && !tbl.has_index(column) {
+                self.refuse_column_index_file_conflict(table, column)?;
+            }
+        }
         self.invalidate_structure();
         let data_dir = self.data_dir.clone();
         self.by_name_mut(table)?
@@ -4153,6 +4190,80 @@ impl Catalog {
         self.get_table(table)
             .map(|t| t.has_index(column))
             .unwrap_or(false)
+    }
+
+    /// The column index of *another* table whose file an index on
+    /// `table.column` would share, as `(table, column)`, or `None` when the
+    /// file name is free. Column indexes live in `{table}_{column}.idx`, so
+    /// `a`.`b_c` and `a_b`.`c` both map to `a_b_c.idx`; two indexes in one
+    /// file overwrite each other's tree and a drop of either table deletes
+    /// both (ENG-9349). Callers that create several objects in one statement
+    /// (a `type` with `unique` fields) check every index first, so the
+    /// statement is refused before anything is created.
+    pub fn column_index_file_conflict(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<(String, String)> {
+        let file = column_index_file_name(table, column);
+        self.tables
+            .iter()
+            .filter(|other| other.schema.table_name != table)
+            .find_map(|other| {
+                other
+                    .indexed_column_names()
+                    .into_iter()
+                    .find(|other_col| {
+                        column_index_file_name(&other.schema.table_name, other_col) == file
+                    })
+                    .map(|other_col| (other.schema.table_name.clone(), other_col))
+            })
+    }
+
+    /// Refuse an index on `table.column` whose file another table's index
+    /// already uses. See [`Self::column_index_file_conflict`].
+    fn refuse_column_index_file_conflict(&self, table: &str, column: &str) -> io::Result<()> {
+        match self.column_index_file_conflict(table, column) {
+            None => Ok(()),
+            Some((other_table, other_col)) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                column_index_file_conflict_message(table, column, &other_table, &other_col),
+            )),
+        }
+    }
+
+    /// Log an error for every pair of column indexes that share one file.
+    /// Directories created before index creation refused such a pair
+    /// (ENG-9349) can hold one; the open goes ahead, because refusing would
+    /// strand data that is still readable, but the operator is told which
+    /// two indexes are involved so one can be dropped and re-created under a
+    /// table or column name that does not collide.
+    fn report_column_index_file_conflicts(&self) {
+        let mut owners: FxHashMap<String, (String, String)> = FxHashMap::default();
+        for tbl in &self.tables {
+            for col in tbl.indexed_column_names() {
+                let file = column_index_file_name(&tbl.schema.table_name, &col);
+                match owners.get(&file) {
+                    Some((first_table, first_col)) => {
+                        tracing::error!(
+                            file = %file,
+                            first = %format!("{first_table}.{first_col}"),
+                            second = %format!("{}.{col}", tbl.schema.table_name),
+                            "two column indexes share one index file: the index on \
+                             {first_table}.{first_col} and the index on {}.{col} both use \
+                             {file}, so each overwrites the other's tree, lookups on either \
+                             can answer from the other table, and dropping either table \
+                             deletes both. Drop both indexes, then re-create the one you \
+                             need; creating the other is refused while the names collide",
+                            tbl.schema.table_name
+                        );
+                    }
+                    None => {
+                        owners.insert(file, (tbl.schema.table_name.clone(), col));
+                    }
+                }
+            }
+        }
     }
 
     pub fn index_lookup(&self, table: &str, column: &str, key: &Value) -> io::Result<Option<Row>> {
