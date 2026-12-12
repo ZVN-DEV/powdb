@@ -1,7 +1,22 @@
 use crate::page::{Page, PAGE_SIZE};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::MaybeUninit;
 use std::path::Path;
+
+/// 64-byte-aligned uninitialized 4KB page buffer for zero-memset positioned
+/// reads (`pread(2)` directly into the caller's stack frame, avoiding both
+/// pre-zeroing and returning a 4KB array by value) and SIMD-aligned CRC32
+/// verification.
+#[repr(align(64))]
+pub(crate) struct AlignedPageBuf(pub(crate) [MaybeUninit<u8>; PAGE_SIZE]);
+
+impl AlignedPageBuf {
+    #[inline]
+    pub(crate) const fn uninit() -> Self {
+        Self([MaybeUninit::uninit(); PAGE_SIZE])
+    }
+}
 
 // Positioned I/O helpers. Unix uses pread(2)/pwrite(2); Windows uses
 // FileExt::seek_read/seek_write with explicit offsets. Both avoid mutating the
@@ -194,6 +209,78 @@ impl DiskManager {
         // This is the correctness foundation for `unsafe impl Sync for HeapFile`.
         read_exact_at(&self.file, &mut buf, offset)?;
         Ok(buf)
+    }
+
+    /// Read a single 4KB page into caller-owned uninitialized storage without
+    /// pre-zeroing the buffer or copying a 4KB `[u8; PAGE_SIZE]` by value on
+    /// return.
+    ///
+    /// On Unix (outside Miri) this issues `libc::pread` directly into the
+    /// aligned `MaybeUninit` buffer, retrying on `EINTR` and looping on short
+    /// reads, and returns `UnexpectedEof` if EOF is reached before `PAGE_SIZE`
+    /// bytes are read. The returned `&mut [u8; PAGE_SIZE]` is only formed once
+    /// all `PAGE_SIZE` bytes have been written by the kernel.
+    #[inline]
+    pub(crate) fn read_page_uninit<'a>(
+        &self,
+        page_id: u32,
+        buf: &'a mut AlignedPageBuf,
+    ) -> io::Result<&'a mut [u8; PAGE_SIZE]> {
+        #[cfg(all(unix, not(miri)))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            let mut offset = page_id as u64 * PAGE_SIZE as u64;
+            let mut done = 0usize;
+            let base = buf.0.as_mut_ptr() as *mut u8;
+            while done < PAGE_SIZE {
+                let off = libc::off_t::try_from(offset).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "page offset overflows off_t")
+                })?;
+                // SAFETY: `fd` belongs to `&self.file` and stays open for the
+                // duration of `&self`. `base.add(done)` points to
+                // `PAGE_SIZE - done` writable bytes within `buf.0`. `pread(2)`
+                // writes to the buffer without reading uninitialized bytes and
+                // does not modify the kernel file cursor (safe under `&self`).
+                let n = unsafe {
+                    libc::pread(
+                        fd,
+                        base.add(done) as *mut libc::c_void,
+                        PAGE_SIZE - done,
+                        off,
+                    )
+                };
+                if n > 0 {
+                    done += n as usize;
+                    offset += n as u64;
+                } else if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to read full page at offset",
+                    ));
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            // SAFETY: the loop above only completes once `done == PAGE_SIZE`,
+            // so all `PAGE_SIZE` bytes in `buf.0` have been initialized.
+            Ok(unsafe { &mut *(buf.0.as_mut_ptr() as *mut [u8; PAGE_SIZE]) })
+        }
+        #[cfg(not(all(unix, not(miri))))]
+        {
+            for slot in buf.0.iter_mut() {
+                slot.write(0);
+            }
+            // SAFETY: every byte in `buf.0` was initialized above.
+            let slice = unsafe { &mut *(buf.0.as_mut_ptr() as *mut [u8; PAGE_SIZE]) };
+            let offset = page_id as u64 * PAGE_SIZE as u64;
+            read_exact_at(&self.file, slice, offset)?;
+            Ok(slice)
+        }
     }
 
     /// Read `pages.len()` contiguous pages starting at `start_id` in one
@@ -577,6 +664,28 @@ mod tests {
             let page = Page::from_bytes(&buf).unwrap();
             assert_eq!(page.get(0).unwrap(), b"persistent");
         }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_read_page_uninit_matches_read_page_and_eof() {
+        let path = temp_path("disk_uninit");
+        let mut dm = DiskManager::create(&path).unwrap();
+        let p0 = dm.allocate_page().unwrap();
+        let mut page = Page::new(p0, PageType::Data);
+        page.insert(b"uninit-read-test");
+        page.stamp_checksum();
+        dm.write_page(p0, page.as_bytes()).unwrap();
+
+        let expected = dm.read_page(p0).unwrap();
+        let mut aligned = AlignedPageBuf::uninit();
+        let actual = dm.read_page_uninit(p0, &mut aligned).unwrap();
+        assert_eq!(*actual, expected);
+
+        let eof_err = dm.read_page_uninit(99, &mut aligned).unwrap_err();
+        assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        drop(dm);
         std::fs::remove_file(&path).ok();
     }
 }
