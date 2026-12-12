@@ -719,6 +719,12 @@ impl HeapFile {
         self.dirty_budget = budget;
     }
 
+    /// The dirty-page cap this heap is charged against, for a heap built to
+    /// replace this one (see `Table::rewrite_rows_for_schema_change`).
+    pub(crate) fn dirty_budget_handle(&self) -> Arc<DirtyPageBudget> {
+        Arc::clone(&self.dirty_budget)
+    }
+
     /// Pages this heap is currently holding unflushed (test/diagnostic hook).
     pub fn dirty_page_count(&self) -> usize {
         self.dirty_buffer.len()
@@ -1304,6 +1310,72 @@ impl HeapFile {
     /// the next chain allocation within this session.
     pub fn release_overflow_pages(&mut self, pages: &[u32]) {
         self.free_overflow_pages.extend_from_slice(pages);
+    }
+
+    /// Replay of an `OverflowFree` record logged at `lsn`: return to the free
+    /// list only the pages that are still the overflow pages that record
+    /// freed. A page whose LSN is at or past `lsn` was written after the free,
+    /// so the record no longer describes it, and a page that is not an
+    /// overflow page, or is past the end of the file, never was one of this
+    /// heap's freed chain pages. Each such page is kept off the list. Returns
+    /// how many pages were released.
+    ///
+    /// Releasing them anyway put live pages on the free list. An ALTER
+    /// rewrite stamps every page of the heap it leaves with its barrier LSN,
+    /// and its chains are not logged page by page, so a free logged before
+    /// the ALTER named pages that now hold rewritten rows' values. Replay
+    /// freed them, the post-recovery sweep keeps whatever is already on the
+    /// list, and the next spill wrote over a live chain (ENG-9350). Leaving a
+    /// genuinely free page off the list only leaks it until a sweep reclaims
+    /// it: a sweep adds every overflow page no row references.
+    pub(crate) fn release_overflow_pages_freed_at(&mut self, pages: &[u32], lsn: u64) -> usize {
+        let mut released = 0usize;
+        for &page_id in pages {
+            if page_id < self.first_data_page || page_id >= self.disk.num_pages() {
+                continue;
+            }
+            let Ok(buf) = self.disk.read_page(page_id) else {
+                continue;
+            };
+            if buf[4] != PageType::Overflow as u8 {
+                continue;
+            }
+            if lsn > 0 && crate::page::page_lsn(&buf) >= lsn {
+                continue;
+            }
+            self.free_overflow_pages.push(page_id);
+            released += 1;
+        }
+        released
+    }
+
+    /// Grow the file to `pages` pages with empty data pages that carry `lsn`,
+    /// each written straight to disk with its checksum.
+    ///
+    /// A heap built to replace another one (see
+    /// `Table::rewrite_rows_for_schema_change`) is padded to at least the
+    /// page count of the heap it replaces. WAL records logged against the old
+    /// heap name its page ids, and replay skips a record only when its page
+    /// is at or past the record's LSN: a page past the end of the file reads
+    /// as LSN 0, so a record naming it would be redone onto the new heap.
+    /// A zero page would not do either: the next open rewrites a page whose
+    /// type byte is 0 as a fresh page at LSN 0.
+    pub(crate) fn pad_with_empty_data_pages(&mut self, pages: u32, lsn: u64) -> io::Result<()> {
+        if self.disk.num_pages() >= pages {
+            return Ok(());
+        }
+        self.disable_mmap();
+        while self.disk.num_pages() < pages {
+            let page_id = self.disk.allocate_page()?;
+            let mut page = Page::new(page_id, PageType::Data);
+            if lsn > 0 {
+                page.set_lsn(lsn);
+            }
+            page.stamp_checksum();
+            write_page_flushing(&mut self.disk, page_id, page.as_bytes())?;
+            self.note_free_bytes(page_id, page.free_space());
+        }
+        Ok(())
     }
 
     /// Replay must mirror allocation even when an LSN guard skips the write.
@@ -3379,12 +3451,14 @@ impl HeapFile {
     /// [`Self::set_page_lsn`] enforces monotonicity).
     ///
     /// Used by schema-change paths: after `rewrite_rows_for_schema_change`
-    /// converts every row to the new layout, the heap pages must
-    /// advertise an LSN >= the DDL record's LSN so WAL replay knows the
+    /// writes every row in the new layout into a new heap, that heap's pages
+    /// must advertise an LSN >= the DDL record's LSN so WAL replay knows the
     /// pre-DDL Insert/Update/Delete records have already been folded into
     /// the new on-disk layout and must be skipped (otherwise replay would
     /// re-inject rows in the OLD layout next to the rewritten rows and
-    /// corrupt the heap).
+    /// corrupt the heap). The rewrite stamps the new heap before it replaces
+    /// the old one; an ALTER that rewrites no row stamps the table's heap in
+    /// place.
     ///
     /// The stamped set is every page `0..num_pages`, superblock and overflow
     /// pages included, and [`Self::all_pages_at_min_lsn`] checks exactly that
