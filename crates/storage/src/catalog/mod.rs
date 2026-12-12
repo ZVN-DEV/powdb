@@ -109,35 +109,59 @@ pub(crate) fn column_index_file_name(table: &str, column: &str) -> String {
     format!("{table}_{column}.idx")
 }
 
-/// Whether two column index file names name the same file.
-fn column_index_files_collide(a: &str, b: &str) -> bool {
-    a == b
-}
-
 /// Whether two data-directory file names can name one file: they are equal,
 /// or differ only in ASCII letter case, which is the same file on a
 /// case-insensitive file system (the macOS and Windows default). Table and
 /// column names are ASCII (`validate_identifier`), so ASCII folding is the
-/// whole story.
+/// whole story. Creation refuses a table or index whose file name matches an
+/// existing one this way on every platform, so a data directory written on
+/// Linux still opens correctly on macOS (ENG-9351).
 fn same_file_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// The refusal for an index whose file another table's index already uses.
-/// Public so the PowQL executor can refuse a `type` declaration with the same
-/// words before it creates anything.
+/// The refusal for an index whose file another index already uses, exactly
+/// or in another letter case. Public so the PowQL executor can refuse a
+/// `type` declaration with the same words before it creates anything.
 pub fn column_index_file_conflict_message(
     table: &str,
     column: &str,
     other_table: &str,
     other_column: &str,
 ) -> String {
+    let file = column_index_file_name(table, column);
+    let other_file = column_index_file_name(other_table, other_column);
+    if file == other_file {
+        format!(
+            "cannot create an index on '{table}.{column}': its file '{file}' is already used \
+             by the index on '{other_table}.{other_column}'. Index files are named \
+             '<table>_<column>.idx', so these two names collide; use a table or column name \
+             that does not produce the same file name"
+        )
+    } else {
+        format!(
+            "cannot create an index on '{table}.{column}': its file '{file}' is the same file \
+             as '{other_file}', which the index on '{other_table}.{other_column}' uses, on a \
+             case-insensitive file system (the macOS and Windows default). Index files are \
+             named '<table>_<column>.idx', and names that differ only in letter case are \
+             refused on every platform so a data directory stays portable; use a table or \
+             column name that does not produce the same file name"
+        )
+    }
+}
+
+/// The refusal for a table whose heap file is the file of an existing table
+/// on a case-insensitive file system: `T.heap` and `t.heap` are one file on
+/// macOS and Windows, and creating `t` there truncated `T`'s heap (ENG-9351).
+/// `kind` is the noun the caller's language uses, `table` or `type`.
+pub fn table_file_conflict_message(kind: &str, table: &str, other_table: &str) -> String {
     format!(
-        "cannot create an index on '{table}.{column}': its file '{}' is already used by \
-         the index on '{other_table}.{other_column}'. Index files are named \
-         '<table>_<column>.idx', so these two names collide; use a table or column name \
-         that does not produce the same file name",
-        column_index_file_name(table, column)
+        "cannot create {kind} '{table}': its file '{table}.heap' is the same file as \
+         '{other_table}.heap', which {kind} '{other_table}' uses, on a case-insensitive file \
+         system (the macOS and Windows default), where creating it would wipe out \
+         '{other_table}'. Names that differ only in letter case are refused on every platform \
+         so a data directory stays portable; choose a name that differs from '{other_table}' \
+         by more than letter case"
     )
 }
 
@@ -1111,7 +1135,7 @@ impl Catalog {
             writer = ?crate::format::current_format_versions(),
             "opened data directory"
         );
-        cat.report_column_index_file_conflicts();
+        cat.report_file_name_conflicts();
         if let Err(error) = cat.replay_wal(archive) {
             // A refused or failed replay must leave the directory exactly as
             // recoverable as it found it. Dropping `cat` normally would run
@@ -1252,7 +1276,7 @@ impl Catalog {
             pending_wal_sync_mode: None,
             wal_encode_scratch: Vec::new(),
         };
-        cat.report_column_index_file_conflicts();
+        cat.report_file_name_conflicts();
         Ok(cat)
     }
 
@@ -3044,6 +3068,12 @@ impl Catalog {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("table '{name}' already exists"),
+            ));
+        }
+        if let Some(other) = self.table_file_conflict(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                table_file_conflict_message("table", &name, other),
             ));
         }
         let mut declared: Vec<(&str, bool)> = Vec::with_capacity(indexes.len());
@@ -5045,35 +5075,46 @@ impl Catalog {
             .unwrap_or(false)
     }
 
-    /// The column index of *another* table whose file an index on
-    /// `table.column` would share, as `(table, column)`, or `None` when the
-    /// file name is free. Column indexes live in `{table}_{column}.idx`, so
-    /// `a`.`b_c` and `a_b`.`c` both map to `a_b_c.idx`; two indexes in one
-    /// file overwrite each other's tree and a drop of either table deletes
-    /// both (ENG-9349). Callers that create several objects in one statement
-    /// (a `type` with `unique` fields) check every index first, so the
-    /// statement is refused before anything is created.
+    /// The existing table whose heap file a new table `table` would share
+    /// on a case-insensitive file system: one whose name differs from
+    /// `table` only in letter case. `None` when there is none, or when the
+    /// only match is `table` itself (that is "already exists").
+    pub fn table_file_conflict(&self, table: &str) -> Option<&str> {
+        self.tables
+            .iter()
+            .map(|other| other.schema.table_name.as_str())
+            .find(|other| *other != table && same_file_name(other, table))
+    }
+
+    /// The column index whose file an index on `table.column` would share,
+    /// as `(table, column)`, or `None` when the file name is free. Column
+    /// indexes live in `{table}_{column}.idx`, so `a`.`b_c` and `a_b`.`c`
+    /// both map to `a_b_c.idx` (ENG-9349), and `T_a.idx` and `T_A.idx` are
+    /// one file on a case-insensitive file system (ENG-9351), even for two
+    /// columns of one table. Two indexes in one file overwrite each other's
+    /// tree and a drop of either table deletes both. Callers that create
+    /// several objects in one statement (a `type` with `unique` fields)
+    /// check every index first, so the statement is refused before anything
+    /// is created.
     pub fn column_index_file_conflict(
         &self,
         table: &str,
         column: &str,
     ) -> Option<(String, String)> {
         let file = column_index_file_name(table, column);
-        self.tables
-            .iter()
-            .filter(|other| other.schema.table_name != table)
-            .find_map(|other| {
-                other
-                    .indexed_column_names()
-                    .into_iter()
-                    .find(|other_col| {
-                        column_index_files_collide(
-                            &column_index_file_name(&other.schema.table_name, other_col),
-                            &file,
-                        )
-                    })
-                    .map(|other_col| (other.schema.table_name.clone(), other_col))
-            })
+        self.tables.iter().find_map(|other| {
+            let other_table = other.schema.table_name.as_str();
+            other
+                .indexed_column_names()
+                .into_iter()
+                .find(|other_col| {
+                    // The index itself, which `create_index_unique` treats as
+                    // a no-op, is not a conflict.
+                    !(other_table == table && other_col == column)
+                        && same_file_name(&column_index_file_name(other_table, other_col), &file)
+                })
+                .map(|other_col| (other_table.to_string(), other_col))
+        })
     }
 
     /// The refusal for a new table `table` declared with column indexes on
@@ -5093,9 +5134,10 @@ impl Catalog {
                 ));
             }
             let file = column_index_file_name(table, column);
-            if let Some(other) = columns[..at].iter().find(|other| {
-                column_index_files_collide(&column_index_file_name(table, other), &file)
-            }) {
+            if let Some(other) = columns[..at]
+                .iter()
+                .find(|other| same_file_name(&column_index_file_name(table, other), &file))
+            {
                 return Some(column_index_file_conflict_message(
                     table, column, table, other,
                 ));
@@ -5116,18 +5158,39 @@ impl Catalog {
         }
     }
 
-    /// Log an error for every pair of column indexes that share one file.
-    /// Directories created before index creation refused such a pair
-    /// (ENG-9349) can hold one; the open goes ahead, because refusing would
+    /// Log an error for every pair of tables, and every pair of column
+    /// indexes, that share one file, exactly or in another letter case.
+    /// Directories created before creation refused such a pair (ENG-9349,
+    /// ENG-9351) can hold one; the open goes ahead, because refusing would
     /// strand data that is still readable, but the operator is told which
-    /// two indexes are involved so one can be dropped and re-created under a
-    /// table or column name that does not collide.
-    fn report_column_index_file_conflicts(&self) {
+    /// two are involved so one can be dropped and re-created under a name
+    /// that does not collide.
+    fn report_file_name_conflicts(&self) {
+        let mut heaps: FxHashMap<String, &str> = FxHashMap::default();
+        for tbl in &self.tables {
+            let name = tbl.schema.table_name.as_str();
+            match heaps.get(&name.to_ascii_lowercase()) {
+                Some(first) => {
+                    tracing::error!(
+                        first = %first,
+                        second = %name,
+                        "two tables share one heap file on a case-insensitive file system: \
+                         {first}.heap and {name}.heap differ only in letter case, so on macOS \
+                         and Windows both tables read and write one file. Export one table's \
+                         rows, drop it, and re-create it under a name that differs by more \
+                         than letter case"
+                    );
+                }
+                None => {
+                    heaps.insert(name.to_ascii_lowercase(), name);
+                }
+            }
+        }
         let mut owners: FxHashMap<String, (String, String)> = FxHashMap::default();
         for tbl in &self.tables {
             for col in tbl.indexed_column_names() {
                 let file = column_index_file_name(&tbl.schema.table_name, &col);
-                match owners.get(&file) {
+                match owners.get(&file.to_ascii_lowercase()) {
                     Some((first_table, first_col)) => {
                         tracing::error!(
                             file = %file,
@@ -5135,7 +5198,8 @@ impl Catalog {
                             second = %format!("{}.{col}", tbl.schema.table_name),
                             "two column indexes share one index file: the index on \
                              {first_table}.{first_col} and the index on {}.{col} both use \
-                             {file}, so each overwrites the other's tree, lookups on either \
+                             {file} (names that differ only in letter case are one file on \
+                             macOS and Windows), so each overwrites the other's tree, lookups on either \
                              can answer from the other table, and dropping either table \
                              deletes both. Drop both indexes, then re-create the one you \
                              need; creating the other is refused while the names collide",
@@ -5143,7 +5207,10 @@ impl Catalog {
                         );
                     }
                     None => {
-                        owners.insert(file, (tbl.schema.table_name.clone(), col));
+                        owners.insert(
+                            file.to_ascii_lowercase(),
+                            (tbl.schema.table_name.clone(), col),
+                        );
                     }
                 }
             }

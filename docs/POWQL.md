@@ -149,6 +149,18 @@ type Record {
 
 Fields without `required` are nullable -- they can hold empty/null values. Null values are exempt from the `unique` constraint (multiple rows may be null).
 
+Type names are case-sensitive, but two types whose names differ only in letter case cannot both exist. A type's rows live in `<TypeName>.heap`, and on a case-insensitive file system (the macOS and Windows default) `T.heap` and `t.heap` are one file. Before v0.31.0, creating `t` next to `T` there silently wiped out `T`'s rows. The second type is now refused on every platform, so a data directory moved between Linux and macOS keeps working:
+
+```
+cannot create type 't': its file 't.heap' is the same file as 'T.heap', which type
+'T' uses, on a case-insensitive file system (the macOS and Windows default), where
+creating it would wipe out 'T'. Names that differ only in letter case are refused
+on every platform so a data directory stays portable; choose a name that differs
+from 'T' by more than letter case
+```
+
+The same holds for SQL `CREATE TABLE`.
+
 ### Supported Types
 
 | Type | Description | Storage |
@@ -2442,13 +2454,18 @@ index on 'a.b_c'. Index files are named '<table>_<column>.idx', so these two
 names collide; use a table or column name that does not produce the same file name
 ```
 
+File names that differ only in letter case collide too, because they are one
+file on a case-insensitive file system (macOS, Windows): an index on `T.A` and one
+on `T.a` would both be `T_A.idx` there. The second is refused on every platform,
+and the error names both files.
+
 This covers every way a column index is made: `add index`, `add unique`, a
 `unique` field in a `type` declaration, and the SQL frontend's `UNIQUE` columns
 and `CREATE [UNIQUE] INDEX`. A `type` with a colliding `unique` field is refused
 whole, so the type is not created without its uniqueness. A data directory
-written by an earlier version can already hold such a pair: it still opens, and
-the server logs an error naming both indexes. Drop both and re-create the one
-you need.
+written by an earlier version can already hold such a pair, or two types whose
+names differ only in letter case: it still opens, and the server logs an error
+naming both. Drop one and re-create it under a name that does not collide.
 
 **One exception to "range scans use indexes automatically": a `bytes` column.**
 Index keys for a variable-length type carry a length prefix, so the index orders

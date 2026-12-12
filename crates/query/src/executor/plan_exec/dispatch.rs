@@ -1985,6 +1985,14 @@ impl Engine {
                         "cannot create type '{name}': it already exists"
                     )));
                 }
+                // `T.heap` and `t.heap` are one file on macOS and Windows:
+                // a name that differs from an existing type only in letter
+                // case is refused on every platform (ENG-9351).
+                if let Some(other) = self.catalog.table_file_conflict(name) {
+                    return Err(QueryError::Execution(
+                        powdb_storage::catalog::table_file_conflict_message("type", name, other),
+                    ));
+                }
                 let columns: Vec<ColumnDef> = fields
                     .iter()
                     .enumerate()
