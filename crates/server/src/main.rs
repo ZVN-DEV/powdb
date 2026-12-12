@@ -629,6 +629,48 @@ async fn run_connection<S>(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_connection_split<R, W>(
+    reader: R,
+    writer: W,
+    peer_addr: Option<std::net::SocketAddr>,
+    engine: Arc<RwLock<Engine>>,
+    tx_gate: handler::TxGate,
+    expected_password: Option<Zeroizing<String>>,
+    users: Arc<handler::UserDirectory>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    idle_timeout: std::time::Duration,
+    query_timeout: std::time::Duration,
+    tx_wait_timeout: std::time::Duration,
+    rate_limiter: handler::AuthRateLimiter,
+    metrics: Arc<Metrics>,
+    db_name: Option<String>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    handler::handle_connection_split(
+        reader,
+        writer,
+        handler::ConnOpts {
+            engine,
+            tx_gate,
+            expected_password,
+            users,
+            shutdown_rx: &mut shutdown_rx,
+            idle_timeout,
+            preauth_deadline: handler::DEFAULT_PREAUTH_DEADLINE,
+            query_timeout,
+            rate_limiter: Some(&rate_limiter),
+            peer_addr,
+            metrics,
+            tx_wait_timeout,
+            db_name,
+        },
+    )
+    .await;
+}
+
 /// A single DER node: its tag, its contents, and whatever follows it.
 ///
 /// Enough of a reader to walk to a certificate's `notAfter`. Deliberately not
@@ -1444,8 +1486,10 @@ async fn async_main() {
                                     }
                                 }
                             } else {
-                                run_connection(
-                                    stream, peer_addr, eng, tx_gate, pw, users, rx, idle,
+                                let mut stream = stream;
+                                let (reader, writer) = stream.split();
+                                run_connection_split(
+                                    reader, writer, peer_addr, eng, tx_gate, pw, users, rx, idle,
                                     qtimeout, txwait, rl, m.clone(), dbn,
                                 ).await;
                             }
@@ -1492,9 +1536,11 @@ async fn async_main() {
                         tokio::spawn(async move {
                             m.inc_connection_accepted();
                             let _active = m.active_guard();
-                            run_connection(
-                                stream, None, eng, tx_gate, pw, users, rx, idle, qtimeout, txwait,
-                                rl, m.clone(), dbn,
+                            let mut stream = stream;
+                            let (reader, writer) = stream.split();
+                            run_connection_split(
+                                reader, writer, None, eng, tx_gate, pw, users, rx, idle, qtimeout,
+                                txwait, rl, m.clone(), dbn,
                             ).await;
                             drop(permit);
                         });

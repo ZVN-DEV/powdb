@@ -43,7 +43,7 @@ use super::query::{DeferredQueryMetric, PendingDurability};
 use super::transaction::TxGate;
 use super::wire::{
     query_result_to_message, read_message_cancel_safe, ConnectionTermination, DecodedWireMessage,
-    FrameReadError, FrameStream, WireResultMode,
+    FrameReadError, FrameStream, ReusableSleep, WireResultMode,
 };
 
 /// Upper bound on autocommit DML statements coalesced into one write turn so a
@@ -52,7 +52,7 @@ const MAX_WRITE_BATCH: usize = 64;
 
 /// Maximum number of point-DML statements executed inline on the async worker
 /// before falling back to the blocking pool.
-const MAX_INLINE_WRITE_BATCH: usize = 32;
+const MAX_INLINE_WRITE_BATCH: usize = MAX_WRITE_BATCH;
 
 const STATE_QUEUED: u8 = 0;
 const STATE_CLAIMED: u8 = 1;
@@ -410,6 +410,7 @@ impl WriteBatcher {
         metrics: &Arc<Metrics>,
         start: Instant,
         stream: FrameStream<'_, R>,
+        wait_sleep: &mut ReusableSleep,
     ) -> Result<
         (
             Message,
@@ -475,9 +476,8 @@ impl WriteBatcher {
                 self.submit_sync_batch(vec![(reply_tx, res)], Some(ticket));
                 drop(permit);
 
-                let deadline_sleep =
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(query_deadline));
-                tokio::pin!(deadline_sleep);
+                let query_tok_deadline = tokio::time::Instant::from_std(query_deadline);
+                wait_sleep.arm_for(query_tok_deadline);
                 let mut exceeded_timeout = false;
                 let mut termination = None;
                 let mut read_ahead_over_budget = false;
@@ -486,7 +486,10 @@ impl WriteBatcher {
                     tokio::select! {
                         biased;
                         r = &mut reply_rx => break r,
-                        _ = &mut deadline_sleep => {
+                        _ = wait_sleep.poll_future() => {
+                            if !wait_sleep.check_expired_or_rearm(query_tok_deadline) {
+                                continue;
+                            }
                             exceeded_timeout = true;
                             cancel.cancel(CancelReason::Timeout);
                             break reply_rx.await;
@@ -618,6 +621,7 @@ impl WriteBatcher {
         tx_wait_timeout: Duration,
         metrics: &Arc<Metrics>,
         stream: FrameStream<'_, R>,
+        wait_sleep: &mut ReusableSleep,
     ) -> (
         Message,
         Option<PendingDurability>,
@@ -652,14 +656,12 @@ impl WriteBatcher {
         // reset the same timer to `query_deadline`.
         let tx_wait_deadline = start + tx_wait_timeout;
         let mut tx_wait_armed = tx_wait_deadline < query_deadline;
-        let first_deadline = if tx_wait_armed {
+        let mut active_deadline = tokio::time::Instant::from_std(if tx_wait_armed {
             tx_wait_deadline
         } else {
             query_deadline
-        };
-        let deadline_sleep =
-            tokio::time::sleep_until(tokio::time::Instant::from_std(first_deadline));
-        tokio::pin!(deadline_sleep);
+        });
+        wait_sleep.arm_for(active_deadline);
 
         let mut exceeded_timeout = false;
         let mut termination = None;
@@ -669,7 +671,10 @@ impl WriteBatcher {
             tokio::select! {
                 biased;
                 res = &mut reply_rx => break res,
-                _ = &mut deadline_sleep => {
+                _ = wait_sleep.poll_future() => {
+                    if !wait_sleep.check_expired_or_rearm(active_deadline) {
+                        continue;
+                    }
                     if tx_wait_armed {
                         tx_wait_armed = false;
                         if job_state
@@ -696,9 +701,8 @@ impl WriteBatcher {
                             );
                         }
                         // Already claimed and executing; re-arm for query_deadline.
-                        deadline_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::from_std(query_deadline));
+                        active_deadline = tokio::time::Instant::from_std(query_deadline);
+                        wait_sleep.arm_for(active_deadline);
                         continue;
                     }
                     exceeded_timeout = true;
@@ -895,7 +899,9 @@ async fn run_write_batch_loop(tx_gate: TxGate, batcher: Arc<WriteBatcher>) {
         }
 
         let gate_guard = GateBusyGuard::enter(&batcher);
-        let permit = {
+        let permit = if let Ok(p) = tx_gate.try_acquire_many_owned(tx_gate.permit_count()) {
+            p
+        } else {
             let acquire_fut = tx_gate.clone().acquire_many_owned(tx_gate.permit_count());
             tokio::pin!(acquire_fut);
             loop {

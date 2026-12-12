@@ -159,6 +159,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `INFO`-level query logging bypassing the plan cache, eliminated double parsing on the server query path, enabled `TCP_NODELAY`, and added zero-copy frame decoding and single-buffer wire encoding (`Message::encode_into`).
   - Added `WriteBatcher` group commit for autocommit DML statements, executing bounded point DML inline when unblocked and offloading shared `fdatasync` settlement to a dedicated WAL sync thread after releasing the engine lock and transaction gate so readers proceed without waiting on disk flush.
   - Added an inline unique-index point-lookup path, lazy socket timeouts, and tighter Tokio global-queue polling so uncontended server reads avoid `spawn_blocking` and timer-wheel allocations without starving cross-thread writer wakeups.
+  - Reduced per-request server overhead by reusing connection timers and shutdown
+    waiters, splitting plain sockets natively, and writing directly to ready sockets.
+    Reads do not wait for the WAL sync thread to finish a disk flush.
 - Grouped and constant-group aggregates now stream directly from on-disk heap
   slots into per-group accounted accumulators on both mutable and concurrent
   read-only execution surfaces instead of materializing full input rows and
