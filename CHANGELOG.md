@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Non-unique timestamp indexes no longer retain old keys after updates and
+  deletes (ENG-9337). Affected indexes rebuild from live rows on open.
+  Integer microsecond predicates and single-key ordered pages can now use
+  a datetime index.
+- The server refuses non-UTF-8 configuration instead of silently dropping
+  settings such as a password, TLS certificate or read-only flag.
+
 - A committed row could be missing after a crash, or after a later rollback
   in the same database (ENG-9339). An insert that did not fit on a page could
   compact that page without logging it. A later update then fit in place on

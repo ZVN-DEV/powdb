@@ -77,6 +77,11 @@ PowDB is a storage engine and query executor. Security-relevant areas include:
 
 ## Transport Security (TLS)
 
+Use UTF-8 for server environment settings. An undecodable value stops
+startup with exit code 2 and the setting name, without printing its bytes.
+An **empty** `POWDB_PASSWORD` still means no shared password. When injecting
+credentials, check that the secret is nonempty before starting the server.
+
 PowDB supports native TLS for encrypted client-server connections. To enable TLS, set the following environment variables when starting the server:
 
 - `POWDB_TLS_CERT` — path to the PEM-encoded TLS certificate
