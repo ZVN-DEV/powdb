@@ -183,8 +183,8 @@ fn lost_page_error(page_id: u32, written_pages: u32, buf: &[u8]) -> StorageError
     }
 }
 
-/// The written-page rule for a page read at run time, after its own
-/// verification passed: below the superblock's written-page count a page must
+/// The written-page rule for a page read at run time, including through
+/// mmap: below the superblock's written-page count a page must
 /// carry a page type (see `HeapFile::written_pages`). A page of zeros passes
 /// [`Page::verify_bytes`], because it has no checksum flag and is read as a
 /// legacy page, and that is how a lost write reads back.
@@ -194,6 +194,23 @@ fn check_written(buf: &[u8], page_id: u32, written_pages: u32) -> crate::error::
         return Err(lost_page_error(page_id, written_pages, buf));
     }
     Ok(())
+}
+
+/// Own a successful per-call scan mapping until the scan finishes, including
+/// early returns on a lost page. Persistent mappings belong to the heap.
+struct ScanMapping {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+impl Drop for ScanMapping {
+    fn drop(&mut self) {
+        // SAFETY: the scan transfers its successful mmap to this guard
+        // exactly once and finishes borrowing its bytes before drop.
+        unsafe {
+            libc::munmap(self.ptr, self.len);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1160,23 +1177,14 @@ impl HeapFile {
         // long as the page hasn't been mutated since (i.e., not in hot/
         // dirty_buffer — already checked above), the bytes we see are
         // what `disk.read_page` would return without the syscall.
-        if let Some((ptr, len)) = self.mmap_ptr {
-            let offset = page_id as usize * PAGE_SIZE;
-            if offset + PAGE_SIZE <= len {
-                // SAFETY: `ptr` is a valid read-only mmap pointer covering
-                // `len` bytes (set by `enable_mmap`). We verified
-                // `offset + PAGE_SIZE <= len` above, so `ptr.add(offset)`
-                // is within the mapped region and the resulting slice does
-                // not exceed it.
-                let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
-                if let Some(page) = Page::from_bytes(page_bytes) {
-                    self.hot_page = Some(HotPage {
-                        page_id,
-                        page,
-                        dirty: false,
-                    });
-                    return Ok(());
-                }
+        if let Some(page_bytes) = self.mapped_page(page_id)? {
+            if let Some(page) = Page::from_bytes(page_bytes) {
+                self.hot_page = Some(HotPage {
+                    page_id,
+                    page,
+                    dirty: false,
+                });
+                return Ok(());
             }
         }
 
@@ -1330,6 +1338,7 @@ impl HeapFile {
         self.remember_page_before_statement_write(0)?;
         let mut buf = self.disk.read_page(0)?;
         Page::verify_bytes(&buf).map_err(io::Error::from)?;
+        check_written(&buf, 0, self.written_pages)?;
         buf[HEAP_SUPERBLOCK_VERSION_OFFSET..HEAP_SUPERBLOCK_VERSION_OFFSET + 2]
             .copy_from_slice(&HEAP_FORMAT_VERSION_WITH_OVERFLOW.to_le_bytes());
         let mut page = Page::from_bytes(&buf)
@@ -1436,6 +1445,7 @@ impl HeapFile {
             }
             pages.push(pid);
             let buf = self.disk.read_page(pid)?;
+            check_written(&buf, pid, self.written_pages)?;
             if buf[4] != PageType::Overflow as u8 {
                 break;
             }
@@ -1757,6 +1767,7 @@ impl HeapFile {
                 continue;
             }
             let buf = self.disk.read_page(pid)?;
+            check_written(&buf, pid, self.written_pages)?;
             if buf[4] == PageType::Overflow as u8 {
                 reclaimed.push(pid);
             }
@@ -2175,18 +2186,13 @@ impl HeapFile {
                 return page.get(rid.slot_index).map(f).transpose();
             }
         }
-        if let Some((ptr, len)) = self.mmap_ptr {
-            let offset = rid.page_id as usize * PAGE_SIZE;
-            if offset + PAGE_SIZE <= len {
-                // SAFETY: same mmap read contract as `HeapFile::get`.
-                let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
-                if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
-                    return Ok(None);
-                }
-                return crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
-                    .map(f)
-                    .transpose();
+        if let Some(page_bytes) = self.mapped_page(rid.page_id)? {
+            if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                return Ok(None);
             }
+            return crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
+                .map(f)
+                .transpose();
         }
         if rid.page_id >= self.disk.num_pages() {
             return Ok(None);
@@ -2240,34 +2246,16 @@ impl HeapFile {
         }
 
         // Fast path: mmap — read directly from mapped memory
-        if let Some((ptr, len)) = self.mmap_ptr {
-            let offset = rid.page_id as usize * PAGE_SIZE;
-            if offset + PAGE_SIZE <= len {
-                // SAFETY: `ptr` points to a valid read-only mmap of `len`
-                // bytes. We checked `offset + PAGE_SIZE <= len`, so the
-                // slice is within bounds. The mmap is `MAP_PRIVATE` and
-                // `PROT_READ`, and no concurrent writer can mutate the
-                // underlying file region while the RwLock read guard is
-                // held.
-                let page_bytes = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
-                // Bounds check: validate slot_index against the page's
-                // actual slot count to prevent OOB reads from stale/invalid
-                // RowIds. `slot_count_from_page` clamps a corrupt count to
-                // what the page can physically hold, and
-                // `slot_bytes_from_page` refuses a slot entry whose
-                // offset/length runs off the page, so neither a wild count
-                // nor a wild entry can underflow into an out-of-range slice
-                // (which in a release build with `panic = "abort"` would kill
-                // the process). This path deliberately does NOT verify the
-                // page CRC: that is the documented mmap performance tradeoff.
-                if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
-                    return Ok(None);
-                }
-                return Ok(
-                    crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
-                        .map(|row| row.to_vec()),
-                );
+        if let Some(page_bytes) = self.mapped_page(rid.page_id)? {
+            // Clamp the slot count and bound the slot entry even for a
+            // stale RowId or a damaged directory. Mapped reads skip the CRC.
+            if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
+                return Ok(None);
             }
+            return Ok(
+                crate::page::slot_bytes_from_page(page_bytes, rid.slot_index)
+                    .map(|row| row.to_vec()),
+            );
         }
 
         if rid.page_id >= self.disk.num_pages() {
@@ -2352,7 +2340,7 @@ impl HeapFile {
                     continue;
                 }
             }
-            if let Some(page_bytes) = self.mapped_page(rid.page_id) {
+            if let Some(page_bytes) = self.mapped_page(rid.page_id)? {
                 // `get`'s mmap branch: count check, bounded slot read, no CRC.
                 let row = if rid.slot_index >= crate::page::slot_count_from_page(page_bytes) {
                     None
@@ -2399,17 +2387,33 @@ impl HeapFile {
     }
 
     /// The persistent mmap's view of `page_id`, if the mmap covers it.
+    /// Refuse a lost page before looking at its (also zero) slot count
+    /// or promoting it into the hot cache. No CRC pass on mapped reads.
     #[inline]
-    fn mapped_page(&self, page_id: u32) -> Option<&[u8]> {
-        let (ptr, len) = self.mmap_ptr?;
+    fn mapped_page(&self, page_id: u32) -> io::Result<Option<&[u8]>> {
+        let Some((ptr, len)) = self.mmap_ptr else {
+            return Ok(None);
+        };
         let offset = page_id as usize * PAGE_SIZE;
         if offset + PAGE_SIZE > len {
-            return None;
+            return Ok(None);
         }
-        // SAFETY: same as `get`'s mmap branch. `ptr` points to a valid
+        // SAFETY: `ptr` points to a valid MAP_PRIVATE, PROT_READ
         // read-only mmap of `len` bytes, the range was checked above, and no
         // writer can change the mapped region while `&self` is borrowed.
-        Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) })
+        let page = unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+        check_written(page, page_id, self.written_pages)?;
+        Ok(Some(page))
+    }
+
+    /// Scans already bound their loop by the length of the mapping. Check
+    /// only the mapped image, once per page, after hot/dirty substitution.
+    #[inline]
+    fn mapped_scan_page<'a>(&self, mapped: &'a [u8], page_id: u32) -> io::Result<&'a [u8]> {
+        let offset = page_id as usize * PAGE_SIZE;
+        let page = &mapped[offset..offset + PAGE_SIZE];
+        check_written(page, page_id, self.written_pages)?;
+        Ok(page)
     }
 
     /// Delete a row by marking its slot as deleted.
@@ -2637,6 +2641,7 @@ impl HeapFile {
                     // `mmap_ptr` is a valid read-only mapping for `len` bytes.
                     let page_bytes =
                         unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+                    check_written(page_bytes, page_id, written_pages)?;
                     if page_bytes[4] != crate::page::PageType::Overflow as u8 {
                         let slot_count = crate::page::slot_count_from_page(page_bytes);
                         let mut first_match = None;
@@ -2838,6 +2843,7 @@ impl HeapFile {
                     // `mmap_ptr` is a valid read-only mapping for `len` bytes.
                     let page_bytes =
                         unsafe { std::slice::from_raw_parts(ptr.add(offset), PAGE_SIZE) };
+                    check_written(page_bytes, page_id, written_pages)?;
                     if page_bytes[4] != crate::page::PageType::Overflow as u8 {
                         let slot_count = crate::page::slot_count_from_page(page_bytes);
                         let mut first_match = None;
@@ -3168,8 +3174,8 @@ impl HeapFile {
     /// different, deliberate contract: every page was verified by
     /// `HeapFile::open`, an I/O error on a mapped page raises SIGBUS (loud,
     /// never a partial result), and re-verifying CRCs per scan would forfeit
-    /// the zero-copy design, so mapped bytes are served as-is and post-open
-    /// bit rot in a mapped page is bounded by the slot-arithmetic clamps.
+    /// the zero-copy design. A mapped page must still carry a page type
+    /// below the written-page count; slot arithmetic remains bounded.
     #[inline]
     pub fn try_for_each_row<F>(&self, mut f: F) -> io::Result<()>
     where
@@ -3220,10 +3226,7 @@ impl HeapFile {
                 }
                 let page_bytes: &[u8] = match hot_view {
                     Some((hid, hbytes)) if hid == page_id => hbytes.as_slice(),
-                    _ => {
-                        let offset = page_id as usize * PAGE_SIZE;
-                        &mapped[offset..offset + PAGE_SIZE]
-                    }
+                    _ => self.mapped_scan_page(mapped, page_id)?,
                 };
                 for (slot, data) in iter_page_slots(page_bytes) {
                     if let ControlFlow::Break(()) = f(
@@ -3295,6 +3298,7 @@ impl HeapFile {
         };
 
         if ptr != libc::MAP_FAILED {
+            let _mapping = ScanMapping { ptr, len: file_len };
             // SAFETY: mmap succeeded — `ptr` is valid for `file_len`
             // bytes. The mapping is read-only (`PROT_READ`) and private.
             let mapped = unsafe { std::slice::from_raw_parts(ptr as *const u8, file_len) };
@@ -3316,10 +3320,7 @@ impl HeapFile {
                 }
                 let page_bytes: &[u8] = match hot_view {
                     Some((hid, hbytes)) if hid == page_id => hbytes.as_slice(),
-                    _ => {
-                        let offset = page_id as usize * PAGE_SIZE;
-                        &mapped[offset..offset + PAGE_SIZE]
-                    }
+                    _ => self.mapped_scan_page(mapped, page_id)?,
                 };
                 for (slot, data) in iter_page_slots(page_bytes) {
                     if let ControlFlow::Break(()) = f(
@@ -3332,11 +3333,6 @@ impl HeapFile {
                         break 'outer;
                     }
                 }
-            }
-            // SAFETY: `ptr` and `file_len` came from the successful
-            // `libc::mmap` call above. We unmap exactly once.
-            unsafe {
-                libc::munmap(ptr, file_len);
             }
         } else {
             // Fallback: per-page read.
@@ -3443,10 +3439,7 @@ impl HeapFile {
                 }
                 let page_bytes: &[u8] = match hot_view {
                     Some((hid, hbytes)) if hid == page_id => hbytes.as_slice(),
-                    _ => {
-                        let offset = page_id as usize * PAGE_SIZE;
-                        &mapped[offset..offset + PAGE_SIZE]
-                    }
+                    _ => self.mapped_scan_page(mapped, page_id)?,
                 };
                 for (slot, data) in iter_page_slots(page_bytes) {
                     f(
@@ -3506,6 +3499,7 @@ impl HeapFile {
         };
 
         if ptr != libc::MAP_FAILED {
+            let _mapping = ScanMapping { ptr, len: file_len };
             // SAFETY: mmap succeeded — `ptr` is valid for `file_len` bytes.
             let mapped = unsafe { std::slice::from_raw_parts(ptr as *const u8, file_len) };
             for page_id in 0..num_pages {
@@ -3523,10 +3517,7 @@ impl HeapFile {
                 }
                 let page_bytes: &[u8] = match hot_view {
                     Some((hid, hbytes)) if hid == page_id => hbytes.as_slice(),
-                    _ => {
-                        let offset = page_id as usize * PAGE_SIZE;
-                        &mapped[offset..offset + PAGE_SIZE]
-                    }
+                    _ => self.mapped_scan_page(mapped, page_id)?,
                 };
                 for (slot, data) in iter_page_slots(page_bytes) {
                     f(
@@ -3537,10 +3528,6 @@ impl HeapFile {
                         data,
                     );
                 }
-            }
-            // SAFETY: `ptr` and `file_len` from the successful mmap above.
-            unsafe {
-                libc::munmap(ptr, file_len);
             }
         } else {
             // Fallback: per-page read
@@ -3817,9 +3804,8 @@ impl HeapFile {
     ///   ([`Page::stamp_checksum`]).
     /// * **Cold reads** (the `disk.read_page` fallback in `Self::ensure_hot`)
     ///   verify via [`Page::from_bytes_verified`].
-    /// * The **hot mmap read path** trades per-read verification for speed.
-    ///   On-disk bit-rot in a page that is only ever read through the mmap
-    ///   fast path is NOT caught implicitly.
+    /// * The **hot mmap read path** checks for a missing page type below
+    ///   the written-page count, but does not check the CRC for other damage.
     ///
     /// `verify_integrity()` closes that gap explicitly: call it at startup or
     /// on demand (e.g. a `CHECK TABLE`-style operation, or a periodic scrub)
@@ -3910,6 +3896,7 @@ impl HeapFile {
         }
         let mut buf = self.disk.read_page(0)?;
         Page::verify_bytes(&buf).map_err(io::Error::from)?;
+        check_written(&buf, 0, self.written_pages)?;
         if buf[4] != PageType::Meta as u8
             || &buf[HEAP_SUPERBLOCK_OFFSET..HEAP_SUPERBLOCK_OFFSET + HEAP_MAGIC.len()] != HEAP_MAGIC
         {
@@ -4367,7 +4354,7 @@ mod tests {
         }
         testing::treat_page_reads_as_cold(false);
         heap.enable_mmap();
-        assert!(heap.mapped_page(rids[0].page_id).is_some());
+        assert!(heap.mapped_page(rids[0].page_id).unwrap().is_some());
         assert_eq!(heap.get_many(&query, 16).unwrap(), expected, "mapped");
         let mut visits = vec![0_u32; query.len()];
         heap.visit_many(&query, 16, |position, _| {
