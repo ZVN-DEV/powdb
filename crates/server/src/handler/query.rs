@@ -75,8 +75,8 @@ enum InlineReadOutcome {
         Option<PendingDurability>,
         Option<ConnectionTermination>,
     ),
-    EscalateDirtyView,
-    Fallback(Box<powdb_query::ast::Statement>),
+    EscalateDirtyView(Duration),
+    Fallback(Box<powdb_query::ast::Statement>, Duration),
 }
 
 #[allow(dead_code)]
@@ -180,6 +180,13 @@ async fn try_execute_inline_unique_read(
     start: Instant,
     wait_sleep: &mut ReusableSleep,
 ) -> InlineReadOutcome {
+    // A retry through the generic path or a dirty-view writer is still
+    // the same request. Neither gets a fresh gate or query budget.
+    let remaining = || {
+        tx_wait_timeout
+            .min(query_timeout)
+            .saturating_sub(start.elapsed())
+    };
     let permit =
         match acquire_inline_reader_permit(tx_gate, tx_wait_timeout, metrics, wait_sleep).await {
             Ok(permit) => permit,
@@ -200,7 +207,7 @@ async fn try_execute_inline_unique_read(
         Ok(eng) => eng,
         Err(std::sync::TryLockError::WouldBlock) => {
             drop(permit);
-            return InlineReadOutcome::Fallback(Box::new(stmt));
+            return InlineReadOutcome::Fallback(Box::new(stmt), remaining());
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {
             drop(permit);
@@ -220,7 +227,7 @@ async fn try_execute_inline_unique_read(
     if !can_run_inline {
         drop(eng);
         drop(permit);
-        return InlineReadOutcome::Fallback(Box::new(stmt));
+        return InlineReadOutcome::Fallback(Box::new(stmt), remaining());
     }
 
     let _in_flight = metrics.in_flight_guard();
@@ -248,7 +255,7 @@ async fn try_execute_inline_unique_read(
                 metrics.record_query(start.elapsed(), QueryOutcome::Error);
                 InlineReadOutcome::Done(readonly_terminal_message(), None, None)
             } else {
-                InlineReadOutcome::EscalateDirtyView
+                InlineReadOutcome::EscalateDirtyView(remaining())
             }
         }
         Err(e) => {
@@ -1173,7 +1180,7 @@ pub(super) async fn execute_wire_query_fast<R>(
     principal: &Option<Principal>,
     result_mode: WireResultMode,
     query_timeout: Duration,
-    tx_wait_timeout: Duration,
+    mut tx_wait_timeout: Duration,
     metrics: &Arc<Metrics>,
     mut stream: FrameStream<'_, R>,
     wait_sleep: &mut ReusableSleep,
@@ -1239,11 +1246,11 @@ where
         .await
         {
             InlineReadOutcome::Done(msg, ticket, term) => return (msg, ticket, term),
-            InlineReadOutcome::EscalateDirtyView => {
+            InlineReadOutcome::EscalateDirtyView(remaining) => {
                 let writer_permit = match acquire_autocommit_permit(
                     tx_gate,
                     AdmissionMode::Writer,
-                    tx_wait_timeout,
+                    remaining,
                     metrics,
                 )
                 .await
@@ -1271,7 +1278,8 @@ where
                 .await;
                 return (out.0, out.1, out.2);
             }
-            InlineReadOutcome::Fallback(fallback_stmt) => {
+            InlineReadOutcome::Fallback(fallback_stmt, remaining) => {
+                tx_wait_timeout = remaining;
                 stmt = *fallback_stmt;
             }
         }
@@ -1481,7 +1489,7 @@ pub(super) async fn execute_wire_query_with_params_fast<R>(
     principal: &Option<Principal>,
     result_mode: WireResultMode,
     query_timeout: Duration,
-    tx_wait_timeout: Duration,
+    mut tx_wait_timeout: Duration,
     metrics: &Arc<Metrics>,
     mut stream: FrameStream<'_, R>,
     wait_sleep: &mut ReusableSleep,
@@ -1545,11 +1553,11 @@ where
         .await
         {
             InlineReadOutcome::Done(msg, ticket, term) => return (msg, ticket, term),
-            InlineReadOutcome::EscalateDirtyView => {
+            InlineReadOutcome::EscalateDirtyView(remaining) => {
                 let writer_permit = match acquire_autocommit_permit(
                     tx_gate,
                     AdmissionMode::Writer,
-                    tx_wait_timeout,
+                    remaining,
                     metrics,
                 )
                 .await
@@ -1579,7 +1587,8 @@ where
                 .await;
                 return (out.0, out.1, out.2);
             }
-            InlineReadOutcome::Fallback(fallback_stmt) => {
+            InlineReadOutcome::Fallback(fallback_stmt, remaining) => {
+                tx_wait_timeout = remaining;
                 stmt = *fallback_stmt;
             }
         }
@@ -1939,4 +1948,44 @@ pub(super) async fn settle_durability_ticket(ticket: WalDurabilityTicket) -> Opt
         Ok(Err(_)) => Some(QueryError::CommitOutcomeUnknown.to_string()),
         Err(e) => Some(format!("internal error: {e}")),
     }
+}
+
+#[tokio::test]
+async fn inline_fallback_cannot_spend_the_gate_budget_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path()).unwrap();
+    engine.execute_powql("type Item { id: int }").unwrap();
+    let gate = super::new_tx_gate();
+    let metrics = Arc::new(Metrics::new());
+    let start = Instant::now() - Duration::from_millis(20);
+    let budget = Duration::from_millis(10);
+    let query_timeout = Duration::from_secs(60);
+    // The inline permit is immediately available but the index is absent.
+    // Model an exhausted budget without racing a wall-clock sleep.
+    let outcome = try_execute_inline_unique_read(
+        &Arc::new(RwLock::new(engine)),
+        false,
+        &gate,
+        parser::parse("Item filter .id = 1").unwrap(),
+        WireResultMode::Native,
+        query_timeout,
+        start + query_timeout,
+        budget,
+        &metrics,
+        start,
+        &mut ReusableSleep::new(budget),
+    )
+    .await;
+    let InlineReadOutcome::Fallback(_, remaining) = outcome else {
+        panic!("non-indexed read must fall back");
+    };
+    assert!(remaining.is_zero());
+    let _writer = gate.try_acquire_many_owned(gate.permit_count()).unwrap();
+    assert!(matches!(
+        acquire_autocommit_permit(&gate, AdmissionMode::Reader, remaining, &metrics).await,
+        Err(Message::ErrorWithClass {
+            class: ErrorClass::Timeout,
+            ..
+        })
+    ));
 }
