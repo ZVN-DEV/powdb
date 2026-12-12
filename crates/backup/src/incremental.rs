@@ -30,6 +30,16 @@ fn is_paged(name: &str) -> bool {
 /// and `.eidx` files are opaque whole-file artifacts and are never interpreted
 /// as heap pages. Builds on `base` (a full backup or a prior increment's
 /// effective state).
+///
+/// A heap page that no logged write ever stamped carries LSN 0: the heap's
+/// header page, and a page a rolled-back or crashed statement allocated. A
+/// page LSN at or below the base does not mean "unchanged since the base"
+/// for such a page, because a table dropped and re-created since the base
+/// has a new heap whose unstamped pages sit at the same indexes as the old
+/// heap's rows. Every page of a heap created after the base has LSN 0 or an
+/// LSN above the base, so shipping the LSN-0 pages of every changed heap
+/// makes the restored heap match the source page for page, and the restore
+/// cuts the file to the recorded length (ENG-9345).
 pub fn incremental_backup(
     catalog: &mut Catalog,
     base: &BackupManifest,
@@ -87,20 +97,33 @@ pub fn incremental_backup(
             continue;
         }
 
-        // Paged file: diff by page LSN.
+        // Paged file: diff by page LSN. A page newer than the base changed
+        // since it; a page with LSN 0 was never stamped and may belong to a
+        // heap re-created since the base (see above), so it ships too.
         let total_pages = (bytes.len() / PAGE_SIZE) as u32;
         let mut page_indices: Vec<u32> = Vec::new();
         let mut delta: Vec<u8> = Vec::new();
+        let mut changed_since_base = false;
         for i in 0..total_pages {
             let start = i as usize * PAGE_SIZE;
             let chunk = &bytes[start..start + PAGE_SIZE];
-            if page_lsn(chunk) > base.source_lsn {
+            let lsn = page_lsn(chunk);
+            if lsn > base.source_lsn || lsn == 0 {
+                // Page 0 is the heap header, unstamped in every heap that
+                // never ran an ALTER: on its own it says nothing changed.
+                changed_since_base |= lsn > base.source_lsn || i > 0;
                 page_indices.push(i);
                 delta.extend_from_slice(&i.to_le_bytes());
                 delta.extend_from_slice(chunk);
             }
         }
-        if page_indices.is_empty() {
+        // A heap the base does not hold at this length was created, re-created
+        // or grown since the base, even if none of its pages say so.
+        let same_length_as_base = base
+            .files
+            .iter()
+            .any(|f| f.name == name && f.len == bytes.len() as u64);
+        if !changed_since_base && same_length_as_base {
             // Nothing changed for this file; omit entirely.
             continue;
         }
@@ -261,9 +284,16 @@ fn sync_metadata_builds_on_same_history(
     }
 }
 
-/// Open/extend `path` to `total_pages * PAGE_SIZE` bytes, then write each
+/// Set `path` to exactly `total_pages * PAGE_SIZE` bytes, then write each
 /// page record from the delta at its target offset. Pages not in the delta are
 /// left untouched (already correct from the base / prior increments).
+///
+/// `total_pages` is the source file's length when the increment was taken.
+/// The file used to only grow to it, so after a table was dropped and
+/// re-created with a shorter heap, the base's pages past the new heap's end
+/// survived the restore and the dropped table's rows came back (ENG-9345).
+/// Every increment has recorded `total_pages`, so cutting the file to it
+/// also fixes the restore of increments taken by earlier versions.
 fn apply_page_delta(
     path: &Path,
     total_pages: u32,
@@ -290,7 +320,7 @@ fn apply_page_delta(
 
     let mut file = crate::secure::open_paged_file_secure(path)?;
     let target_len = total_pages as u64 * PAGE_SIZE as u64;
-    if file.metadata()?.len() < target_len {
+    if file.metadata()?.len() != target_len {
         file.set_len(target_len)?;
     }
 

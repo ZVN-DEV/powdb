@@ -69,6 +69,9 @@ identifiers exist. The lexer re-emits a double-quoted token as a PowQL
 backtick-quoted word, which bypasses every keyword check downstream, and it does
 **no case folding** in either direction: identifiers are case-sensitive, so
 `SELECT ID FROM T` reports `column 'ID' not found` on a column named `id`.
+Table names are case-sensitive too, but `CREATE TABLE t` is refused while a table
+`T` exists: each table is stored in `<name>.heap`, and `T.heap` and `t.heap` are
+one file on macOS and Windows (see [Schema Definition](POWQL.md#schema-definition)).
 
 ```sql
 SELECT "limit", "order" FROM T;   -- columns named limit and order
