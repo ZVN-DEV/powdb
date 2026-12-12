@@ -18,6 +18,13 @@ pub(super) fn encode_wal_payload(table: &str, rid: RowId, row_bytes: &[u8]) -> V
 }
 
 pub(super) fn decode_wal_payload(data: &[u8]) -> Option<(String, RowId, Vec<u8>)> {
+    let (name, rid, row_bytes) = decode_wal_payload_ref(data)?;
+    Some((name.to_string(), rid, row_bytes.to_vec()))
+}
+
+/// [`decode_wal_payload`] without copying: the table name and row bytes
+/// borrow from `data`. Accepts and rejects exactly the same payloads.
+pub(super) fn decode_wal_payload_ref(data: &[u8]) -> Option<(&str, RowId, &[u8])> {
     let mut pos = 0usize;
     if data.len() < 4 {
         return None;
@@ -27,9 +34,7 @@ pub(super) fn decode_wal_payload(data: &[u8]) -> Option<(String, RowId, Vec<u8>)
     if pos + name_len > data.len() {
         return None;
     }
-    let name = std::str::from_utf8(&data[pos..pos + name_len])
-        .ok()?
-        .to_string();
+    let name = std::str::from_utf8(&data[pos..pos + name_len]).ok()?;
     pos += name_len;
     if pos + 4 + 2 + 4 > data.len() {
         return None;
@@ -43,15 +48,41 @@ pub(super) fn decode_wal_payload(data: &[u8]) -> Option<(String, RowId, Vec<u8>)
     if pos + row_len > data.len() {
         return None;
     }
-    let row_bytes = data[pos..pos + row_len].to_vec();
     Some((
         name,
         RowId {
             page_id,
             slot_index,
         },
-        row_bytes,
+        &data[pos..pos + row_len],
     ))
+}
+
+/// The table a WAL record names, borrowed from its payload, for every record
+/// type that names one. Reads only the length-prefixed name every such
+/// payload starts with: a `u32` length for row and DDL records, a `u16` length
+/// for overflow records. `None` for boundary records and for a payload too
+/// short to hold its name.
+pub(super) fn wal_record_table_name(rec: &WalRecord) -> Option<&str> {
+    let data = rec.data.as_slice();
+    let (len, start): (usize, usize) = match rec.record_type {
+        WalRecordType::Insert
+        | WalRecordType::Update
+        | WalRecordType::Delete
+        | WalRecordType::DdlCreateTable
+        | WalRecordType::DdlDropTable
+        | WalRecordType::DdlAddColumn
+        | WalRecordType::DdlDropColumn => (
+            u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize,
+            4,
+        ),
+        WalRecordType::OverflowWrite | WalRecordType::OverflowFree => (
+            u16::from_le_bytes(data.get(..2)?.try_into().ok()?) as usize,
+            2,
+        ),
+        WalRecordType::Begin | WalRecordType::Commit | WalRecordType::Rollback => return None,
+    };
+    std::str::from_utf8(data.get(start..start.checked_add(len)?)?).ok()
 }
 
 /// Write one out-of-line value's overflow chain to the heap (head-first,

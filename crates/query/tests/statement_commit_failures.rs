@@ -102,3 +102,51 @@ fn deferred_fsync_failure_surfaces_on_ticket_and_poisons_future_reads() {
         "{read_after:?}"
     );
 }
+
+/// A DDL statement whose catalog write fails after its log record is written
+/// has an uncertain outcome, like a commit whose fsync failed. The client is
+/// told so, the handle refuses every later statement, and reopening settles
+/// the statement from the log.
+#[test]
+fn ddl_catalog_write_failure_returns_unknown_outcome_and_reopen_settles_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = seed(dir.path());
+    assert!(dir.path().join("catalog.bin").exists());
+
+    // A directory where the catalog's temp file goes fails the write the way
+    // a full disk does.
+    let blocker = dir.path().join("catalog.bin.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let err = engine
+        .execute_powql("drop T")
+        .expect_err("the blocked catalog write must surface");
+    assert!(matches!(err, QueryError::CommitOutcomeUnknown), "{err:?}");
+    std::fs::remove_dir(&blocker).unwrap();
+
+    for query in [
+        "type T { required tag: str }",
+        "count(T)",
+        r#"insert T { id := 2, v := "after" }"#,
+    ] {
+        let after = engine
+            .execute_powql(query)
+            .expect_err("a poisoned handle must refuse every statement");
+        assert!(
+            matches!(after, QueryError::EnginePoisoned),
+            "`{query}`: {after:?}"
+        );
+    }
+
+    drop(engine);
+    let mut reopened = Engine::new(dir.path()).unwrap();
+    assert!(
+        reopened.execute_powql("count(T)").is_err(),
+        "the drop was logged, so recovery finishes it"
+    );
+    exec(
+        &mut reopened,
+        "type T { required tag: str, required id: int }",
+    );
+    exec(&mut reopened, r#"insert T { tag := "t", id := 9 }"#);
+    assert_eq!(ids(&mut reopened), vec![9]);
+}

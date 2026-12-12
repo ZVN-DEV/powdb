@@ -178,6 +178,15 @@ impl Engine {
                 Ok(result)
             }
             Err(error) => {
+                if !self.poisoned && !self.in_transaction && self.catalog.is_sync_poisoned() {
+                    // Storage gave up on the handle while this statement ran,
+                    // as a DDL statement does when it fails after writing its
+                    // log record. What the statement did is settled only when
+                    // the database is reopened.
+                    tracing::error!(%error, "statement outcome is uncertain after a storage failure");
+                    self.poison_live_state();
+                    return Err(QueryError::CommitOutcomeUnknown);
+                }
                 self.mark_transaction_aborted();
                 Err(error)
             }
