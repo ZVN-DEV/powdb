@@ -4,7 +4,7 @@
 //! so rows written after it stayed in the old layout. Replay applied the
 //! record: the column appeared in the schema, and every read of the rows
 //! written after it aborted in the row decoder. Replay now skips such a
-//! record, and still applies every required column a statement really added.
+//! record, but preserves an accepted ADD even if its catalog save failed.
 //!
 //! The record is written the way v0.30.0 wrote it: appended and flushed with
 //! nothing else changed. A crash is a leaked handle, as in the rest of this
@@ -70,6 +70,24 @@ fn log_refused_add_required_like_v030(cat: &mut Catalog) {
         .append(0, WalRecordType::DdlAddColumn, &payload)
         .unwrap();
     cat.wal.flush().unwrap();
+}
+
+/// v0.30.0 also kept the handle usable when it accepted the ADD but the
+/// catalog save failed. The in-memory schema and heap barrier changed; the
+/// catalog file did not. Subsequent writes used the *new* layout.
+fn accept_without_catalog_save_like_v030(cat: &mut Catalog, column: ColumnDef) {
+    assert!(!cat.get_table("T").unwrap().heap.has_rows().unwrap());
+    let payload = encode_ddl_alter_add_column("T", &column);
+    cat.wal
+        .append(0, WalRecordType::DdlAddColumn, &payload)
+        .unwrap();
+    cat.wal.flush().unwrap();
+    let barrier = cat.wal.last_appended_lsn();
+    let tbl = cat.get_table_mut("T").unwrap();
+    tbl.schema.columns.push(column);
+    tbl.refresh_layout();
+    tbl.heap.stamp_all_pages_min_lsn(barrier).unwrap();
+    tbl.heap.flush().unwrap();
 }
 
 fn column_names(cat: &Catalog) -> Vec<String> {
@@ -248,4 +266,183 @@ fn an_accepted_required_column_with_rows_after_it_survives_a_crash() {
     let cat = Catalog::open(dir.path()).unwrap();
     assert_eq!(column_names(&cat), vec!["id", "note", "n", "x"]);
     assert_eq!(sorted_rows(&cat).unwrap(), rows);
+}
+
+#[test]
+fn accepted_v030_add_with_failed_catalog_save_keeps_new_rows_and_indexes() {
+    for flushed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = create_t(dir.path());
+        cat.checkpoint().unwrap();
+        accept_without_catalog_save_like_v030(&mut cat, required_x());
+        let mut row = t_row(1);
+        row.push(Value::Int(10));
+        cat.insert("T", &row).unwrap();
+        cat.commit_autocommit().unwrap();
+        if flushed {
+            cat.flush_checkpoint_state().unwrap();
+        }
+        std::mem::forget(cat);
+
+        let heap = HeapFile::open_read_only(&dir.path().join("T.heap")).unwrap();
+        assert_eq!(heap.has_rows().unwrap(), flushed);
+        drop(heap);
+        for open in 1..=2 {
+            let ctx = format!("flushed={flushed}, open={open}");
+            let cat = Catalog::open(dir.path()).unwrap_or_else(|e| panic!("{ctx}: {e}"));
+            assert_eq!(column_names(&cat), ["id", "note", "n", "x"], "{ctx}");
+            assert_eq!(sorted_rows(&cat).unwrap(), [row.clone()], "{ctx}");
+            for (column, key) in [("id", 1), ("n", 10)] {
+                assert_eq!(
+                    cat.index_lookup("T", column, &Value::Int(key)).unwrap(),
+                    Some(row.clone()),
+                    "{ctx}: index on {column}"
+                );
+            }
+            std::mem::forget(cat);
+        }
+    }
+}
+
+#[test]
+fn accepted_v030_add_replays_spilled_rows_and_ignores_rolled_back_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    accept_without_catalog_save_like_v030(&mut cat, col("x", TypeId::Str, true, 3));
+    let mut row = t_row(1);
+    row.push(Value::Str("x".repeat(8192)));
+    let rid = cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    cat.flush_checkpoint_state().unwrap();
+    row[2] = Value::Int(123);
+    cat.update("T", rid, &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    // A conflicting update in an aborted span is not layout evidence.
+    let old = crate::row::encode_row(&t_schema(), &t_row(1));
+    cat.wal.append(99, WalRecordType::Begin, &[]).unwrap();
+    cat.wal
+        .append(
+            99,
+            WalRecordType::Update,
+            &encode_wal_payload("T", rid, &old),
+        )
+        .unwrap();
+    cat.wal.append(99, WalRecordType::Rollback, &[]).unwrap();
+    cat.wal.flush().unwrap();
+    std::mem::forget(cat);
+
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_eq!(column_names(&cat), ["id", "note", "n", "x"]);
+    assert_eq!(
+        cat.index_lookup("T", "n", &Value::Int(123)).unwrap(),
+        Some(row)
+    );
+}
+
+#[test]
+fn incompatible_v030_add_evidence_fails_without_consuming_the_log() {
+    for bytes in [crate::row::encode_row(&t_schema(), &t_row(1)), vec![0; 2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cat = create_t(dir.path());
+        cat.checkpoint().unwrap();
+        accept_without_catalog_save_like_v030(&mut cat, required_x());
+        let mut row = t_row(1);
+        row.push(Value::Int(10));
+        let rid = cat.insert("T", &row).unwrap();
+        cat.commit_autocommit().unwrap();
+        cat.flush_checkpoint_state().unwrap();
+        // A committed old-layout or truncated update contradicts the
+        // insert. Recovery must not pick either schema or truncate the WAL.
+        cat.wal
+            .append(
+                0,
+                WalRecordType::Update,
+                &encode_wal_payload("T", rid, &bytes),
+            )
+            .unwrap();
+        cat.wal.flush().unwrap();
+        std::mem::forget(cat);
+
+        let wal = dir.path().join(WAL_FILE);
+        let before = fs::read(&wal).unwrap();
+        for _ in 1..=2 {
+            let error = Catalog::open(dir.path()).err().expect("must refuse replay");
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot recover add required 'x'"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&wal).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn overlapping_row_layouts_need_independent_evidence_of_the_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = create_t(dir.path());
+    cat.checkpoint().unwrap();
+    accept_without_catalog_save_like_v030(&mut cat, required_x());
+    let barrier = cat.wal.last_appended_lsn();
+    // The first four bytes of x happen to be a valid pair of offsets
+    // (0, 14) for the old schema: 8 extra bytes plus "note 1".
+    let mut row = t_row(1);
+    row.push(Value::Int(14 << 16));
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    let records = cat.wal.read_all().unwrap();
+    let insert = records
+        .iter()
+        .find(|r| r.record_type == WalRecordType::Insert)
+        .unwrap();
+    let (_, _, bytes) = decode_wal_payload_ref(&insert.data).unwrap();
+    assert!(crate::row::RowLayout::new(&t_schema()).fits_encoded_row(bytes));
+    assert!(cat
+        .get_table("T")
+        .unwrap()
+        .row_layout()
+        .fits_encoded_row(bytes));
+
+    // On a heap without this ADD's stamp the same evidence is ambiguous.
+    let other = tempfile::tempdir().unwrap();
+    let unstamped = create_t(other.path());
+    let error = refused_add_required_column(
+        unstamped.get_table("T").unwrap(),
+        &required_x(),
+        barrier,
+        false,
+        &[insert],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("fit both layouts"), "{error}");
+    std::mem::forget(cat);
+
+    let cat = Catalog::open(dir.path()).unwrap();
+    assert_eq!(column_names(&cat), ["id", "note", "n", "x"]);
+    assert_eq!(sorted_rows(&cat).unwrap(), [row]);
+}
+
+#[test]
+fn applied_stream_uses_the_heap_at_each_add_not_later_local_evidence() {
+    let source = tempfile::tempdir().unwrap();
+    let mut cat = create_t(source.path());
+    cat.checkpoint().unwrap();
+    cat.alter_table_add_column("T", required_x()).unwrap();
+    let mut row = t_row(1);
+    row.push(Value::Int(10));
+    cat.insert("T", &row).unwrap();
+    cat.commit_autocommit().unwrap();
+    // The stream continues into a different layout for the same table.
+    cat.alter_table_drop_column("T", "x").unwrap();
+    insert_committed(&mut cat, 2);
+    let records = cat.wal.read_all().unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let mut replica = create_t(dest.path());
+    replica.checkpoint().unwrap();
+    replica.apply_wal_records(&records).unwrap();
+    assert_eq!(column_names(&replica), ["id", "note", "n"]);
+    assert_eq!(sorted_rows(&replica).unwrap(), [t_row(1), t_row(2)]);
 }

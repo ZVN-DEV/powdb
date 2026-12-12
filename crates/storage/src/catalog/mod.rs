@@ -482,8 +482,9 @@ fn committed_row_writes(records: &[WalRecord], committed: &[bool]) -> LaterWrite
 /// breaks the precondition. Such a build logged a required column before
 /// `alter_table_add_column` refused it for a table that had rows, and left the
 /// handle usable. That record changed nothing. The ALTER rule below skips it
-/// when a later ALTER of the table follows; as the table's last ALTER, the
-/// replay arm skips it (see `refused_add_required_column`).
+/// when a later ALTER of the table follows. For the table's last ALTER,
+/// `refused_add_required_column` distinguishes it from an accepted ADD whose
+/// catalog save failed and whose handle also remained usable.
 ///
 /// - When the catalog names a table whose last create or drop record in the
 ///   log is a create, it already describes that last instance, and its heap
@@ -627,49 +628,112 @@ fn alter_rewrite_reached_disk(heap: &HeapFile, lsn: u64) -> bool {
     lsn > 0 && heap.all_pages_at_min_lsn(lsn)
 }
 
-/// Whether a logged `add column` of a required column can only have been
-/// refused by the statement that logged it, so that replay must skip it
-/// (ENG-9354). Called only while the catalog does not have the column yet.
-///
-/// A required column has nothing to backfill existing rows with, so
-/// `alter_table_add_column` accepts one only for a table with no rows, and
-/// this build refuses every other case before it logs anything (ENG-9348).
-/// Releases up to v0.30.0 logged the record first, then refused, and left
-/// the handle usable: the table kept its old layout and took more rows in
-/// it. Applying such a record added a column that no row has, and every read
-/// of the rows written after it then aborted in the row decoder.
-///
-/// Either sign below marks a refused record, and neither can hold for one
-/// whose statement went on:
-///
-/// - The table has rows when replay reaches the record. Replay has applied
-///   every earlier record by then, so the heap holds the table as the
-///   statement found it, plus whatever was written after the record and
-///   reached disk early. An accepted statement found no rows, and nothing was
-///   written after it (next point). Page LSNs play no part, so a page from
-///   before per-page LSNs, or one a later insert stamped, changes nothing.
-/// - On recovery of this directory's own log, a later record names the
-///   table. The record is the table's last ALTER (an earlier one is moot,
-///   see `moot_table_records`) and the catalog does not reflect it. An
-///   accepted statement that fails after its record poisons the handle, and a
-///   crash ends the log, so nothing follows it. This catches a refused record
-///   whose rows were all deleted afterwards, with those pages already on
-///   disk. An applied stream (`catalog_is_current` false) is checked by the
-///   first sign alone: its later records are the statement's own successors.
+/// Built only on the first required ADD missing from the local catalog.
+/// Only the last ALTER of a surviving instance is not moot. Group its
+/// successors in one pass rather than searching the rest of the log per ADD.
+/// Borrow even the rows already on disk: redo skips them by page LSN, but
+/// they are just as much evidence of the layout the writer was using.
+fn required_add_successors<'a>(
+    records: &'a [WalRecord],
+    committed: &[bool],
+    moot: Option<&MootRecords>,
+) -> FxHashMap<&'a str, Vec<&'a WalRecord>> {
+    let mut later = FxHashMap::default();
+    for (index, rec) in records.iter().enumerate() {
+        if moot.is_some_and(|m| m.moot[index]) {
+            continue;
+        }
+        let Some(name) = wal_record_table_name(rec) else {
+            continue;
+        };
+        if rec.record_type == WalRecordType::DdlAddColumn {
+            later.insert(name, Vec::new());
+        } else if committed[index] {
+            if let Some(rows) = later.get_mut(name) {
+                rows.push(rec);
+            }
+        }
+    }
+    later
+}
+
+/// v0.30.0 kept the handle usable both after refusing a required ADD on a
+/// nonempty table and after accepting it on an empty table but failing to
+/// save the catalog (ENG-9354). In both cases the column is absent on disk.
+/// Only the latter writer could have produced rows in the extended layout.
+/// Intersect the possibilities across committed writes and already-flushed
+/// rows; never use a typed decoder to try out a possibly wrong schema.
 fn refused_add_required_column(
-    records: &[WalRecord],
-    index: usize,
-    table: &str,
+    tbl: &Table,
     col: &ColumnDef,
+    lsn: u64,
     has_rows: bool,
-    catalog_is_current: bool,
-) -> bool {
-    col.required
-        && (has_rows
-            || (catalog_is_current
-                && records[index + 1..]
-                    .iter()
-                    .any(|rec| wal_record_table_name(rec) == Some(table))))
+    later: &[&WalRecord],
+) -> io::Result<bool> {
+    if later.is_empty() {
+        // Also the rule for an applied stream: its heap represents the
+        // statement's input, not a possibly newer local crash image.
+        return Ok(has_rows);
+    }
+
+    let table = &tbl.schema.table_name;
+    let invalid = |why: &str| {
+        StorageError::WalReplay(format!(
+            "table '{table}': cannot recover add required '{}' at LSN {lsn}: {why}",
+            col.name
+        ))
+    };
+    let mut extended = tbl.schema.clone();
+    extended.columns.push(col.clone());
+    let extended_layout = crate::row::RowLayout::new(&extended);
+    let mut fits_old = true;
+    let mut fits_new = true;
+    let mut inserted = rustc_hash::FxHashSet::default();
+    for rec in later {
+        use WalRecordType::{Delete, Insert, Update};
+        if !matches!(rec.record_type, Insert | Update | Delete) {
+            continue;
+        }
+        let (_, rid, bytes) = decode_wal_payload_ref(&rec.data)
+            .ok_or_else(|| invalid("malformed later row record"))?;
+        if rec.record_type == Insert {
+            inserted.insert(rid);
+        } else {
+            // An accepted ADD started empty. An update or delete of an
+            // earlier row proves refusal, even if the heap is now empty.
+            fits_new &= inserted.contains(&rid);
+        }
+        if rec.record_type != Delete {
+            fits_old &= tbl.row_layout().fits_encoded_row(bytes);
+            fits_new &= extended_layout.fits_encoded_row(bytes);
+        }
+    }
+    if has_rows {
+        // A flushed row in the new layout must have a corresponding
+        // post-ADD insert. Stop at the first pre-existing row: at most
+        // one more live row than the log supplied inserts can be visited.
+        for row in tbl.heap.scan() {
+            let (rid, bytes) = row?;
+            fits_old &= tbl.row_layout().fits_encoded_row(&bytes);
+            if !inserted.contains(&rid) {
+                fits_new = false;
+                break;
+            }
+            fits_new &= extended_layout.fits_encoded_row(&bytes);
+        }
+    }
+
+    // Data page LSNs advance on subsequent writes. Only the superblock
+    // (absent on legacy heaps) can still identify the ADD's own stamp.
+    let stamped = lsn != 0 && tbl.heap.first_data_page() != 0 && tbl.heap.page_lsn(0) == lsn;
+    match (fits_old, fits_new) {
+        (false, true) => Ok(false),
+        (true, false) if !stamped => Ok(true),
+        (true, true) if stamped => Ok(false),
+        (true, true) if inserted.is_empty() => Ok(true),
+        (true, true) => Err(invalid("later rows fit both layouts").into()),
+        _ => Err(invalid("incompatible row layout or heap evidence").into()),
+    }
 }
 
 /// A data page replay may not stamp past `cap` yet, because an Update record
@@ -1586,6 +1650,7 @@ impl Catalog {
         let mut deferred: Vec<DeferredUpdate> = Vec::new();
         let mut held: FxHashMap<String, FxHashMap<u32, HeldPage>> = FxHashMap::default();
         let moot = moot_table_records(records, catalog_is_current, &self.name_to_slot);
+        let mut add_successors = None;
         let mut skipped_moot = 0usize;
         // Files of tables a drop record removed. See the DdlDropTable arm.
         let mut unlink_after_persist: Vec<PathBuf> = Vec::new();
@@ -1968,14 +2033,25 @@ impl Catalog {
                             let tbl = &mut self.tables[slot];
                             if !tbl.schema.columns.iter().any(|c| c.name == col.name) {
                                 let has_rows = tbl.heap.has_rows()?;
-                                if refused_add_required_column(
-                                    records,
-                                    index,
-                                    &table_name,
-                                    &col,
-                                    has_rows,
-                                    catalog_is_current,
-                                ) {
+                                let later = if col.required && catalog_is_current {
+                                    let by_table = add_successors.get_or_insert_with(|| {
+                                        required_add_successors(
+                                            records,
+                                            &committed_row_records,
+                                            moot.as_ref(),
+                                        )
+                                    });
+                                    by_table
+                                        .get(table_name.as_str())
+                                        .map_or(&[][..], Vec::as_slice)
+                                } else {
+                                    &[]
+                                };
+                                if col.required
+                                    && refused_add_required_column(
+                                        tbl, &col, rec.lsn, has_rows, later,
+                                    )?
+                                {
                                     // No rewrite and no barrier stamp: the
                                     // statement changed nothing.
                                     warn!(
@@ -1990,16 +2066,18 @@ impl Catalog {
                                     continue;
                                 }
                                 let old_schema = tbl.schema.clone();
-                                let rewritten = alter_rewrite_reached_disk(&tbl.heap, rec.lsn);
+                                let required = col.required;
                                 tbl.schema.columns.push(col);
                                 tbl.refresh_layout();
                                 let data_dir = self.data_dir.clone();
-                                // The new heap already replaced the old one:
-                                // its rows are in the new layout, and only
-                                // the indexes need the new schema.
-                                let applied = if !has_rows {
+                                // A required ADD never backfills. Any rows
+                                // present are already in the new layout, even
+                                // if another newly allocated page lacks the
+                                // barrier. Replay rebuilds indexes at the end.
+                                let applied = if !has_rows || required {
                                     Ok(())
-                                } else if rewritten {
+                                } else if alter_rewrite_reached_disk(&tbl.heap, rec.lsn) {
+                                    // The rewritten heap already replaced the old one.
                                     tbl.rebuild_indexes_for_new_schema(&data_dir)
                                 } else {
                                     let fill = vec![Value::Empty; tbl.schema.columns.len()];
@@ -2366,7 +2444,12 @@ impl Catalog {
         // loss in between keeps pages whose records it loses, and recovery
         // can neither redo nor undo that statement. `checkpoint` fsyncs the
         // log in `truncate` anyway, so this moves that fsync earlier.
-        self.wal.sync_before_heap_flush()?;
+        if let Err(error) = self.wal.sync_before_heap_flush() {
+            // This barrier can first fail inside Catalog::drop. Do not let
+            // the following HeapFile destructors flush unprotected pages.
+            self.abandon_untrusted_state();
+            return Err(error);
+        }
         for tbl in &mut self.tables {
             tbl.heap.flush_all_dirty()?;
             tbl.heap.flush()?;

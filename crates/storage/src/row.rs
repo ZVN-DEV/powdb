@@ -582,6 +582,49 @@ pub struct RowLayout {
 }
 
 impl RowLayout {
+    /// Structural test for recovery, not a decoder. Rows store a body length,
+    /// not a column count, so more than one layout can fit the same bytes.
+    /// Check the complete offset table (including its end sentinel) without
+    /// interpreting any value or fetching overflow pages.
+    pub(crate) fn fits_encoded_row(&self, data: &[u8]) -> bool {
+        if data.len() > crate::page::MAX_ROW_DATA_SIZE || validate_row_format(data).is_err() {
+            return false;
+        }
+        let body = row_body(data);
+        let overflow_start = 2 + self.bitmap_size;
+        let overflow_size = if row_is_v2(data) {
+            self.overflow_bitmap_size()
+        } else {
+            0
+        };
+        let offsets_start = overflow_start + overflow_size + self.fixed_region_size;
+        let values_start = self.inline_var_data_start + overflow_size;
+        let Some(offsets) = body.get(offsets_start..values_start) else {
+            return false;
+        };
+        if usize::from(u16::from_le_bytes([body[0], body[1]])) != body.len()
+            || offsets[..2] != [0, 0]
+        {
+            return false;
+        }
+        let values = &body[values_start..];
+        let mut start = 0;
+        for (vi, pair) in offsets[2..].chunks_exact(2).enumerate() {
+            let end = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+            let Some(slot) = values.get(start..end) else {
+                return false;
+            };
+            if overflow_size != 0
+                && body[overflow_start + vi / 8] & (1 << (vi % 8)) != 0
+                && OverflowStub::from_bytes(slot).is_none()
+            {
+                return false;
+            }
+            start = end;
+        }
+        start == values.len()
+    }
+
     /// Fixed byte offset for a column (None if variable-length).
     #[inline(always)]
     pub fn fixed_offset(&self, col_idx: usize) -> Option<usize> {

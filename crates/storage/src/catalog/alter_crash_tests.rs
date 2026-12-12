@@ -763,6 +763,34 @@ fn a_checkpoint_makes_the_log_durable_before_it_writes_pages() {
     );
 }
 
+#[test]
+fn failed_drop_wal_barrier_does_not_flush_dirty_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cat = seed(dir.path());
+    let before = ["Churn.heap", "Churn_id.idx", "Churn_grp.idx"].map(|name| {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    cat.set_wal_sync_deferred(true);
+    // An inline row fits an existing page, so a heap write here would come
+    // from the destructor, not allocation or an overflow chain.
+    cat.insert("Churn", &churn_row(ROWS + 1)).unwrap();
+    cat.commit_autocommit().unwrap();
+    let retained = wal_len(dir.path());
+    assert!(retained > 0);
+    cat.inject_next_fsync_failure_for_testing();
+    drop(cat);
+    assert_eq!(wal_len(dir.path()), retained);
+    for (path, bytes) in before {
+        assert!(
+            std::fs::read(&path).unwrap() == bytes,
+            "{} changed",
+            path.display()
+        );
+    }
+}
+
 /// `create index` builds the index from the heap as it stands and fsyncs the
 /// index file and the catalog. Another statement's committed row can still
 /// be waiting on its deferred fsync, so a power loss could keep an index key
